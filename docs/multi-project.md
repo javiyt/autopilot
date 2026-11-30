@@ -1,4 +1,4 @@
-# Multi-Project Configuration Registry (Issue #18)
+# Multi-Project Configuration Registry (Issues #18 / #19)
 
 Autopilot supports a backward-compatible multi-project configuration registry.
 One `config.yaml` can define multiple independent projects, each with its own
@@ -7,9 +7,19 @@ and model overrides.
 
 ## Key Constraint
 
-**One supervisor process runs one project at a time.** This issue changes
-configuration only — it does not provide concurrent execution. Per-project
-state isolation and scheduling arrive in later issues.
+**One supervisor process runs the whole registry (issue #19).** In multi mode
+without a `-project` selection, `run` starts a `Supervisor` that materializes one
+runner per enabled project and runs them concurrently, bounded by
+`workers.max_parallel` (default `1` = single-runner behavior until the operator
+raises the knob). Each project runner is fully isolated: its own state dir,
+`state.json`, per-project `supervisor.lock`, worktree, artifacts, managed Pi
+registry and session logs, triage queue, and retry counters. Two projects with
+the same issue number never share files, state, logs or commands (AC-1).
+
+A single project's failure or pause is recorded in its own state and never
+blocks a sibling project's Git/GitHub work (AC-2). On restart, every project
+runner reconstructs from its own state dir and reconciles its own completed
+handoffs independently — no completed handoff is replayed (AC-3).
 
 ## Schema Overview
 
@@ -35,7 +45,7 @@ inference:
       api_key: "${OMLX_API_KEY}"
 
 workers:
-  max_parallel: 1     # validated, stored, NOT enforced yet
+  max_parallel: 1     # enforced by the Supervisor: bounds concurrent project runners
 ```
 
 ## Mode Rules
@@ -53,7 +63,7 @@ workers:
 | `repo` | string | **required** | `owner/name` format |
 | `milestone` | string | inherit global | `""` = inherit |
 | `label` | string | inherit global | `""` = inherit |
-| `priority` | int | 0 | `>= 0`; stored, not used for scheduling yet |
+| `priority` | int | 0 | `>= 0`; stored (priority-based scheduling is out of scope) |
 | `enabled` | bool | `true` | `false` = paused; excluded from auto-selection |
 | `state_dir` | string | `<global state_dir>/<id>` | Relative to config dir |
 | `check_commands` | []string | inherit global | Empty list = inherit |
@@ -97,19 +107,36 @@ Per-project `state_dir` defaults to `<global state_dir>/<id>`. Per-project
 worktree (`<state_dir>/worktrees`) and `supervisor.lock`/`state.json` are
 therefore isolated per project.
 
-## Project Selection
+## Project Selection & Execution
 
 ```bash
-# Explicit selection
+# Run the whole registry (all enabled projects) under one Supervisor.
+# Independent projects proceed concurrently, bounded by workers.max_parallel.
+pi-autopilot run -config config.yaml
+
+# Narrow to one project: a single runner, legacy-equivalent behavior.
 pi-autopilot run -config config.yaml -project alpha
 
-# Auto-selection (exactly one enabled project)
-pi-autopilot run -config config.yaml
-
-# Error: multiple enabled projects, no -project
-pi-autopilot run -config config.yaml
-# → "multiple enabled projects (alpha, beta); use -project to select one"
+# Other commands (triage/status/doctor/setup) keep the #18 rule:
+# -project is required unless exactly one project is enabled.
+pi-autopilot status -config config.yaml -project alpha
 ```
+
+`run` *widens* the #18 "cannot auto-select" rule for itself only: without
+`-project`, a multi-project config runs **all** enabled projects under the
+Supervisor. The single-project commands (`triage`/`status`/`doctor`/`setup`)
+still fail closed when more than one project is enabled and no `-project` is
+given.
+
+## Telegram Routing
+
+The Supervisor shares ONE Telegram bot with a single persisted polling cursor
+(`<state_dir>/supervisor.json`). With one enabled project every command routes
+to it implicitly. With multiple projects a command is addressed by appending the
+project id as the **last** word, e.g. `/status alpha`, `/pause beta`. An
+unresolvable target is never guessed: the operator gets usage instead. `/begin`
+is not available in multi mode — each project's repository is fixed by its
+registry entry (fail-close, AC-7/AC-8).
 
 ## Validation Rules
 
@@ -137,13 +164,39 @@ project id / key.
 
 A legacy config (no `projects`) is adapted in memory to exactly one implicit
 project. The YAML file is **never** rewritten. The implicit project keeps the
-identical `state_dir`, so saved runs load without data loss.
+identical `state_dir`, so saved runs load without data loss (AC-9: byte-identical
+legacy behavior).
 
-## Single Supervisor Contract
+When a **multi-project** config first starts over a pre-#18 state tree, the
+Supervisor migrates the legacy layout under the registry lock (AC-4):
 
-- One supervisor process = one project.
-- Selection is explicit (`-project <id>`) or automatic only when the enabled
-  set is unambiguous (exactly one enabled project).
-- Never "run the first one".
-- Per-project state: `<state_dir>/worktrees/`, `<state_dir>/state.json`,
-  `<state_dir>/supervisor.lock`, `<state_dir>/pi/agent/`, `<state_dir>/artifacts/`.
+- `state.json` at the global root is backed up byte-for-byte to
+  `state.json.bak-<timestamp>` at the root, then the durable tree
+  (`state.json`, `artifacts/`, `worktrees/`, `sessions/`, `pi/`,
+  `config-manual-reset.json`, `backup-*.json`) is moved into the single enabled
+  project's `<state_dir>/<id>/`.
+- Migration is **idempotent**: once `state.json` has left the root, the next
+  start finds nothing to move (no-op).
+- **Corrupt** root `state.json` → explicit diagnostic, the file is left in
+  place, nothing is moved (recoverable).
+- **Ambiguous** ownership (more than one enabled project) → explicit error,
+  nothing is moved; move the legacy state into the owning project by hand.
+- The registry `supervisor.lock` stays at the global root (distinct from each
+  per-project lock), so migration never collides with a runner's lock.
+
+## Supervisor Contract (issue #19)
+
+- One supervisor process = the whole registry (multi mode without `-project`).
+- Each enabled project gets one runner with an immutable per-project context
+  (AC-7): the runner reads its repo/state/models from that context and never
+  mutates a shared Config to switch repositories.
+- Runners execute concurrently, bounded by `workers.max_parallel` (default 1).
+- Workflow stages stay sequential **within** a project; independent projects
+  proceed concurrently (AC-6).
+- Per-project state: `<state_dir>/<id>/worktrees/`, `<state_dir>/<id>/state.json`,
+  `<state_dir>/<id>/supervisor.lock`, `<state_dir>/<id>/pi/agent/`,
+  `<state_dir>/<id>/artifacts/`. The registry lock stays at `<state_dir>/supervisor.lock`.
+- Existing protections carry over unchanged per project (AC-8): no duplicate PRs,
+  no unsafe worktree deletion, no forced clean/reset, immutable merge policy.
+- `State.RunID` + handoff `RunID` distinguish repeated attempts on the same
+  issue number in durable artifacts.

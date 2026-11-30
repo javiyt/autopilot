@@ -438,7 +438,7 @@ telegram_chat_id: 0
 #         id: Qwen3.8-27B-4bit
 #         thinking: high
 #
-# Worker/resource policies (validated and stored; NOT enforced yet):
+# Worker/resource policies (validated and stored):
 #
 # workers:
-#   max_parallel: 1  # must be >= 1 when set; 0 = not set
+#   max_parallel: 1  # >= 1; bounds concurrent project runners under the Supervisor (issue #19); 0 = default 1

@@ -61,6 +61,18 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  -project <id>: select a project from a multi-project config (issue #18)")
 }
 
+// runMode decides how `run` executes a config (issue #19): a multi-project
+// config without a -project selection runs the whole registry under one
+// Supervisor ("supervisor"); legacy configs and multi configs narrowed by
+// -project run a single App ("single"). Pure so the routing decision is
+// unit-testable without a Telegram token or git/gh/pi on PATH.
+func runMode(cfg autopilot.Config, project string) string {
+	if len(cfg.Projects) > 0 && project == "" {
+		return "supervisor"
+	}
+	return "single"
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	if len(os.Args) < 2 {
@@ -275,6 +287,29 @@ func main() {
 	cfg, err := autopilot.ReadConfig(absolutePath)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	// run: multi-project without a selection runs the whole registry under one
+	// Supervisor (issue #19). This must happen BEFORE SelectProject, because
+	// SelectProject fails closed when >1 projects are enabled and no id is
+	// given (the #18 "cannot auto-select" rule) — run widens that rule only for
+	// itself (plan §3). Legacy configs and multi configs narrowed by -project
+	// keep the single-App path below.
+	if action == "run" {
+		if token == "" {
+			log.Fatal("PI_AUTOPILOT_TELEGRAM_TOKEN is required for supervised unattended mode")
+		}
+		if runMode(cfg, *project) == "supervisor" {
+			sup, err := autopilot.NewSupervisor(cfg, token)
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer sup.Close()
+			if err := sup.Work(ctx, false); err != nil && err != context.Canceled {
+				log.Fatal(err)
+			}
+			return
+		}
 	}
 
 	// Multi-project selection (issue #18): SelectProject handles both legacy
