@@ -179,3 +179,40 @@ jobs:
           # image would make the scan result meaningless).
           docker buildx build --platform linux/amd64 --load --tag pi-autopilot-image:ci -f Containerfile .
           /tmp/trivy image --severity CRITICAL --exit-code 1 pi-autopilot-image:ci
+
+  quadlet:
+    name: Quadlet host smoke (issue #15, AC-4)
+    # Additive job (issue #15): validates the rootless Podman Quadlet assets.
+    # The deterministic CI layer (Go tests for render/lint/takeover-gate/flock)
+    # runs in test.yml; this job covers the host-layer smoke (sh -n + the
+    # podman-backed run, which degrades to skip on GHA runners that have no
+    # rootless podman or systemd user session — the repo's established
+    # degrade-to-skip convention from test.yml/image.yml).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax-check all shell scripts (sh -n)
+        # Fail-closed: a syntax error in any container script blocks the PR.
+        run: |
+          set -eu
+          sh -n container/entrypoint.sh
+          sh -n container/smoke.sh
+          sh -n container/quadlet/smoke.sh
+          echo "sh -n: all container scripts pass"
+
+      - name: Quadlet host smoke (degrade-to-skip)
+        # Run the host smoke only when rootless podman + a systemd user session
+        # exist; otherwise skip cleanly (the Go tests cover the deterministic
+        # assertions; this smoke is the real-deployment proof on a Pi).
+        # The smoke itself also degrades to skip (it checks podman + user
+        # session + pi-autopilot + config and exits 0 with a message when any
+        # is absent), so this step is a belt-and-suspenders guard.
+        run: |
+          set -eu
+          if command -v podman >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+            echo "podman + systemd user session present; running Quadlet host smoke"
+            sh container/quadlet/smoke.sh
+          else
+            echo "SKIP: no rootless podman or systemd user session (GHA runner); the Go tests cover the deterministic Quadlet assertions"
+          fi

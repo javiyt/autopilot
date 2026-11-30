@@ -47,7 +47,7 @@ func versionReport() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|bump|version> -config /path/config.yaml [options]")
+	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|container|bump|version> -config /path/config.yaml [options]")
 	fmt.Fprintln(os.Stderr, "  run: optional -once to process one issue then exit")
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
@@ -55,6 +55,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  setup: sync the managed (isolated) Pi installation from config.yaml and validate it")
 	fmt.Fprintln(os.Stderr, "  discover-chat: show Telegram chat IDs after sending /start to your bot")
 	fmt.Fprintln(os.Stderr, "  service <install|uninstall|start|stop|restart|status>: manage the user-level system service (launchd or systemd user); -dry-run renders everything without applying")
+	fmt.Fprintln(os.Stderr, "  container <install|uninstall|start|stop|restart|status|update|rollback>: manage the rootless Podman Quadlet container deployment (Linux only); -dry-run renders without applying; -image sets the container image ref (install/update)")
 	fmt.Fprintln(os.Stderr, "  bump: bump SemVer version for new main commit")
 	fmt.Fprintln(os.Stderr, "  version: print the version, source commit, and GOOS/GOARCH (zero dependencies, no config)")
 }
@@ -70,7 +71,8 @@ func main() {
 	configPath := flags.String("config", "config.yaml", "YAML configuration")
 	once := flags.Bool("once", false, "Stop after the active issue is merged (run only)")
 	brief := flags.Bool("brief", false, "PATH-only diagnosis (doctor): platform + git/gh/pi presence; no auth, endpoints or model")
-	dryRun := flags.Bool("dry-run", false, "service install/uninstall: render and print all changes without applying them")
+	dryRun := flags.Bool("dry-run", false, "service/container install/uninstall: render and print all changes without applying them")
+	image := flags.String("image", "", "container image ref (container install/update)")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		log.Fatal(err)
 	}
@@ -164,6 +166,95 @@ func main() {
 			out, err = autopilot.ServiceRestart()
 		case "status", "":
 			out, err = autopilot.ServiceStatus()
+		default:
+			usage()
+			os.Exit(2)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(out)
+		return
+	}
+
+	if action == "container" {
+		sub := "help"
+		if len(os.Args) > 2 && !strings.HasPrefix(os.Args[2], "-") {
+			sub = os.Args[2]
+		}
+		var (
+			out string
+			err error
+		)
+		// Load the config (best-effort for uninstall/status; required for
+		// install/update/rollback). The image ref is required for install/update.
+		var cfg autopilot.Config
+		switch sub {
+		case "install":
+			if *image == "" {
+				log.Fatal("-image is required for container install (e.g. pi-autopilot:ci)")
+			}
+			absolutePath, err := filepath.Abs(*configPath)
+			if err != nil {
+				log.Fatal(err)
+			}
+			cfg, err = autopilot.ReadConfig(absolutePath)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if *dryRun {
+				out, err = autopilot.ContainerInstallDryRun(cfg, *image)
+			} else {
+				out, err = autopilot.ContainerInstall(cfg, *image)
+			}
+		case "uninstall":
+			// Best-effort: load config so the image record under state_dir is
+			// also removed; absence of the config is fine (the fixed-path unit
+			// is still removed).
+			if absolutePath, err := filepath.Abs(*configPath); err == nil {
+				cfg, _ = autopilot.ReadConfig(absolutePath)
+			}
+			if *dryRun {
+				out, err = autopilot.ContainerUninstallDryRun(cfg)
+			} else {
+				out, err = autopilot.ContainerUninstall(cfg)
+			}
+		case "start":
+			out, err = autopilot.ContainerStart()
+		case "stop":
+			out, err = autopilot.ContainerStop()
+		case "restart":
+			out, err = autopilot.ContainerRestart()
+		case "status", "":
+			// Best-effort: the lock probe needs the state dir from the config;
+			// absence of the config still reports the unit state.
+			if absolutePath, err := filepath.Abs(*configPath); err == nil {
+				cfg, _ = autopilot.ReadConfig(absolutePath)
+			}
+			out, err = autopilot.ContainerStatus(cfg)
+		case "update":
+			if *image == "" {
+				log.Fatal("-image is required for container update (e.g. pi-autopilot:ci)")
+			}
+			absolutePath, err := filepath.Abs(*configPath)
+			if err != nil {
+				log.Fatal(err)
+			}
+			cfg, err = autopilot.ReadConfig(absolutePath)
+			if err != nil {
+				log.Fatal(err)
+			}
+			out, err = autopilot.ContainerUpdate(cfg, *image)
+		case "rollback":
+			absolutePath, err := filepath.Abs(*configPath)
+			if err != nil {
+				log.Fatal(err)
+			}
+			cfg, err = autopilot.ReadConfig(absolutePath)
+			if err != nil {
+				log.Fatal(err)
+			}
+			out, err = autopilot.ContainerRollback(cfg)
 		default:
 			usage()
 			os.Exit(2)

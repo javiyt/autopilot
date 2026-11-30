@@ -189,6 +189,11 @@ func ServiceInstall(cfg Config, token string) (string, error) {
 			return "", err
 		}
 	case "linux":
+		// Takeover gate (issue #15, AC-4): refuse when the Quadlet unit is
+		// present — only one supervisor may run over a given state dir.
+		if err := checkTakeoverGate(goos, false); err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(plan.unitPath, []byte(plan.unitBody), 0600); err != nil {
 			return "", fmt.Errorf("write systemd unit: %w", err)
 		}
@@ -584,6 +589,17 @@ func ServiceUninstall(cfg Config) (string, error) {
 			return "", err
 		}
 		msg := "systemd user unit removed from " + unitPath
+		// Also remove the Quadlet unit when present (issue #15, AC-4):
+		// `service uninstall` is the symmetric cleanup for a container deployment
+		// that was installed via `pi-autopilot container install`.
+		quadletPath := quadletUnitPathFor(home)
+		if _, err := os.Stat(quadletPath); err == nil {
+			_, _ = serviceExec(ctx, "", "systemctl", "--user", "disable", "--now", quadletServiceUnit)
+			if err := os.Remove(quadletPath); err != nil && !os.IsNotExist(err) {
+				return "", err
+			}
+			msg += "; removed " + quadletUnitFile + " from " + filepath.Join(home, ".config", "containers", "systemd")
+		}
 		if cfg.StateDir != "" {
 			if err := removeStateServiceFiles(cfg.StateDir); err != nil {
 				return "", err

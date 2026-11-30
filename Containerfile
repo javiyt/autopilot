@@ -123,8 +123,11 @@ RUN set -eu && \
     pi --version
 
 # --- Autopilot binary (from go-build) + entrypoint/smoke scripts -------------
+# Only entrypoint.sh + smoke.sh are copied (host-side Quadlet assets in
+# container/quadlet/ do not land in the image — keeps the #14 image contract
+# exact). The Quadlet reference file + host smoke live in the repo only.
 COPY --from=go-build /out/pi-autopilot /usr/local/bin/pi-autopilot
-COPY container/ /autopilot/container/
+COPY container/entrypoint.sh container/smoke.sh /autopilot/container/
 
 # --- Container layout and unprivileged user ----------------------------------
 # /autopilot is the working root:

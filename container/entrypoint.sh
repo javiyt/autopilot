@@ -61,7 +61,13 @@ if [ -f "${SECRETS}" ]; then
     if [ "$(stat -c '%a' "${SECRETS}" 2>/dev/null)" != "600" ]; then
         log "warning: ${SECRETS} is not mode 0600; chmod 600 it to avoid leaking the token"
     fi
+    # set -a exports every KEY=VALUE so the exec'd supervisor sees the same
+    # credentials a host service would (PI_AUTOPILOT_TELEGRAM_TOKEN, operator-
+    # added provider keys, ...). Without it the sourced variables stay in the
+    # shell's scope and never reach the child process.
+    set -a
     . "${SECRETS}"
+    set +a
 fi
 
 # --- 4. exec the supervisor (PID 1, direct SIGTERM) --------------------------
