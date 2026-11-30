@@ -46,11 +46,17 @@ RUN set -eu && \
     ls -l /out/pi-autopilot
 
 # ============================ Stage 2: runtime ============================
-# Node.js LTS base (22.x) — multi-arch (amd64/arm64). Pi 1.7.0 requires
-# node >=22.19.0; 22.23.5 satisfies that. The slim variant keeps the image
-# small. No build toolchain is needed: Pi 1.7.0's dependencies are pure
-# JS/WASM (no native compilation), so no python/gcc/node-gyp chain ships.
-FROM node:22.23.5-bookworm-slim AS runtime
+# Node.js LTS base (22.x) on Debian 13 (trixie) — multi-arch (amd64/arm64).
+# Pi 1.7.0 requires node >=22.19.0; 22.23.5 satisfies that. The slim variant
+# keeps the image small. No build toolchain is needed: Pi 1.7.0's dependencies
+# are pure JS/WASM (no native compilation), so no python/gcc/node-gyp chain ships.
+#
+# trixie (not bookworm) is chosen deliberately: Debian 12's zlib 1:1.2.13.dfsg-1
+# carries CVE-2023-45853 marked will_not_fix with no fixed version in the
+# bookworm repos, which blocks the fail-on-critical Trivy image gate (AC-9).
+# Trixie ships zlib 1.3.1 (fixed), and the node base image provides the same
+# node user/group (uid/gid 1000) that the user-renaming step below repurposes.
+FROM node:22.23.5-trixie-slim AS runtime
 ARG TARGETARCH
 ARG UID=1000
 ARG GID=1000

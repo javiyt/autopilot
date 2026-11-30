@@ -598,7 +598,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 docker buildx build --platform linux/arm64 --load -t pi-autopilot:ci -f Containerfile .
 ```
 
-Every external input is pinned in the `Containerfile`: base image tags (`golang:1.27.4-bookworm`, `node:22.23.5-bookworm-slim`), the exact Pi npm version (`@earendil-works/pi-coding-agent@1.7.0`), the gh release tag + per-arch sha256 (`cli/cli v2.106.0`), and the Go toolchain release + per-arch sha256 (`go1.27.4`). The gh and Go toolchains are downloaded per-arch and **sha256-verified at build** — a tampered or mistyped checksum fails the build.
+Every external input is pinned in the `Containerfile`: base image tags (`golang:1.27.4-bookworm`, `node:22.23.5-trixie-slim`), the exact Pi npm version (`@earendil-works/pi-coding-agent@1.7.0`), the gh release tag + per-arch sha256 (`cli/cli v2.106.0`), and the Go toolchain release + per-arch sha256 (`go1.27.4`). The gh and Go toolchains are downloaded per-arch and **sha256-verified at build** — a tampered or mistyped checksum fails the build. The runtime base is Debian 13 (trixie) because Debian 12's `zlib1g` carries a `will_not_fix` critical CVE (CVE-2023-45853) that would block the fail-on-critical image scan; trixie ships the fixed zlib 1.3.1.
 
 ### Layout
 

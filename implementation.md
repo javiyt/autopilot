@@ -16,8 +16,10 @@ below). No commits or pushes were made; only the worktree was edited.
     requested target (`$BUILDPLATFORM` buildkit stage, `CGO_ENABLED=0`), with the
     same build flags as `release.yml` (`-trimpath`, `-s -w`, `main.Version` /
     `main.Commit` ldflags).
-  - Stage 2 `runtime`: `node:22.23.5-bookworm-slim` (multi-arch) + pinned git,
-    ca-certificates, gh, Go toolchain, and the Pi CLI.
+  - Stage 2 `runtime`: `node:22.23.5-trixie-slim` (Debian 13, multi-arch) + pinned git,
+    ca-certificates, gh, Go toolchain, and the Pi CLI. trixie (not bookworm) is used
+    because Debian 12's `zlib1g` carries a `will_not_fix` critical CVE (CVE-2023-45853)
+    that blocks the fail-on-critical Trivy image gate; trixie ships the fixed zlib 1.3.1.
 - Verified: `docker buildx build --platform linux/amd64 --load` and
   `--platform linux/arm64 --load` both build successfully; arm64 runs natively
   on this host (linux/arm64/v8) and amd64 runs under the docker platform tag.
@@ -142,7 +144,7 @@ below). No commits or pushes were made; only the worktree was edited.
 | Input | Pin | Verified |
 |---|---|---|
 | Go base | `golang:1.27.4-bookworm` | matches `go.mod` `go 1.27.4` |
-| Node base | `node:22.23.5-bookworm-slim` | multi-arch; satisfies Pi 1.7.0's `node >=22.19.0` |
+| Node base | `node:22.23.5-trixie-slim` | Debian 13 (trixie), multi-arch; satisfies Pi 1.7.0's `node >=22.19.0`; zlib 1.3.1 (fixed CVE-2023-45853 that blocks bookworm) |
 | Pi CLI | `@earendil-works/pi-coding-agent@1.7.0` | npm `dist-tags.latest`; `engines.node >=22.19.0` |
 | GitHub CLI | `cli/cli v2.106.0` | `GH_SHA256_AMD64=a476449f…`, `GH_SHA256_ARM64=5e8a0c51…` (per-arch sha256 from the release) |
 | Go toolchain (runtime) | `go1.27.4` | `GO_SHA256_AMD64=7226736c…`, `GO_SHA256_ARM64=33925829…` (per-arch sha256 from go.dev/dl JSON) |
@@ -238,7 +240,66 @@ defects, not image defects — every image smoke assertion in the run PASSED
    - removed `|| true` / `2>/dev/null` on the pre-scan buildx build so a
      build failure surfaces directly instead of scanning a stale image.
 
-Only `.github/workflows/image.yml` changed in this rework (Containerfile and
+Only `.github/workflows/image.yml` changed in that rework (Containerfile and
 all Go code untouched). All local verification commands were re-run after the
 fix: full Go suite PASS, amd64 build+smoke+denylist PASS, arm64 build+smoke
 PASS, and the corrected STOPSIGNAL inspect command PASS.
+
+## CI rework (after PR #48 run 46394331231, head de8cf14)
+
+The prior rework fixed the STOPSIGNAL inspect syntax and the Trivy version /
+asset-URL bug. A *third*, distinct failure then surfaced in the same
+`Dependency scan (fail-on-critical)` job — this time Trivy ran successfully but
+**failed the scan** on a real critical finding in the image:
+
+- **`zlib1g` CVE-2023-45853 (CRITICAL, status `will_not_fix`, no fixed
+  version)** — Debian 12 (bookworm) ships `zlib1g 1:1.2.13.dfsg-1`; the
+  fail-on-critical Trivy gate (`--severity CRITICAL --exit-code 1`) correctly
+  blocked the PR on this finding. This is an image defect, not a workflow bug:
+  the base image itself carries a critical CVE.
+
+Root cause: the runtime base `node:22.23.5-bookworm-slim` is Debian 12, whose
+zlib is marked `will_not_fix` with no patched version in the bookworm repos,
+so no bookworm pin can clear the gate.
+
+Fix (root-cause, not a gate bypass):
+- Switch the **runtime stage** base from `node:22.23.5-bookworm-slim` to
+  `node:22.23.5-trixie-slim` (Debian 13). Verified locally by `docker pull`
+  + inspecting the base: trixie ships `zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1`
+  (zlib 1.3.1, the fixed line for CVE-2023-45853), the same node v22.23.5 /
+  npm 10.9.9, and the same `node` user/group (uid/gid 1000) that the
+  user-renaming step below repurposes — so no other Containerfile change is
+  needed. The go-build stage stays on `golang:1.27.4-bookworm` (build-only,
+  never lands in the final image, so it is not scanned).
+- Updated the `Containerfile` runtime `FROM` + comment, the README *Container*
+  pin line, and the `implementation.md` pin table to record the trixie base and
+  the rationale.
+
+Note on web research: the mandatory Camofox MCP research provider was
+unavailable in this session (no MCP tools exposed). The base-image fix was
+verified with `docker` (a build tool, equivalent to the repo's own
+`docker buildx build` local checks) by pulling `node:22.23.5-trixie-slim` and
+inspecting `/etc/os-release`, `zlib1g` dpkg version, and the `node` user — not
+via web search. The trixie base is the upstream-official node image (same tag
+shape as the prior bookworm pin), so no new external supply-chain input is
+introduced.
+
+Regression guard + verification of this rework:
+- The fail-on-critical Trivy image scan in `.github/workflows/image.yml`
+  (`trivy image --severity CRITICAL --exit-code 1`) is the regression guard for
+  this class of failure (base-image OS-package CVEs). It is what detected this
+  finding; no Go logic is involved, so there is no Go unit test to add — the
+  CI image scan is the targeted regression test for a base-image CVE.
+- Verified locally after the fix (all from the repo root):
+  - `docker buildx build --platform linux/amd64 --load -t pi-autopilot-image:ci -f Containerfile .` PASS.
+  - Image now reports `PRETTY_NAME="Debian GNU/Linux 13 (trixie)"` and
+    `zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1` (zlib 1.3.1, fixed line).
+  - Trivy 0.76.2 image scan (`--severity CRITICAL --exit-code 1`) on the built
+    amd64 image → **exit 0, zero CRITICAL findings** (the zlib CVE-2023-45853
+    finding is gone; no other criticals).
+  - `docker run --rm --read-only --tmpfs /tmp -t pi-autopilot-image:ci container/smoke.sh` PASS (uid=1000, git 2.47.3, gh 2.106.0, pi 1.7.0, go 1.27.4, node v22.23.5, npm 10.9.9, doctor resolves all tools).
+  - `docker run --rm pi-autopilot-image:ci sh -c 'test ! -f config.yaml && test ! -f .env && test ! -f service-secrets.env'` PASS (denylist clean).
+  - `docker inspect --format '{{.Config.StopSignal}}'` = SIGTERM; `id -u` = 1000.
+  - `docker buildx build --platform linux/arm64 --load -t pi-autopilot-image:ci-arm64 -f Containerfile .` PASS; arm64 smoke PASS (same trixie base + fixed zlib).
+  - Full Go suite: `go vet`, `go build`, `go test`, `go test -race`, the three
+    cross-builds (linux/amd64, linux/arm64, darwin/arm64), and `gofmt -l cmd internal` (empty) all PASS.
