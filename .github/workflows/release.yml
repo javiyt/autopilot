@@ -235,14 +235,228 @@ jobs:
             dist/*.sbom.json
           if-no-files-found: warn
 
+  image:
+    # Issue #16: publish a versioned multi-arch GHCR image on every release.
+    # Verify-before-tag: the build lands on a disposable staging tag; the
+    # stable version tag is minted ONLY after manifest integrity + Trivy
+    # fail-on-critical + keyless sign/verify all pass (AC-4). The tag is
+    # digest-addressed and never overwritten (AC-3, fail-closed).
+    name: Publish multi-arch image to GHCR
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: v${{ needs.release.outputs.version }}
+      COMMIT: ${{ github.sha }}
+    outputs:
+      digest: ${{ steps.meta.outputs.digest }}
+      ref: ${{ steps.meta.outputs.ref }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up QEMU (arm64 under an x86_64 runner)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build + push multi-arch staging image
+        # STAGING tag only: no version tag exists until every gate below
+        # passes (reject unverified images, AC-4). BuildKit SBOM + SLSA
+        # provenance are pushed as OCI artifacts alongside the image layers.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: true
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.COMMIT }}
+          tags: ${{ env.IMAGE }}:build-${{ env.COMMIT }}
+
+      - name: "Gate a: multi-arch manifest integrity (+ SBOM/provenance)"
+        id: gate-a
+        # `--raw` + jq + sha256sum instead of `--format` templates: the
+        # template input struct differs between buildx versions (tplInput vs
+        # tplInputs), and some versions treat a bare {{.Manifest...}} format
+        # as a whole-manifest dump. The raw registry bytes are stable.
+        run: |
+          set -euo pipefail
+          STAGING="${IMAGE}:build-${COMMIT}"
+          docker buildx imagetools inspect "${STAGING}"
+          RAW=$(docker buildx imagetools inspect --raw "${STAGING}")
+          # Manifest digest = sha256 of the exact bytes the registry stores.
+          DIGEST=$(printf '%s' "$RAW" | sha256sum | awk '{print "sha256:"$1}')
+          # Platform entries only: SBOM/provenance attestation manifests carry
+          # a vnd.docker.reference.type annotation and must be excluded.
+          PLATFORMS=$(printf '%s' "$RAW" | jq -r '.manifests[]
+            | select((.annotations["vnd.docker.reference.type"] // "") == "")
+            | select(.platform != null)
+            | "\(.platform.os)/\(.platform.architecture)"' | sort -u | tr '\n' ' ')
+          [ "$PLATFORMS" = "linux/amd64 linux/arm64 " ] \
+            || { echo "expected exactly 'linux/amd64 linux/arm64', got: '${PLATFORMS}'"; exit 1; }
+          # SBOM + provenance attestations must be published with the image (AC-4).
+          ATTEST=$(printf '%s' "$RAW" | jq '[.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") != "")] | length')
+          [ "$ATTEST" -ge 1 ] || { echo "no SBOM/provenance attestation in the manifest list"; exit 1; }
+          AMD64_DIGEST=$(printf '%s' "$RAW" | jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest')
+          [ -n "$AMD64_DIGEST" ] && [ "$AMD64_DIGEST" != "null" ] || { echo "no amd64 platform digest"; exit 1; }
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "amd64_digest=$AMD64_DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Staging multi-arch digest: ${DIGEST} (attestation entries: ${ATTEST})"
+
+      - name: "Gate b: vulnerability scan (Trivy, fail-on-critical)"
+        # Scan the pushed amd64 image digest-addressed: no second full build,
+        # and a single-arch digest needs no --platform manifest-list
+        # resolution. Same pinned Trivy + fail-closed download as image.yml.
+        run: |
+          set -euo pipefail
+          TRIVY_VERSION=0.76.2
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tar.gz
+          tar -xzf /tmp/trivy.tar.gz -C /tmp && /tmp/trivy version
+          /tmp/trivy image \
+            --severity CRITICAL --exit-code 1 \
+            --format json --output trivy-report.json \
+            "${IMAGE}@${{ steps.gate-a.outputs.amd64_digest }}"
+          # Severity summary (CRITICAL/HIGH/MEDIUM/LOW counts) for the job
+          # log + the release notes. jq is preinstalled on ubuntu-latest.
+          SUMMARY=$(jq -r '[.Results[]?.Vulnerabilities[]? | .Severity // "UNKNOWN"]
+            | group_by(.) | map("\(.[0]) \(length)") | join(", ")' trivy-report.json)
+          [ -n "$SUMMARY" ] || SUMMARY="no findings"
+          echo "$SUMMARY" > trivy-summary.txt
+          echo "Trivy summary: $SUMMARY"
+
+      - name: Upload Trivy report
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-trivy
+          path: trivy-report.json
+
+      - name: "Gate c: sign + verify (cosign keyless, public repos only)"
+        # Public-repo gate mirrors the build job: keyless signing requires a
+        # public repo + id-token. Private repos degrade to digest + scan
+        # (existing release.yml convention); the version tag is still
+        # digest-addressed and immutable either way.
+        if: github.repository_visibility == 'public'
+        env:
+          DIGEST: ${{ steps.gate-a.outputs.digest }}
+        run: |
+          set -euo pipefail
+          COSIGN_VERSION=2.5.0
+          curl -sSL "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64" -o /usr/local/bin/cosign
+          chmod +x /usr/local/bin/cosign
+          cosign version
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "${GITHUB_ACTOR}@users.noreply.github.com" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+      - name: "Idempotency gate + tag version (fail-closed, never overwrite)"
+        # AC-3: compare this build's staging digest against the existing
+        # :vX.Y.Z tag. Identical -> no-op; different -> fail closed (the
+        # operator deletes the tag/release and bumps a fresh version); the
+        # version tag is never overwritten in place. Tag creation is
+        # digest-addressed (buildx imagetools create from the verified
+        # staging digest), so an unverified image is never addressable by
+        # a stable tag.
+        env:
+          DIGEST: ${{ steps.gate-a.outputs.digest }}
+        run: |
+          set -euo pipefail
+          VER_TAG="${IMAGE}:${VERSION}"
+          EXISTING=""
+          if RAW_EXIST=$(docker buildx imagetools inspect --raw "${VER_TAG}" 2>/dev/null); then
+            EXISTING=$(printf '%s' "$RAW_EXIST" | sha256sum | awk '{print "sha256:"$1}')
+          fi
+          if [ -n "$EXISTING" ]; then
+            if [ "$EXISTING" = "$DIGEST" ]; then
+              echo "No-op: ${VER_TAG} already points at ${DIGEST}; skipping tag creation."
+            else
+              echo ""
+              echo "ERROR: ${VER_TAG} exists at ${EXISTING} but this build produced ${DIGEST}."
+              echo "The version tag is immutable and will NOT be overwritten (AC-3)."
+              echo "Operator should run:"
+              echo "  # delete the existing image tag (repository Packages settings)"
+              echo "  gh release delete ${VERSION} --cleanup-tag   # if the release was also published"
+              echo "then push a fresh version-bumping commit to main."
+              exit 1
+            fi
+          else
+            echo "Creating tags ${VER_TAG} + ${IMAGE}:latest from ${DIGEST}"
+            docker buildx imagetools create \
+              --tag "${VER_TAG}" \
+              --tag "${IMAGE}:latest" \
+              "${IMAGE}@${DIGEST}"
+          fi
+
+      - name: Record image metadata (outputs + release-info artifact)
+        id: meta
+        run: |
+          set -euo pipefail
+          VER_TAG="${IMAGE}:${VERSION}"
+          # Canonical digest = what the version tag resolves to (operators pin
+          # this exact ref; `imagetools create` retags the original index bytes
+          # - verified in buildkit's combine(): a single index source returns
+          # the original descriptor - so this equals the verified staging
+          # digest; on the no-op path it is the pre-existing tag's digest).
+          RAW_TAG=$(docker buildx imagetools inspect --raw "${VER_TAG}")
+          TAG_DIGEST=$(printf '%s' "$RAW_TAG" | sha256sum | awk '{print "sha256:"$1}')
+          [ -n "$TAG_DIGEST" ] || { echo "version tag ${VER_TAG} not resolvable"; exit 1; }
+          REF="${IMAGE}@${TAG_DIGEST}"
+          {
+            echo "image=${IMAGE}"
+            echo "version=${VERSION}"
+            echo "commit=${COMMIT}"
+            echo "digest=${TAG_DIGEST}"
+            echo "ref=${REF}"
+            echo "trivy_summary=$(cat trivy-summary.txt 2>/dev/null || echo n/a)"
+          } > image-info.txt
+          cat image-info.txt
+          echo "digest=${TAG_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload image metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-info
+          path: image-info.txt
+
+      - name: "Final assert: version tag resolvable (+ signed, public repos)"
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+          if [ "${{ github.repository_visibility }}" = "public" ]; then
+            cosign verify "${IMAGE}:${VERSION}" \
+              --certificate-identity "${GITHUB_ACTOR}@users.noreply.github.com" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          fi
+
   publish:
     name: Publish
-    needs: [release, build]
+    needs: [release, build, image]
     if: needs.release.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
+      packages: read
     env:
       VERSION: v${{ needs.release.outputs.version }}
     steps:
@@ -314,6 +528,61 @@ jobs:
           ( cd artifacts && sha256sum "pi-autopilot-${VERSION}-source.tar.gz" >> SHA256SUMS )
           echo "Source archive written"
 
+      - name: Append Docker Image section to release notes
+        # AC-2: the release notes record version, commit, and the full
+        # immutable ghcr ref. Idempotent: the section is appended only when
+        # absent (rerun of an already-published release skips the edit).
+        run: |
+          set -euo pipefail
+          NOTES_PATH=$(find artifacts/release-notes -name '*.md' | head -n1)
+          [ -n "$NOTES_PATH" ] || { echo "no release notes found"; exit 1; }
+          INFO_PATH=$(find artifacts/image-info -name 'image-info.txt' | head -n1)
+          [ -n "$INFO_PATH" ] || { echo "no image metadata artifact found"; exit 1; }
+          IMAGE=""; COMMIT=""; DIGEST=""; REF=""; TRIVY=""
+          while IFS='=' read -r k v; do
+            case "$k" in
+              image) IMAGE="$v" ;;
+              commit) COMMIT="$v" ;;
+              digest) DIGEST="$v" ;;
+              ref) REF="$v" ;;
+              trivy_summary) TRIVY="$v" ;;
+            esac
+          done < "$INFO_PATH"
+          for v in IMAGE COMMIT DIGEST REF; do
+            [ -n "${!v}" ] || { echo "missing image metadata field: $v"; exit 1; }
+          done
+          if grep -q '^## 🐳 Docker Image' "$NOTES_PATH"; then
+            echo "Docker Image section already present in notes; skipping edit (idempotent)."
+          else
+            {
+              echo ""
+              echo "## 🐳 Docker Image"
+              echo ""
+              echo "- Image: ${IMAGE}:${VERSION} (multi-arch: linux/amd64, linux/arm64)"
+              echo "- Digest: ${DIGEST}"
+              echo "- Commit: ${COMMIT}"
+              echo "- Immutable ref: ${REF}"
+              echo "- Trivy scan (fail-on-critical): ${TRIVY}"
+              echo "- SBOM + SLSA provenance are published as OCI artifacts alongside the image."
+              echo ""
+              echo "Pull by version, then pin the immutable digest from above:"
+              echo ""
+              echo '```'
+              echo "podman pull ${REF}"
+              echo '```'
+              echo ""
+              echo "Verify the keyless signature (public repos):"
+              echo ""
+              echo '```'
+              echo "cosign verify ${REF} \\"
+              echo '  --certificate-identity "<github actor>@users.noreply.github.com" \'
+              echo '  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"'
+              echo '```'
+            } >> "$NOTES_PATH"
+            : > .notes-amended
+            echo "Docker Image section appended"
+          fi
+
       - name: Publish release (idempotent, digest-gated)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -356,6 +625,11 @@ jobs:
               exit 1
             fi
             echo "Existing release matches this build exactly; no-op publish (idempotent)."
+            # If this run appended the Docker Image section (it was absent
+            # before), amend the existing release's notes to include it.
+            if [ -f .notes-amended ]; then
+              gh release edit "${VERSION}" --notes-file "$NOTES_PATH"
+            fi
           else
             echo "Release ${VERSION} absent; creating + uploading."
             gh release create "${VERSION}" \
@@ -370,6 +644,28 @@ jobs:
             # but be explicit in case the repo default is draft.
             gh release edit "${VERSION}" --draft=false
           fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: "Assert GHCR image is resolvable (AC-1 closure)"
+        # A release never completes without its image: re-resolve the digest
+        # ref and the :vX.Y.Z tag against GHCR before the asset-set assert.
+        # Login so the assert works whether the GHCR package is public or
+        # private (job has packages: read).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          INFO_PATH=$(find artifacts/image-info -name 'image-info.txt' | head -n1)
+          REF=""
+          while IFS='=' read -r k v; do
+            [ "$k" = "ref" ] && REF="$v"
+          done < "$INFO_PATH"
+          [ -n "$REF" ] || { echo "no image ref in image-info metadata"; exit 1; }
+          docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin <<< "${GITHUB_TOKEN}"
+          docker buildx imagetools inspect "${REF}"
+          docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}"
 
       - name: Assert complete asset set (AC-1 closure)
         run: |

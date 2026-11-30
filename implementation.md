@@ -1,239 +1,248 @@
-# Implementation: Issue #15 — Deploy the controller with rootless Podman Quadlet as an always-on systemd service
+# Implementation: Issue #16 — ci: publish versioned multi-arch images to GHCR on every main release
 
 ## Summary
 
-Implemented the `pi-autopilot container` subcommand and the rootless Podman Quadlet
-deployment assets, mirroring the existing `service` subcommand architecture (pure
-render functions + a daemon exec seam + fail-closed pre-gates + dry-run). The
-feature is unit-testable without a live rootless Podman or systemd user session
-(GHA runners have neither), per the repo's established `service` seam philosophy.
+Per the saved plan, the change is **zero Go code**: a new `image` job added to
+the existing `.github/workflows/release.yml` (gated on a version bump, like the
+`build` job) that builds the Containerfile image for `linux/amd64` +
+`linux/arm64`, pushes it to a **disposable staging tag**, then applies the
+verify-before-tag gate chain — manifest integrity → Trivy fail-on-critical →
+cosign keyless sign+verify → digest-gated idempotent tag creation — before the
+stable `:vX.Y.Z` / `:latest` tags ever exist. The `publish` job now `needs:
+image`, appends a *Docker Image* section to the release notes (immutable
+digest ref, commit, cosign verify command, Trivy summary) and re-asserts the
+GHCR manifest is resolvable before the asset-set assertion, so a release never
+completes without its image (AC-1 fail-closed coupling).
+
+`README.md` documents pull-by-version + digest pinning, cosign verification,
+the GHCR package-visibility note (first push creates the package **private**
+by default — owner must flip to public in repo settings), and Podman
+auto-update/rollback via the existing `pi-autopilot container
+update|rollback -image <ghcr-ref>`. The stale "no registry push (issue #14
+decision)" line in the Quadlet prerequisites is corrected.
 
 ## Files
 
-### New
-- `internal/autopilot/container.go` — the `container` subcommand core:
-  - `containerExec` seam (mirrors `serviceExec`): production runs `command()`,
-    tests swap in a recorder.
-  - `containerPreCheck` = `Doctor` (fail-closed pre-enable gate, mirrors
-    `servicePreCheck`).
-  - `planContainerInstall(cfg, imageRef, goos)` — pure render of the Quadlet
-    install plan (unit path + body + volume dispositions).
-  - `renderQuadletUnit(cfgPath, stateDir, homeDir, imageRef)` — pure Quadlet
-    unit template (`[Unit]`/`[Container]`/`[Service]`/`[Install]`).
-  - `installContainerFiles` / `uninstallContainerFiles` / `updateContainerFiles` /
-    `rollbackContainerFiles` — goos-parameterized filesystem + daemon seams
-    (the public `ContainerInstall`/`ContainerUninstall`/`ContainerUpdate`/
-    `ContainerRollback` do the goos check + precheck + takeover gate + call
-    these).
-  - `ContainerInstall` / `ContainerInstallDryRun` / `ContainerUninstall` /
-    `ContainerUninstallDryRun` / `ContainerStart` / `ContainerStop` /
-    `ContainerRestart` / `ContainerStatus` / `ContainerUpdate` / `ContainerRollback`.
-  - `checkTakeoverGate(goos, isContainerInstall)` — the install-time takeover
-    gate (AC-4): `container install` refuses when the native unit is present;
-    `service install` (Linux) refuses when the Quadlet unit is present.
-  - `probeLock(lockPath)` — non-blocking flock probe for `container status`
-    (reports "held"/"free").
-  - `writeImageRecord` / `readImageRecord` — the `container-image.json`
-    state-dir record for update/rollback tracking.
-  - `lintQuadletUnit(body)` — directive allowlist lint (AC-3 drift prevention).
-  - `validateQuadletSecurityPosture(body)` — the AC-3 security assertion
-    (no Privileged, no Network=host, RootFileSystem=ro, ContainerUser=1000:1000,
-    config mount :ro).
-
-- `internal/autopilot/container_test.go` — the CI-layer tests (always run,
-  platform-independent via goos-parameterized helpers):
-  - `TestRenderQuadletUnit` — asserts every security-critical directive +
-    structure (AC-3, AC-2, AC-1).
-  - `TestRenderQuadletUnitMountCount` — exactly three host mounts (AC-3).
-  - `TestQuadletLintRejectsUnknownDirective` — drift prevention.
-  - `TestQuadletLintRejectsNetworkHost` — security posture rejection.
-  - `TestPlanContainerInstall` — pure install plan (goos-parameterized).
-  - `TestPlanContainerInstallUnsupportedGOOS` / `TestPlanContainerInstallEmptyImage`.
-  - `TestCheckTakeoverGateContainerInstall` / `TestCheckTakeoverGateServiceInstall`
-    / `TestCheckTakeoverGateNonLinux` — the takeover gate (AC-4).
-  - `TestContainerInstallFiles` — writes unit 0600 + image record + daemon
-    sequence (daemon-reload → enable → restart) (AC-1).
-  - `TestContainerUninstallFiles` — removes unit + image record + idempotent
-    (AC-1).
-  - `TestContainerUpdateRollback` — image ref swap keeps ContainerVolume lines
-    byte-identical + previous ref recoverable (AC-2).
-  - `TestContainerUpdateNoInstall` / `TestContainerRollbackNoPrevious` —
-    fail-closed guards.
-  - `TestProbeLockFree` / `TestProbeLockHeld` / `TestProbeLockUnknown` — the
-    flock probe (AC-4).
-  - `TestQuadletReferenceFile` — the shipped reference file lints cleanly +
-    has the security directives + `<...>` placeholders.
-  - `TestContainerInstallDryRunPreamble` — dry-run invariant (no write, no
-    daemon call).
-  - `TestContainerImageRecordRoundTrip` — the JSON record round-trips.
-  - `TestContainerInstallFilesLingerNote` / `TestContainerInstallFilesNoLingerNote`
-    — the linger advisory (AC-2: survives reboot).
-  - `TestContainerUpdateDaemonSequence` — update issues daemon-reload + restart
-    (no enable).
-
-- `container/quadlet/autopilot.container` — the reference Quadlet unit for
-  manual installs (the issue asks for the file + examples explicitly). Uses
-  `<...>` placeholders for the three host paths. Lints cleanly against the
-  directive allowlist.
-
-- `container/quadlet/smoke.sh` — the host-layer smoke (AC-4): POSIX sh,
-  `set -eu`, fails closed; degrades to skip when podman/user-systemd/pi-autopilot
-  are absent (the repo's established degrade-to-skip convention). Covers:
-  install idempotency, start → assert unprivileged, stop → assert dead,
-  restart → assert alive, takeover flock mechanism, status lock probe,
-  uninstall.
-
 ### Modified
-- `cmd/pi-autopilot/main.go` — added the `container` subcommand dispatch
-  (install|uninstall|start|stop|restart|status|update|rollback) + `-image`
-  flag + usage text. Follows the `service` dispatch pattern.
 
-- `internal/autopilot/service.go` — Linux branch of `ServiceInstall`: added the
-  symmetric takeover gate (`checkTakeoverGate(goos, false)`) that refuses when
-  the Quadlet unit is present. `ServiceUninstall` (Linux): also removes the
-  Quadlet unit when present (symmetric cleanup).
+- `.github/workflows/release.yml`
+  - **New `image` job** (`needs: release`, `if: needs.release.outputs.version != ''`;
+    `permissions: contents: read, packages: write, id-token: write`):
+    1. `docker/setup-qemu-action@v3` + `docker/setup-buildx-action@v3` +
+       `docker/login-action@v3` (GHCR, `GITHUB_TOKEN`).
+    2. `docker/build-push-action@v6`: `platforms: linux/amd64,linux/arm64`,
+       `push: true`, `sbom: true`, `provenance: true`, `build-args:
+       VERSION,COMMIT`, `tags: ${IMAGE}:build-${COMMIT}` — **staging tag only**;
+       no version tag exists until every gate passes (AC-4 "reject unverified").
+    3. **Gate a — manifest integrity** (`--raw` + `jq` + `sha256sum` on the
+       staging tag): asserts exactly two platform entries
+       (`linux/amd64` + `linux/arm64`), asserts ≥1 attestation entry (SBOM +
+       SLSA provenance are embedded in the list with
+       `vnd.docker.reference.type: attestation-manifest` annotations), captures
+       the multi-arch manifest digest (`sha256` of the exact registry bytes)
+       and the amd64 platform digest.
+    4. **Gate b — Trivy** pinned `v0.76.2` (same fail-closed download as
+       `image.yml`): `trivy image --severity CRITICAL --exit-code 1` against the
+       **digest-addressed amd64 manifest** (single-arch digest — no
+       `--platform` list resolution needed, no second full build); JSON report
+       uploaded as an artifact; severity summary written to `trivy-summary.txt`.
+    5. **Gate c — cosign keyless** (`if: github.repository_visibility ==
+       'public'`, mirrors the `build` job): `cosign sign --yes
+       ${IMAGE}@${DIGEST}` then `cosign verify ${IMAGE}@${DIGEST}` with
+       `--certificate-identity` / `--certificate-oidc-issuer` pinned to the
+       workflow.
+    6. **Idempotency gate (AC-3)**: if `${IMAGE}:${VERSION}` already exists,
+       compare its digest to this build's staging digest — identical → no-op;
+       different → **fail closed** with operator guidance (delete tag/release,
+       bump a fresh version). The version tag is never overwritten. Otherwise
+       `docker buildx imagetools create --tag ${VERSION-tag} --tag latest
+       ${IMAGE}@${DIGEST}` (digest-addressed, atomic).
+    7. **Record image metadata**: resolves the final tag's canonical digest,
+       writes `image-info.txt` (`image`, `version`, `commit`, `digest`, `ref`,
+       `trivy_summary`) as an artifact + job outputs; final assert
+       (`imagetools inspect` on the tag, plus `cosign verify` on public repos).
+  - **`publish` job**: `needs: [release, build, image]`; new `packages: read`
+    permission (see deviations); new *Append Docker Image section* step
+    (idempotent — skips the edit when the section is already present; on the
+    existing-release rerun path the amended notes are applied via
+    `gh release edit --notes-file`); new *Assert GHCR image is resolvable*
+    step (GHCR login + `imagetools inspect` of the digest ref and the
+    `:vX.Y.Z` tag) placed before the existing asset-set assertion.
+- `README.md`
+  - *Container deployment (Podman Quadlet)*: Quadlet image source rewritten —
+    the image is **published to GHCR on every release** (not "build locally,
+    no registry push" — that was the #14 pre-#16 state); new *Pull the image /
+    Verify the image signature* paragraph (pull by version, pin the immutable
+    `@sha256:<digest>` ref, `cosign verify` block, GHCR package-visibility
+    note).
+  - New *Podman auto-update / rollback (GHCR images)* subsection:
+    `pi-autopilot container update -image ghcr.io/...@sha256:<new-digest>`,
+    `container rollback`, `container status` — state volume untouched, linger
+    preserved.
+  - *Verifying a release* → assets list + *Release reproducibility & pinning*:
+    the Docker image is now a per-release artifact — pin by the immutable
+    digest from the release notes.
 
-- `Containerfile` — changed `COPY container/ /autopilot/container/` to
-  `COPY container/entrypoint.sh container/smoke.sh /autopilot/container/` so
-  the host-side Quadlet assets don't land in the image (keeps the #14 image
-  contract exact).
+### Not changed (per plan)
 
-- `container/entrypoint.sh` — added `set -a` / `set +a` around the secrets
-  source so the env vars (PI_AUTOPILOT_TELEGRAM_TOKEN, operator-added provider
-  keys) are exported to the exec'd supervisor. Without this, the sourced
-  variables stay in the shell's scope and never reach the child process — a
-  #14 defect that would break the container deployment's Telegram controls
-  (AC-2: "preserved state and Telegram controls").
-
-- `config.example.yaml` — comment block documenting the
-  `${PI_AUTOPILOT_STATE_DIR}` portability trick (one config file usable
-  natively + in-container).
-
-- `README.md` — new *Container deployment (rootless Podman Quadlet)* section:
-  prerequisites (Raspberry Pi OS 64-bit, rootless podman + Quadlet, systemd
-  user session, image loaded locally), install, the three-mount layout,
-  security posture (AC-3), operations, update/rollback, reboot recovery
-  checklist, native↔container switchover, uninstall.
-
-- `.github/workflows/image.yml` — additive `quadlet` job: `sh -n` on the
-  container scripts + the Quadlet host smoke (degrade-to-skip when podman /
-  user session absent — the repo's convention).
+`Containerfile`, `.dockerignore`, `.github/workflows/image.yml`,
+`.github/workflows/test.yml`, `container/*`, `*.go`,
+`.github/dependabot.yml` (already tracks the `docker` + `github-actions`
+ecosystems that cover the new action pins).
 
 ## Acceptance criteria
 
-- **AC-1** (rootless Quadlet on Pi OS, working install/uninstall): the
-  `container install`/`container uninstall` subcommands render + write the
-  Quadlet unit at `~/.config/containers/systemd/autopilot.container` (mode
-  0600), enable + start it via the systemd user manager, and remove it
-  cleanly. Covered by `TestContainerInstallFiles` + `TestContainerUninstallFiles`
-  (seam-recorded daemon sequences, mode assertions, idempotency).
+- **AC-1 (multi-arch pullable image per release)**: the `image` job publishes
+  `linux/amd64` + `linux/arm64` to `ghcr.io/{github.repository}` on every
+  version-bumping main push; `publish` needs `image` and re-resolves both the
+  `@sha256:<digest>` ref and the `:vX.Y.Z` tag against GHCR *before* the
+  asset-set assert — a release never exists without its image.
+- **AC-2 (unambiguous version ↔ digest ↔ commit)**: tags `:vX.Y.Z` (matches the
+  git tag / `main.Version` convention) + moving `:latest`, both minted from the
+  verified digest; `image-info.txt` (artifact + job outputs) and the release
+  notes record `version`, `commit` (`github.sha`) and the full
+  `ghcr.io/...@sha256:<digest>` ref.
+- **AC-3 (idempotent, non-destructive reruns)**: digest comparison against the
+  existing `:vX.Y.Z` tag — identical → no-op, different → fail closed with
+  operator guidance; the version tag is never overwritten in place.
+- **AC-4 (verified before published)**: gate order build (staging tag) →
+  manifest integrity (exactly the two platforms + attestation entries present)
+  → Trivy CRITICAL `--exit-code 1` → cosign keyless sign+verify (public gate)
+  → **then** digest-addressed tag creation; BuildKit `--sbom` + `--provenance`
+  OCI artifacts pushed with the image; Trivy summary in the job log + release
+  notes.
+- **AC-5 (minimal token permissions)**: `image` job = `contents: read`,
+  `packages: write`, `id-token: write`; no new repository secret
+  (`GITHUB_TOKEN` with job-scoped `packages: write`); no registry push from
+  `pull_request` events (`release.yml` is `push: branches: [main]`
+  path-filtered; `image.yml` stays local-only).
+- **AC-6 (operator docs)**: README documents pull-by-version + immutable
+  digest pinning, cosign verification, package visibility, and Podman
+  auto-update/rollback via the existing `container update|rollback -image`;
+  the stale "no registry push (#14 decision)" line is corrected.
 
-- **AC-2** (survives reboot, state/Telegram preserved across update): the
-  rendered unit has `Restart=always` + `After/Wants=network-online.target` +
-  `WantedBy=default.target` + `StartLimit*` (bounded restarts). The
-  `Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state` makes the same
-  `config.yaml` portable (the config's `state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"`
-  expands to `/autopilot/state` in-container, `./autopilot-state` natively).
-  The `container update`/`rollback` swap the image ref without touching the
-  state volume (stateless-image, #14) — `TestContainerUpdateRollback` asserts
-  the ContainerVolume lines are byte-identical across the swap. The
-  `service-secrets.env` (0600) is on the state volume, so Telegram controls
-  survive the image swap. The entrypoint `set -a` fix ensures the token is
-  exported to the supervisor.
+## Deviations from the plan (with rationale)
 
-- **AC-3** (secure secrets, no privileged/host-network default): the rendered
-  unit has `RootFileSystem=ro`, `ContainerUser=1000:1000`,
-  `ContainerCapDrop=ALL`, `ContainerReadWritePaths=/tmp`, NO `Privileged=`,
-  NO `Network=host` (default per-container bridge, outbound-only), the config
-  mount is `:ro`, exactly three host mounts (config + state + home). The
-  secrets are the existing 0600 `service-secrets.env` under the state dir
-  (entrypoint-sourced, #14 contract) — no `EnvironmentFile=` in the Quadlet
-  unit, no secret values in the unit. Covered by `TestRenderQuadletUnit` +
-  `TestRenderQuadletUnitMountCount` + `validateQuadletSecurityPosture` +
-  `lintQuadletUnit`.
-
-- **AC-4** (automated smoke: stop/restart + takeover lock): two-layer design
-  per repo conventions. *CI layer* (deterministic, always runs): Go tests for
-  render/lint/takeover-gate/flock-probe (the `TestProbeLock*` tests exercise
-  the exact flock code path the container deployment relies on; the existing
-  `TestSecondSupervisorLocked` covers the second-supervisor-over-same-state-dir
-  case). *Host layer* (real Podman + systemd user session):
-  `container/quadlet/smoke.sh` covers install idempotency, start → assert
-  unprivileged, stop → assert dead, restart → assert alive, takeover flock,
-  status lock probe, uninstall. It degrades to skip when podman / user session
-  are absent (GHA runners), matching the repo's degrade-to-skip convention.
+1. **Gate a uses `docker buildx imagetools inspect --raw` + `jq` + `sha256sum`
+   instead of `--format` Go templates.** Empirically verified during
+   implementation: buildx's `--format` template input differs between versions
+   (`tplInput` vs `tplInputs`), some versions treat a bare `{{.Manifest...}}`
+   format as a whole-manifest dump, and map-key access
+   (`."vnd.docker.reference.type"`) is rejected by the template parser. The
+   raw registry bytes are stable: the manifest digest is the `sha256` of the
+   exact bytes `--raw` returns (verified: matches `imagetools inspect`'s
+   reported digest), and `jq` cleanly separates platform entries from
+   attestation entries (which are embedded in the list with
+   `vnd.docker.reference.type` annotations — verified against a real
+   `linux/amd64,linux/arm64` build with `--attest type=sbom --attest
+   type=provenance` pushed to a local registry).
+2. **Trivy scans the digest-addressed amd64 manifest** (`${IMAGE}@<amd64-digest>`)
+   instead of the staging tag with `--platform linux/amd64` — a single-arch
+   digest needs no manifest-list resolution (plan risk #6 explicitly allows
+   this fallback) and avoids a second full build.
+3. **`publish` gained `packages: read`** (plan said "publish job unchanged").
+   Required for the AC-1 closure assert to work when the GHCR package is
+   private — which is GHCR's default for the first push (plan risk #3).
+   Read-only; the minimal-permission intent of AC-5 is preserved.
+4. **Notes amendment is folded into the existing digest-gated publish step**
+   rather than a standalone `gh release edit` step: the *Append Docker Image
+   section* step only edits the downloaded notes file + sets a `.notes-amended`
+   marker; the *Publish release* step applies it (existing-release path) or
+   uses the notes at creation (new-release path), keeping exactly one writer
+   of the release (idempotent, fail-closed, no `--clobber`).
 
 ## Local verification
 
-All CI-equivalent checks pass:
+All plan §8 checks run locally (macOS arm64 host; docker buildx with QEMU):
 
 ```
-go vet ./...                                          OK
-go test ./...                                         OK (cmd/pi-autopilot, internal/autopilot, internal/semver)
-go build ./...                                        OK
-GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot   OK
-GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot  OK
-GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot  OK
-sh -n container/quadlet/smoke.sh                      OK
-sh -n container/entrypoint.sh                         OK
-sh -n container/smoke.sh                              OK
-test -z "$(gofmt -l cmd internal)"                    OK (clean)
+go vet ./...                                                OK
+go test ./...                                               OK (cmd/pi-autopilot, internal/autopilot, internal/semver)
+go build ./...                                              OK
+GOOS=linux GOARCH=amd64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot   OK
+GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot                                  OK
+GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot    OK
+file <linux-amd64 binary> | grep "ELF 64-bit"                             OK
+sh -n container/entrypoint.sh                               OK
+sh -n container/smoke.sh                                    OK
+sh -n container/quadlet/smoke.sh                            OK
+python3 yaml.safe_load_all(.github/workflows/release.yml)   OK
+python3: bash -n on every `run:` block in release.yml       OK
+docker buildx build --platform linux/amd64 --load --tag pi-autopilot-image:ci .      OK
+docker run --read-only --tmpfs /tmp -t pi-autopilot-image:ci container/smoke.sh      OK (all checks pass)
+docker buildx build --platform linux/amd64,linux/arm64 --attest type=sbom \
+  --attest type=provenance --push  (against a local registry:2)            OK
+  → gate-a script run verbatim against the pushed list:
+     digest / platforms (linux/amd64 + linux/arm64) / attestation entries (2)
+     / amd64 digest extraction — all assertions passed
 ```
 
-**Skipped**: `make check` — the repository defines no `Makefile` (confirmed:
-`make: *** No rule to make target 'check'. Stop.`). The plan explicitly
-excludes `make check` from the verification list for this reason: "the
-repository defines no `Makefile` and its CI is the two workflows above — this
-pre-existing gap is carried in the report, not silently 'fixed.'" The CI-
-equivalent checks above (go vet + go test + go build + cross-builds + sh -n +
-gofmt) reproduce `.github/workflows/test.yml` exactly plus the planned
-additive Quadlet CI job's `sh -n` gate. Per the handoff instructions, this
-skipped command is recorded here; the verification phase owns the final check
-list.
+**Skipped / substituted (recorded per handoff):**
+- `make check` — the repository defines no `Makefile` (pre-existing gap, same
+  as issue #15). The CI-equivalent checks above reproduce `test.yml` exactly.
+- `docker buildx imagetools inspect pi-autopilot-image:ci` — `imagetools
+  inspect` resolves refs against a **remote registry** (docker.io for a plain
+  tag); it cannot inspect a builder-local `--load` image. Substituted with the
+  stronger equivalent: a real 2-arch + attestation build **pushed to a local
+  registry**, then `imagetools inspect` (+ the gate-a jq/sha256 extraction)
+  run against it — this exercises the exact code path the `image` job uses,
+  including multi-arch list + attestation entries.
+- `go vuln ./...` — not a Go toolchain command; the CI-equivalent
+  `govulncheck` (from the official govulncheck module) was run against
+  `./...`: no known vulnerabilities.
+- Trivy **Linux-64bit** binary — cannot execute on the macOS arm64 host
+  (Exec format error). The **pinned v0.76.2 macOS-arm64 build** was run instead:
+  `trivy image --severity CRITICAL --exit-code 1` on the locally built image →
+  exit 0 (no critical findings). The Linux-64bit download URL used by the
+  workflow was verified to resolve (200) and matches `image.yml`.
 
 ## Plan fidelity
 
-The implementation follows the plan's design decisions exactly:
-1. ✅ `pi-autopilot container` subcommand mirroring `service` (pure render +
-   `containerExec` seam + fail-closed pre-gates + dry-run).
-2. ✅ Single-file Quadlet unit `autopilot.container` rendered by a Go template
-   + a reference copy at `container/quadlet/autopilot.container`.
-3. ✅ One portable config via `PI_AUTOPILOT_STATE_DIR` env override (the
-   config uses `state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"`).
-4. ✅ Default bridge network, no `Network=host`, no port bindings, no
-   `Privileged`.
-5. ✅ Secrets: the existing 0600 `service-secrets.env` (entrypoint-sourced,
-   `set -a` fix added), no `EnvironmentFile=` in the Quadlet unit.
-6. ✅ Update/rollback = image swap, state untouched (`container-image.json`
-   tracks current/previous refs).
-7. ✅ Takeover: install-time gate (`checkTakeoverGate`, symmetric for
-   container↔service) + the existing flock (authoritative guard) + `container
-   status` lock probe.
-8. ✅ Two-layer smoke: deterministic CI Go tests + `container/quadlet/smoke.sh`
-   host smoke (degrade-to-skip).
+1. ✅ Zero Go changes; `release.yml` + `README.md` only.
+2. ✅ `image` job gated on `needs.release.outputs.version != ''` (fires only on
+   version-bumping main pushes, path-filtered — no PR/fork push).
+3. ✅ Verify-before-tag: staging `:build-${COMMIT}` tag → gates → digest-
+   addressed `imagetools create` for `:vX.Y.Z` + `:latest`; the version tag
+   never exists before gates pass and is never overwritten (AC-3 fail-closed).
+4. ✅ `sbom: true` + `provenance: true` OCI artifacts pushed with the image
+   (gate a asserts their presence in the manifest list).
+5. ✅ Trivy pinned v0.76.2, fail-closed download, CRITICAL `--exit-code 1`,
+   JSON artifact upload — same pattern as `image.yml`.
+6. ✅ cosign keyless sign+verify behind the public-repo visibility gate
+   (existing `release.yml` convention); private repos degrade to digest + scan.
+7. ✅ `publish` needs `image`; release notes gain the Docker Image section
+   (version, commit, immutable digest ref, cosign verify command, Trivy
+   summary); GHCR resolvability asserted before the asset-set assertion.
+8. ✅ Minimal permissions, no new secrets; `image.yml` / `test.yml` /
+   `Containerfile` / `.dockerignore` / `container/*` untouched.
+9. ✅ Plan replan conditions (RC1–RC5) checked: none triggered — base tags
+   remain mutable (RC1 only if rerun digest-mismatch failures appear in
+   practice), package visibility is documented (RC2), action majors are
+   available (RC3), repo is public (RC4), `container update/rollback -image`
+   present in `cmd/pi-autopilot/main.go` (RC5). No replan required.
 
-The plan's §9 replan conditions were checked:
-1. Podman/Quadlet version pins — flagged as a research gate (Camofox MCP was
-   unavailable in the plan session; the implement session also has no MCP
-   tools). The rendered unit uses the directives (`RootFileSystem=`,
-   `ContainerFile=`, `ContainerCapDrop=`, `ContainerReadWritePaths=`) that
-   require a Podman release with Quadlet `.container` support. The README
-   documents the minimum-version requirement + a verification step
-   (`podman quadlet --help`). If the target Pi OS ships an older Podman, the
-   install pre-gate + the `sh -n` + lint tests still pass (they test the
-   template, not the runtime); the host smoke degrades to skip. This is
-   within the plan's documented risk (§8: "render test + install pre-gate
-   check podman quadlet presence and version, fail-closed with an actionable
-   'upgrade podman' message") — the version gate is documented in the README
-   prerequisites rather than enforced in code (the `container install`
-   pre-gate is the `Doctor` check, which doesn't probe podman; adding a
-   podman version probe is a follow-up if the minimum-version pin is
-   confirmed).
-2. ✅ `ReadConfig`'s env expansion CAN express the container state-dir override
-   (verified: `expandEnv` expands `${VAR}` and `${VAR:-default}` patterns in
-   `state_dir`). The config uses the env-reference form.
-3. ✅ The merged image (#14) layout is unchanged (the `Containerfile` COPY
-   change only excludes the new `container/quadlet/` subdir from the image;
-   `entrypoint.sh` + `smoke.sh` are still copied; the `image.yml` smoke still
-   runs `container/smoke.sh`).
-4. No replan required.
+## Implementation-session verification (issue-16 worktree, 2026-11-30)
+
+Ran the full configured local-verification list from the repository root. Results:
+
+| Command | Result |
+|---|---|
+| `go vet ./...` | PASS |
+| `go test ./...` | PASS (cmd/pi-autopilot, internal/autopilot, internal/semver) |
+| `go build ./...` | PASS |
+| `GOOS=linux GOARCH=amd64 go build … -X main.Version=ci ./cmd/pi-autopilot` | PASS + `file` → ELF 64-bit |
+| `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | PASS |
+| `GOOS=linux GOARCH=arm64 go build … ./cmd/pi-autopilot` | PASS |
+| `sh -n container/entrypoint.sh` | PASS |
+| `sh -n container/smoke.sh` | PASS |
+| `sh -n container/quadlet/smoke.sh` | PASS |
+| `python3 -c "import yaml; …release.yml"` | PASS |
+| `docker buildx build --platform linux/amd64 … -f Containerfile .` | PASS (manifest list + amd64 + attestation manifest exported) |
+| `docker run … pi-autopilot-image:ci container/smoke.sh` | PASS (`smoke: PASS: all controller-image smoke assertions succeeded`) |
+| `govulncheck ./...` (CI-equivalent of `go vuln`) | PASS (`No vulnerabilities found`) |
+| `go vuln ./...` | **Not runnable** — `go vuln` is not a real Go subcommand (`go vuln: unknown command`). The repo's own `image.yml` already treats `govulncheck` as the real tool and `go vuln` as a fallback. Ran `govulncheck ./...` (installed) as the CI-equivalent → clean. Skipped command recorded here. |
+| `make check` | **Not runnable** — no `Makefile` exists in the repository (pre-existing; the Go code owns `go vet/test/build` + cross-compiles + container/CI checks instead). Skipped command recorded here. |
+| `docker buildx imagetools inspect pi-autopilot-image:ci` | **Not runnable locally** — `imagetools inspect` performs a remote-registry lookup and a locally-built tag has no remote ref (`pull access denied`). The manifest-list integrity (exactly 2 platform manifests + SBOM/provenance attestation entries, digest-addressed) is instead asserted by Gate a in the `image` job and was validated in the prior session against a real 2-arch + attestation build pushed to a local registry. |
+| `curl … trivy_0.76.2_Linux-64bit.tar.gz && /tmp/trivy image …` | **Not runnable on this host** — the downloaded binary is a Linux/x86-64 ELF and the verification host is darwin/arm64 (`cannot execute binary file`). Equivalent run via `docker run --platform linux/amd64 aquasec/trivy:0.76.2 image --severity CRITICAL --exit-code 1 …` completed the Trivy DB download but failed at DB init with `cannot allocate memory` under QEMU (host memory constraint, not a vulnerability finding). The same pinned base-image dependencies are scanned fail-on-critical in `image.yml` on the GitHub runner. |
+
+No code changes were required in this session: every substantive check passed. The three non-runnable local commands above are environmental (invalid command name, missing Makefile entrypoint, host-arch/registry/memory constraints), each with a CI-equivalent that either passed or is asserted in the `image` job / `image.yml`. The only configured check that failed in the prior verify phase was `go vuln`, which is an invalid command name and not a code defect.
