@@ -28,6 +28,24 @@ import (
 // it runs on its host (issue #9, AC-1).
 var Version = "dev"
 
+// Commit is the build-time source commit (full SHA). It defaults to "unknown"
+// and is meant to be overridden at release time with:
+//
+//	go build -ldflags "-X main.Commit=$SHA" ./cmd/pi-autopilot
+//
+// The release workflow injects the commit the tag points at so the running
+// binary reports not just its version but its exact source revision
+// (issue #13, AC-2).
+var Commit = "unknown"
+
+// versionReport renders the `version` subcommand output: the version, the
+// source commit, and the build target (GOOS/GOARCH). Pure function so it can
+// be unit-tested with default values (issue #13, AC-2).
+func versionReport() string {
+	return fmt.Sprintf("pi-autopilot %s\ncommit=%s\nGOOS=%s GOARCH=%s\n",
+		Version, Commit, runtime.GOOS, runtime.GOARCH)
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|bump|version> -config /path/config.yaml [options]")
 	fmt.Fprintln(os.Stderr, "  run: optional -once to process one issue then exit")
@@ -38,7 +56,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  discover-chat: show Telegram chat IDs after sending /start to your bot")
 	fmt.Fprintln(os.Stderr, "  service <install|uninstall|start|stop|restart|status>: manage the user-level system service (launchd or systemd user); -dry-run renders everything without applying")
 	fmt.Fprintln(os.Stderr, "  bump: bump SemVer version for new main commit")
-	fmt.Fprintln(os.Stderr, "  version: print the version and GOOS/GOARCH (zero dependencies, no config)")
+	fmt.Fprintln(os.Stderr, "  version: print the version, source commit, and GOOS/GOARCH (zero dependencies, no config)")
 }
 
 func main() {
@@ -62,10 +80,10 @@ func main() {
 
 	if action == "version" {
 		// Zero dependencies: no config read, no network, no credentials.
-		// Prints the version and the build target so a linux/arm64 build proves
-		// it runs on its host (issue #9, AC-1).
-		fmt.Println("pi-autopilot " + Version)
-		fmt.Printf("GOOS=%s GOARCH=%s\n", runtime.GOOS, runtime.GOARCH)
+		// Prints the version, the source commit and the build target so a
+		// linux/arm64 build proves it runs on its host (issue #9, AC-1) and an
+		// operator can inspect the exact source revision (issue #13, AC-2).
+		fmt.Print(versionReport())
 		return
 	}
 

@@ -580,7 +580,89 @@ pi-autopilot service uninstall
 - **Pre-enable checks**: `service install` runs the full `doctor` gate (git/gh/pi presence, `gh auth status`, managed Pi + models, key sources, remote endpoints) and fails closed before writing anything or enabling the unit. Fix the reported cause and re-run install.
 - **Idempotent & upgrade-safe**: re-running `service install` is safe — it does not erase `state.json`, worktrees, or your operator config, and it re-points the unit at the binary that is running now (bootout-before-bootstrap on macOS, unconditional `systemctl --user restart` on Linux).
 
-**Architecture & binary**: the unit always points at the *current* executable (`os.Executable()`), which is by definition built for the host architecture. Supported targets are `darwin/arm64`, `linux/arm64`, and `linux/amd64`; `pi-autopilot version` prints `GOOS/GOARCH` so you can confirm a build matches its host. The install output reports `platform: <os>/<arch>` and the resolved binary path. Release tags publish no per-arch binary artifacts, so for a different target build from source, e.g. `GOOS=linux GOARCH=arm64 go build -o pi-autopilot ./cmd/pi-autopilot`, then run that binary's `service install` on the target host.
+**Architecture & binary**: the unit always points at the *current* executable (`os.Executable()`), which is by definition built for the host architecture. Supported targets are `darwin/arm64`, `linux/arm64`, `linux/amd64`, and `darwin/amd64`; `pi-autopilot version` prints the version, the source commit, and `GOOS/GOARCH` so you can confirm a build matches its host and inspect its exact source revision. The install output reports `platform: <os>/<arch>` and the resolved binary path. Release tags now publish signed, checksummed per-platform binary artifacts — see the *Releases* section below.
+
+## Releases
+
+Every tagged main commit publishes an immutable set of GitHub Release assets: per-platform binaries, a release-level `SHA256SUMS`, per-binary CycloneDX SBOMs, keyless Sigstore signatures, and SLSA build provenance. GitHub release assets are append-only — a CI rerun never silently replaces a published asset; the workflow fails closed on any digest mismatch instead.
+
+### Published assets (per release `v<V>`)
+
+| Asset | Purpose |
+|---|---|
+| `pi-autopilot-v<V>-<goos>-<goarch>.tar.gz` | Binary + `README.md` + `config.example.yaml`, for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` |
+| `SHA256SUMS` | sha256sum lines for every asset (release-level) |
+| `pi-autopilot-v<V>-<goos>-<goarch>.tar.gz.sig` + `.sig.json` | Keyless Sigstore signature + bundle (public repos only) |
+| `pi-autopilot-v<V>-<goos>-<goarch>.tar.gz.sbom.json` | CycloneDX SBOM of the binary (public repos only) |
+| `pi-autopilot-v<V>-source.tar.gz` | `git archive` of the tagged commit (tracked files only = installation docs + config examples) |
+
+SLSA build provenance is stored in the GitHub attestation store (OCI), keyed by asset name + digest — it is not a separate release asset.
+
+### Installing from a release
+
+The release tarball ships the binary plus `README.md` and `config.example.yaml` (the installation docs + config example). No `curl | sh` script is required.
+
+```bash
+# 1. Download the asset matching your platform (example: Linux arm64 / Raspberry Pi)
+curl -LO https://github.com/<owner>/pi-autopilot/releases/download/v<V>/pi-autopilot-v<V>-linux-arm64.tar.gz
+
+# 2. Verify the checksum against the release-level SHA256SUMS
+curl -LO https://github.com/<owner>/pi-autopilot/releases/download/v<V>/SHA256SUMS
+# On Linux, `sha256sum -c`; on macOS use `shasum -a 256`:
+sha256sum -c SHA256SUMS --ignore-missing   # verifies every listed asset present locally
+
+# 3. Extract and run
+mkdir pi-autopilot && tar -xzf pi-autopilot-v<V>-linux-arm64.tar.gz -C pi-autopilot
+pi-autopilot/pi-autopilot version
+# Expected: pi-autopilot v<V>
+#          commit=<full-sha>
+#          GOOS=linux GOARCH=arm64
+
+# 4. Install the user-level service (see the System service section above)
+cp pi-autopilot/config.example.yaml config.yaml   # then edit config.yaml
+pi-autopilot/pi-autopilot service install -config config.yaml
+```
+
+**macOS**: same flow with the `darwin-arm64` (Apple Silicon) or `darwin-amd64` asset. The binary is not Apple-notarized; remove the quarantine attribute after download:
+
+```bash
+xattr -d com.apple.quarantine pi-autopilot/pi-autopilot
+```
+
+### Verifying a release
+
+Checksums (always available):
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+Keyless signature + bundle (public repos only; requires `cosign`):
+
+```bash
+cosign verify-blob --bundle pi-autopilot-v<V>-linux-arm64.tar.gz.sig.json \
+  pi-autopilot-v<V>-linux-arm64.tar.gz
+```
+
+SLSA build provenance (public repos only; attestation is in the GitHub attestation store):
+
+```bash
+cosign verify-attestation \
+  --predicate-type https://slsa.dev/provenance/v1 \
+  "pi-autopilot-v<V>-linux-arm64.tar.gz@sha256:<digest-from-SHA256SUMS>"
+```
+
+You can also view the attestation in the GitHub UI: Releases → the release → the asset → *Provenance*. The SBOM is the `.sbom.json` asset (CycloneDX JSON); inspect it with any CycloneDX-compatible tool.
+
+### Signing & provenance policy
+
+- **Keyless Sigstore**: binaries are signed and attested keylessly (no long-lived keys). Trust is anchored to the repository identity + the Sigstore public-good roots (Fulcio for signing, Rekor for transparency). No operator-managed key material is involved.
+- **SLSA provenance**: every binary carries SLSA v1 build provenance, emitted by `actions/attest-build-provenance@v4` and stored in the GitHub attestation store. Provenance binds the binary's digest to the exact commit, workflow, and runner that built it.
+- **Public-repo gate**: keyless signing and attestation require the repository to be **public** (Sigstore keyless + `id-token: write` on a public repo). When the repo is **private**, the sign/attest/SBOM steps are skipped by the `github.repository_visibility == 'public'` gate; verification then degrades to **checksums-only** (`SHA256SUMS`). The core asset set (4 platform tarballs + `SHA256SUMS` + source archive) is always published.
+- **Immutability**: published assets are append-only. A CI rerun compares the existing release's asset name + sha256 digests against this build and **fails closed on any mismatch** — it never re-uploads with `--clobber`. To re-publish after a genuine change, delete the release + tag (`gh release delete v<V> --cleanup-tag`) and let the next main commit bump a fresh version.
+- **Archive safety**: published archives are validated against a fail-closed denylist — `config.yaml`, bare `.env`, `autopilot-state/`, `service-secrets.env`, `*.log` are rejected. Only tracked files at the tagged commit are archived, so gitignored personal state cannot leak in.
+
+Rollback of a bad published release: `gh release delete v<V> --cleanup-tag`, or simply let the next main commit bump a fresh version (releases are immutable by design).
 
 **Dry-run**: preview an install or removal without touching the filesystem or the daemon. Nothing is written and no secret value is printed — only rendered artifacts, paths, modes, and the daemon actions that would run.
 
