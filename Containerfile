@@ -56,7 +56,7 @@ RUN set -eu && \
 # bookworm repos, which blocks the fail-on-critical Trivy image gate (AC-9).
 # Trixie ships zlib 1.3.1 (fixed), and the node base image provides the same
 # node user/group (uid/gid 1000) that the user-renaming step below repurposes.
-FROM node:22.23.5-trixie-slim AS runtime
+FROM node:26.13.1-trixie-slim AS runtime
 ARG TARGETARCH
 ARG UID=1000
 ARG GID=1000
