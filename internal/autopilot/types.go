@@ -21,6 +21,10 @@ type ModelProfile struct {
 	Provider string `yaml:"provider"`
 	ID       string `yaml:"id"`
 	Thinking string `yaml:"thinking"`
+	// Backend references a named inference backend from inference.backends.
+	// When set, provider/base_url/api_key are filled from the backend entry.
+	// A profile cannot mix backend with an explicit provider or base_url.
+	Backend string `yaml:"backend"`
 	// For external providers
 	BaseURL string `yaml:"base_url"` // Compatible endpoint URL (Ollama, OpenAI, Anthropic-compatible)
 	APIKey  string `yaml:"api_key"`  // API key if authentication required
@@ -58,6 +62,21 @@ type Config struct {
 	Milestone string `yaml:"milestone"`
 	Label     string `yaml:"label"`
 	StateDir  string `yaml:"state_dir"`
+	// SchemaVersion is the YAML schema version. Absent (0) = 1 (legacy).
+	// Only 1 is currently supported.
+	SchemaVersion int `yaml:"version"`
+	// Projects is the multi-project registry (issue #18). Empty/absent =
+	// legacy single-project mode. Non-empty = multi mode (top-level repo
+	// must be empty, manual_repo/manual_milestone rejected).
+	Projects []Project `yaml:"projects"`
+	// Inference holds named backends referenced by project model profiles.
+	Inference Inference `yaml:"inference"`
+	// Workers holds worker/resource policies. Validated and stored, but NOT
+	// enforced (no scheduling yet).
+	Workers Workers `yaml:"workers"`
+	// SelectedProjectID is set by SelectProject to the id of the selected
+	// project in multi mode. Empty in legacy mode. Not a YAML field.
+	SelectedProjectID string
 	// PiAgentDir locates the managed Pi agent directory (models.json); when
 	// set relative it resolves under StateDir. Default: <state_dir>/pi/agent.
 	PiAgentDir string `yaml:"pi_agent_dir"`
@@ -196,6 +215,18 @@ func ReadConfig(path string) (Config, error) {
 		cfg.Models[role] = profile
 	}
 	cfg.WebSearch.rawAPIKey = cfg.WebSearch.APIKey
+	// Capture raw api_key for project model profiles and inference backends
+	for i, p := range cfg.Projects {
+		for role, profile := range p.Models {
+			profile.rawAPIKey = profile.APIKey
+			p.Models[role] = profile
+		}
+		cfg.Projects[i] = p
+	}
+	for i, b := range cfg.Inference.Backends {
+		b.rawAPIKey = b.APIKey
+		cfg.Inference.Backends[i] = b
+	}
 
 	// Expand environment variables before validation
 	cfg = cfg.ExpandEnvironmentVariables()
@@ -354,6 +385,11 @@ func ReadConfig(path string) (Config, error) {
 	if cfg.ManualMilestone != "" && cfg.Milestone != "" {
 		return cfg, errors.New("cannot set both milestone and manual_milestone")
 	}
+	// Multi-project validation (issue #18): schema version, duplicate ids,
+	// duplicate repos, state dir safety, backend references, workers policy.
+	if err := validateProjects(cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
@@ -413,6 +449,37 @@ func (c Config) ExpandEnvironmentVariables() Config {
 	ws.BackendURL = expandEnv(ws.BackendURL)
 	ws.APIKey = expandEnv(ws.APIKey)
 	cfg.WebSearch = ws
+
+	// Expand project fields (issue #18)
+	for i, p := range cfg.Projects {
+		p.ID = expandEnv(p.ID)
+		p.Repo = expandEnv(p.Repo)
+		p.Milestone = expandEnv(p.Milestone)
+		p.Label = expandEnv(p.Label)
+		p.StateDir = expandEnv(p.StateDir)
+		for j, cmd := range p.CheckCommands {
+			p.CheckCommands[j] = expandEnv(cmd)
+		}
+		for role, profile := range p.Models {
+			profile.Provider = expandEnv(profile.Provider)
+			profile.ID = expandEnv(profile.ID)
+			profile.Thinking = expandEnv(profile.Thinking)
+			profile.Backend = expandEnv(profile.Backend)
+			profile.BaseURL = expandEnv(profile.BaseURL)
+			profile.APIKey = expandEnv(profile.APIKey)
+			p.Models[role] = profile
+		}
+		cfg.Projects[i] = p
+	}
+
+	// Expand inference backends (issue #18)
+	for i, b := range cfg.Inference.Backends {
+		b.Name = expandEnv(b.Name)
+		b.Provider = expandEnv(b.Provider)
+		b.BaseURL = expandEnv(b.BaseURL)
+		b.APIKey = expandEnv(b.APIKey)
+		cfg.Inference.Backends[i] = b
+	}
 
 	return cfg
 }
