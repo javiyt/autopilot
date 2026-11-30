@@ -349,6 +349,15 @@ func (a *App) recoverReviewVerdict(ctx context.Context, s State, issue Issue, an
 		prompt += "\nOperator note from after a previous failure (factor it into the verdict):\n" + s.RecoveryPrompt
 	}
 	prompt += "\nReviewer analysis:\n" + tailTruncate(analysis, 16000)
+	// Backend resource pool (issue #20, AC-2): this recovery pass is a real Pi
+	// session, so it must hold a lease on the review backend like any other
+	// stage. Nil pool (standalone legacy) is an immediate no-op; the lease is
+	// released exactly once via defer.
+	lease, err := a.pool.Acquire(ctx, PiProviderKey(profile), a.ctx.ID, "review", a.ctx.Priority)
+	if err != nil {
+		return PiResult{Err: err}, err
+	}
+	defer a.pool.Release(lease)
 	res := RunPi(ctx, a.cfg, a.checkout, "review", PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, true)
 	if res.Err != nil {
 		return res, fmt.Errorf("marker recovery pass failed: %w (log: %s)", res.Err, res.LogPath)
@@ -556,7 +565,16 @@ func (a *App) step(ctx context.Context, s State) error {
 				fmt.Fprintf(&report, "- `%s` (%s): BLOCKED (arch %s not native here; exit %d, log: %s)\n", check, checkSources[i], arch, res.ExitCode, a.artifact(issue.Number, logName))
 				continue
 			}
+			// Local-jobs bound (issue #20, AC-3): a deterministic check process is a
+			// LocalJob, not an inference session, so a saturated inference backend
+			// never stalls local verification. The pool is nil for a standalone
+			// legacy App (immediate no-op); max_local_jobs=0 is unlimited.
+			releaseLocal, err := a.pool.LocalJob(ctx)
+			if err != nil {
+				return err
+			}
 			res := runCheck(ctx, a.checkout, check, checkTimeout)
+			releaseLocal()
 			logName := fmt.Sprintf("checks/local-%s-%d.log", started.Format("20060102T150405.000000000"), i+1)
 			full := checkEvidence(check, checkSources[i], arch, headSHA, started.Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), res.ExitCode, res.TimedOut, res.Blocked, res.Cause) + "output:\n" + res.Output + "\n"
 			failedNow := res.ExitCode != 0

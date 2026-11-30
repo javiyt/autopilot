@@ -34,6 +34,11 @@ type App struct {
 	ctx          ProjectCtx
 	multiMode    bool
 	pollTelegram bool
+	// pool is the shared BackendPool (issue #20) that bounds this runner's Pi
+	// sessions by inference-backend capacity. It is set by the Supervisor for
+	// every runner (shared registry-wide) and is nil for a standalone legacy
+	// App, where every acquisition is an immediate no-op (feature-off).
+	pool *BackendPool
 }
 
 func NewApp(cfg Config, botToken string) (*App, error) {
@@ -85,6 +90,8 @@ func NewApp(cfg Config, botToken string) (*App, error) {
 	// A standalone App runs its own Telegram poll; a Supervisor-owned runner
 	// shares the registry poller (pollTelegram=false is set by the Supervisor).
 	a.pollTelegram = true
+	// pool is nil here: a standalone legacy App is feature-off (issue #20). The
+	// Supervisor assigns the shared pool to every runner after construction.
 	if botToken != "" {
 		a.telegram = NewTelegram(botToken, cfg.TelegramChatID)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -755,6 +762,18 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		handoff = "Existing plan (plan.md):\n" + truncate(a.readArtifact(s.Issue.Number, "plan.md"), 12000) + "\n"
 	}
 	prompt = handoff + prompt
+	// Backend resource pool (issue #20): acquire a session lease on this role's
+	// inference backend BEFORE launching Pi, so the endpoint's configured
+	// capacity is enforced across all projects. A nil pool (standalone legacy
+	// App) or an unenforced cap grants immediately (legacy no-op). The lease is
+	// released exactly once when the session ends, via defer (AC-1/AC-2: no
+	// lost slot on any exit path). The pre-flight probes above run before the
+	// acquire so a down remote fails fast without occupying a slot.
+	lease, err := a.pool.Acquire(ctx, PiProviderKey(profile), a.ctx.ID, role, a.ctx.Priority)
+	if err != nil {
+		return PiResult{Err: err}, err
+	}
+	defer a.pool.Release(lease)
 	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, readOnly)
 	if res.Err != nil {
 		return res, fmt.Errorf("%s (log: %s)", res.Err, res.LogPath)

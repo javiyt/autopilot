@@ -376,12 +376,13 @@ telegram_chat_id: 0
 #   repo          (required) owner/name format
 #   milestone     "" = inherit global milestone
 #   label         "" = inherit global label
-#   priority      int >= 0, default 0 (stored, not used for scheduling yet)
+#   priority      int >= 0, default 0 (tie-breaks the shared backend pool's waiters, issue #20)
 #   enabled       true = active, false = paused; absent = true
 #   state_dir     relative to config dir; absent = <global state_dir>/<id>
 #   check_commands  list of commands; absent = inherit global
 #   auto_merge    true/false; absent = inherit global auto_merge
 #   models        per-role overrides; absent roles inherit global
+#   max_inference_sessions  int >= 0, default 0 = unlimited (this project's own Pi-session cap, issue #20)
 #
 # Example: two projects with a shared global model default:
 #
@@ -423,6 +424,7 @@ telegram_chat_id: 0
 #       provider: omlx
 #       base_url: https://mac-studio:8000/v1
 #       api_key: "${OMLX_API_KEY}"  # env reference, never a literal key
+#       max_concurrent_sessions: 4  # >= 0, default 0 = unlimited (this backend's Pi-session cap, issue #20)
 #     - name: ollama-local
 #       provider: ollama
 #       base_url: http://localhost:11434
@@ -442,3 +444,5 @@ telegram_chat_id: 0
 #
 # workers:
 #   max_parallel: 1  # >= 1; bounds concurrent project runners under the Supervisor (issue #19); 0 = default 1
+#   max_inference: 0 # >= 0, default 0 = unlimited; GLOBAL cap on concurrent Pi sessions across ALL backends (issue #20)
+#   max_local_jobs: 0 # >= 0, default 0 = unlimited; registry-wide cap on concurrent local check processes (issue #20)

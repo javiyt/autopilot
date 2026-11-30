@@ -121,3 +121,92 @@ the fail-close rules for `/begin` and repo switching.
   `README.md`, `config.example.yaml`.
 - New: `internal/autopilot/{projectctx.go,supervisor.go,migrate.go,
   supervisor_test.go,migrate_test.go}`, `implementation.md`.
+
+---
+
+# Issue #20 — Schedule parallel Pi sessions by inference backend capacity
+
+## Problem
+`Supervisor.Work` bounds concurrent *project runners* (`workers.max_parallel`) but
+NOT the Pi sessions those runners launch. With `max_parallel` raised, every
+runner's `runStageIn` launches `RunPi` directly, so N projects sharing one
+inference backend spawn N simultaneous Pi child processes against the same
+endpoint. The backend has no session-capacity knob, and `/status` cannot show
+who is waiting on which backend.
+
+## Solution
+A single shared `BackendPool` (new `internal/autopilot/pool.go`) owned by the
+Supervisor and assigned to every runner. Every Pi session acquires a cancellable
+lease on its backend endpoint (keyed by `PiProviderKey`, so two config ids behind
+the same protocol share one endpoint cap) *before* the child process starts, and
+releases it exactly once via `defer` when the session ends. Deterministic local
+check processes are bounded separately by the pool's `LocalJob` semaphore so a
+saturated inference backend never stalls Go/Git/GitHub/local verification
+(AC-3). Scheduling is FIFO per backend, tie-broken by project `priority`
+(higher first) then config-order project id; each runner issues at most one
+outstanding request at a time, so FIFO + guaranteed release implies no
+starvation by construction.
+
+### Config keys (all default 0 = unenforced → legacy no-op)
+| Key | Scope | Meaning |
+|-----|-------|---------|
+| `inference.backends[].max_concurrent_sessions` | named backend | cap on concurrent Pi sessions on that endpoint (keyed by PiProviderKey) |
+| `projects[].max_inference_sessions` | project | this project's own concurrent-session cap |
+| `workers.max_inference` | registry | GLOBAL cap across ALL backends (composes with per-backend caps) |
+| `workers.max_local_jobs` | registry | cap on concurrent local check processes |
+
+### Wiring
+- `NewBackendPool(spec)` + `BuildPoolSpec(cfg)` derive the spec from the config;
+a legacy config yields a fully permissive pool.
+- `App.pool *BackendPool` — nil for a standalone legacy App (complete no-op);
+  set by `NewSupervisor` to the shared pool for every runner.
+- `App.runStageIn` acquires/releases a lease around `RunPi` (AC-1/AC-2); the
+  pre-flight probes run *before* the acquire so a down remote fails fast without
+  occupying a slot.
+- `App.recoverReviewVerdict` (the direct `RunPi` review bypass) also holds a
+  lease on the review backend (AC-2: every Pi session).
+- The local-check loop in the verify step acquires a `LocalJob` slot around each
+  `runCheck` (AC-3).
+- `Supervisor.Status()` appends a per-backend pool section (held/queue/wait
+  reason) — omitted when the pool is permissive, so feature-off registries render
+  byte-identical (AC-9).
+
+### Crash cleanup (AC-5)
+The pool is in-memory only: a supervisor crash destroys all leases and queues.
+Child Pi processes are already killed via `CommandContext`, so a dead supervisor
+holds nothing durable. A restart rebuilds a fresh pool from the same config with
+zero held leases and empty queues.
+
+### Legacy compatibility (AC-9)
+Every capacity key defaults to 0 = unlimited. A config with none of the new keys
+set yields a fully permissive pool; a standalone legacy App has a nil pool. Both
+are byte-identical no-ops at every call site.
+
+## Verification (run in the worktree)
+| Check | Command | Result |
+|-------|---------|--------|
+| Vet | `go vet ./...` | ✅ |
+| Build | `go build ./...` | ✅ |
+| Tests | `go test ./...` | ✅ |
+| Race | `go test -race ./...` | ✅ |
+| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Format | `gofmt -l internal/ cmd/` | ✅ (clean) |
+
+`go test -race` is an additional local-only check for the concurrency
+(AC-1/AC-2/AC-4/AC-5); CI does not run `-race`. `make check` is skipped: no
+`Makefile` exists in this repo (confirmed) — the CI-equivalent gate is
+`.github/workflows/test.yml`, which I ran above.
+
+## Files (issue #20)
+- New: `internal/autopilot/pool.go` (`BackendPool`, `Lease`, `Acquire`/`Release`/
+  `LocalJob`/`Status`, `BuildPoolSpec`), `internal/autopilot/pool_test.go`
+  (pool tests covering AC-1…AC-6).
+- Modified: `internal/autopilot/{projects.go}` (config fields
+  `InferenceBackend.MaxConcurrentSessions`, `Project.MaxInferenceSessions`,
+  `Workers.MaxInference`, `Workers.MaxLocalJobs`), `projectctx.go` (carries
+  `Priority`), `app.go` (`App.pool` + lease around `RunPi`), `steps.go` (lease
+  in `recoverReviewVerdict` + `LocalJob` in the check loop), `supervisor.go`
+  (shared pool build/assign + Status section + `priorityOf`),
+  `config.example.yaml` (documented the four new keys).
