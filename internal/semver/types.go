@@ -87,14 +87,14 @@ func (e *InvalidVersionError) Error() string {
 
 // ConventionalCommit represents a parsed conventional commit.
 type ConventionalCommit struct {
-	Type       string
-	Subject    string
-	Scope      string
-	Breaking   bool
-	HasFooter  bool
-	FooterKey  string
+	Type        string
+	Subject     string
+	Scope       string
+	Breaking    bool
+	HasFooter   bool
+	FooterKey   string
 	FooterValue string
-	Prefix     string
+	Prefix      string
 }
 
 // ConventionalCommits returns true if this is a valid conventional commit.
@@ -157,20 +157,20 @@ func ParseMessage(message string) *ConventionalCommit {
 // ClassifyCommitType classifies a commit type for version bumping.
 func ClassifyCommitType(t string) (string, bool) {
 	conventionalTypes := map[string]bool{
-		"feat":            true,
-		"fix":             true,
-		"perf":            true,
-		"refactor":        true,
-		"test":            true,
-		"docs":            true,
-		"chore":           true,
-		"build":           true,
-		"ci":              true,
-		"style":           true,
-		"revert":          true,
-		"bump":            true,
-		"dependencies":    true,
-		"security":        true,
+		"feat":         true,
+		"fix":          true,
+		"perf":         true,
+		"refactor":     true,
+		"test":         true,
+		"docs":         true,
+		"chore":        true,
+		"build":        true,
+		"ci":           true,
+		"style":        true,
+		"revert":       true,
+		"bump":         true,
+		"dependencies": true,
+		"security":     true,
 	}
 
 	if conventionalTypes[t] {

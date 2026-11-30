@@ -11,10 +11,10 @@ import (
 
 // ReleaseNote represents a single line in release notes.
 type ReleaseNote struct {
-	Type       string
-	Subject    string
-	Scope      string
-	FooterKey  string
+	Type        string
+	Subject     string
+	Scope       string
+	FooterKey   string
 	FooterValue string
 }
 
@@ -133,7 +133,7 @@ func GetTags(gitDir string) ([]string, error) {
 func BuildReleaseNotes(commits []ConventionalCommit) Notes {
 	var notes Notes
 	type noteKey struct {
-		Type string
+		Type    string
 		Subject string
 	}
 	noteMap := make(map[noteKey]ReleaseNote)
@@ -148,10 +148,10 @@ func BuildReleaseNotes(commits []ConventionalCommit) Notes {
 		existing, exists := noteMap[key]
 		if !exists {
 			notes = append(notes, ReleaseNote{
-				Type:       commit.Type,
-				Subject:    commit.Subject,
-				Scope:      commit.Scope,
-				FooterKey:  commit.FooterKey,
+				Type:        commit.Type,
+				Subject:     commit.Subject,
+				Scope:       commit.Scope,
+				FooterKey:   commit.FooterKey,
 				FooterValue: commit.FooterValue,
 			})
 		} else {

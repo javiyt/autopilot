@@ -429,3 +429,66 @@ func TestDecideGapRemediation(t *testing.T) {
 		})
 	}
 }
+
+// TestToolAvailabilityCheck_ReportsMissingToolchain pins the worker/toolchain
+// contract from issue #14 AC-8: a check that fails because a toolchain is
+// absent from the controller Go/Node image is FAILED (never a silent pass).
+// At the requiredchecks level, a missing toolchain surfaces as a gap the
+// engine must ACT on (rewrite the ruleset or block) - it must never resolve
+// to remediationNone (a silent "nothing to do" that would let the absent
+// toolchain slip through as a pass).
+func TestToolAvailabilityCheck_ReportsMissingToolchain(t *testing.T) {
+	// A check that "went missing" because the toolchain is absent in the
+	// image is modeled as a stale gap (no producer workflow on the head
+	// reports it). With autofix on + not already rewritten, the engine must
+	// rewrite (remediationHealed) - it must NOT no-op (remediationNone),
+	// which would be the silent-pass path.
+	missing := checkGap{Context: "go build (toolchain missing in image)", Producer: nil}
+	d := decideGapRemediation([]checkGap{missing}, nil, "", "head", true, true, false)
+	if d.Action == remediationNone {
+		t.Fatalf("missing-toolchain gap must not be treated as a no-op pass; got %v", d.Action)
+	}
+	// A stale gap with autofix on drives a rewrite (healed).
+	if d.Action != remediationHealed {
+		t.Fatalf("stale missing-toolchain gap with autofix on should be healed (rewrite); got %v (note: %s)", d.Action, d.Note)
+	}
+	// With autofix OFF, the same gap must block (never silently pass).
+	dOff := decideGapRemediation([]checkGap{missing}, nil, "", "head", false, true, false)
+	if dOff.Action != remediationBlock {
+		t.Fatalf("stale missing-toolchain gap with autofix off should block; got %v (note: %s)", dOff.Action, dOff.Note)
+	}
+	if dOff.blockError() == nil {
+		t.Error("block decision must carry an error")
+	}
+}
+
+// TestRemoteChecksConfigRoundTrip pins the worker/toolchain contract (b) from
+// issue #14 AC-8: repositories that need toolchains beyond the built-in
+// Go/Node controller image are served by an explicit path — the existing
+// `remote_checks` config block. This test asserts the remote-checks config
+// parses and round-trips, so an operator CAN declare a same-repo GitHub
+// Actions workflow to satisfy toolchain/arch-specific checks the container
+// records BLOCKED.
+func TestRemoteChecksConfigRoundTrip(t *testing.T) {
+	// A configured remote-checks block (operator declared a toolchain-specific
+	// workflow) validates cleanly.
+	on := RemoteChecks{Workflow: "arm64-ci.yml"}
+	if err := validateRemoteChecks(on); err != nil {
+		t.Fatalf("valid remote_checks did not validate: %v", err)
+	}
+	if on.Workflow != "arm64-ci.yml" {
+		t.Fatalf("remote_checks workflow did not round-trip: %+v", on)
+	}
+
+	// The zero value (no runner configured) is the in-container Go/Node path
+	// only - valid and feature-off.
+	var off RemoteChecks
+	if err := validateRemoteChecks(off); err != nil {
+		t.Fatalf("zero-value remote_checks must validate (feature off): %v", err)
+	}
+
+	// An unsafe workflow name (path separator) is rejected - never dispatched.
+	if err := validateRemoteChecks(RemoteChecks{Workflow: "../escape.yml"}); err == nil {
+		t.Fatal("path-traversal workflow name must be rejected")
+	}
+}

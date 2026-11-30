@@ -1,0 +1,25 @@
+# Pi Autopilot image build context (issue #14, AC-4/AC-5).
+#
+# Denylist that mirrors the release archive safety scan: nothing here may ever
+# leak credentials, state, worktrees or personal YAML into an image layer from
+# a dirty checkout. The build context still contains go.mod/go.sum, cmd/ and
+# internal/ (the go-build stage's inputs) plus container/ (the entrypoint +
+# smoke). Placeholders like config.example.yaml and .env.example are allowed —
+# they are not secrets.
+.git/
+.gitignore
+autopilot-state*/
+*.log
+config.yaml
+.env
+service-secrets.env
+*.pem
+*.key
+id_rsa*
+.DS_Store
+# CI/automation artifacts that must never ship in the image.
+implementation.md
+test.sh
+bin/
+.github/releases/
+dist/

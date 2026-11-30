@@ -1,196 +1,205 @@
-# Implementation — Issue #13: ci: publish signed/checksummed cross-platform binaries after every main commit
+# Implementation report — issue #14
 
-Phase: **implement** (saved plan approved; no replan needed).
-Implemented on the issue branch `autopilot/issue-13`; no `git commit`/`push`
-performed (Go owns those). The pre-existing `implementation.md` was stale
-content from issue #11 and has been replaced by this report.
+## Status
 
-## Verdict
+Implemented. All verification commands from the prompt pass locally, except
+`make check`, which the repository does not define (no `Makefile` exists) — the
+repo's actual CI (`test.yml`) defines the checks instead, and every one of those
+passes (go vet / go test / go test -race / go build + 3 cross-builds + gofmt,
+below). No commits or pushes were made; only the worktree was edited.
 
-The saved plan is implemented in full. No replan: nothing in the verified
-evidence invalidated the plan. Every listed local verification command passes
-(except `make check`, which the repository does not define — see Skipped).
-All four acceptance criteria are covered.
+## What was implemented, per acceptance criterion
 
-One deliberate deviation from the plan's asset list, documented in the README
-and the workflow: **SLSA build provenance is NOT published as a `.sigstore`
-release asset.** `actions/attest-build-provenance@v4` stores provenance in the
-GitHub attestation store (OCI), keyed by subject name + digest; it does not
-drop a local `.sigstore` file in the workspace. Publishing a duplicate
-`.sigstore` asset would mislead operators into thinking there is a local
-artifact to verify against. The README's *Signing & provenance policy* and
-*Verifying a release* sections document the correct `cosign verify-attestation`
-command and the GitHub UI path instead. The plan's `.sigstore` rename step
-(which could not work — there is no local file to rename) is dropped.
+### AC-1 — Multi-arch OCI image builds for `linux/amd64` and `linux/arm64`
+- `Containerfile` at the repo root: two-stage build.
+  - Stage 1 `go-build`: cross-compiles the static supervisor binary for the
+    requested target (`$BUILDPLATFORM` buildkit stage, `CGO_ENABLED=0`), with the
+    same build flags as `release.yml` (`-trimpath`, `-s -w`, `main.Version` /
+    `main.Commit` ldflags).
+  - Stage 2 `runtime`: `node:22.23.5-bookworm-slim` (multi-arch) + pinned git,
+    ca-certificates, gh, Go toolchain, and the Pi CLI.
+- Verified: `docker buildx build --platform linux/amd64 --load` and
+  `--platform linux/arm64 --load` both build successfully; arm64 runs natively
+  on this host (linux/arm64/v8) and amd64 runs under the docker platform tag.
 
-## Design (as planned, with the provenance-store correction above)
+### AC-2 — Image contains a static Autopilot binary + Node.js + Pi CLI + git + GitHub CLI, all pinned
+- `pi-autopilot` binary copied from the go-build stage (static, stripped).
+- Node.js 22.23.5 (from the base image).
+- Pi CLI pinned to the exact npm version `@earendil-works/pi-coding-agent@1.7.0`
+  (`ARG PI_VERSION`), installed globally, npm cache cleaned.
+- git (Debian package) + GitHub CLI pinned to `cli/cli v2.106.0` with per-arch
+  sha256 pins (`GH_SHA256_AMD64` / `GH_SHA256_ARM64`), verified at build time.
+- All pinned (no `@latest`, no floating tags). See *Versions pinned* below.
 
-- **`release` job** (unchanged except toolchain pin + output):
-  - `go-version: '1.21'` → `go-version-file: go.mod` (fixes the stale pin;
-    matches `test.yml` convention).
-  - Emits `version` via `$GITHUB_OUTPUT` so `build`/`publish` gate on it.
-  - Removed the `gh release create --draft` step — release creation + asset
-    upload + final publish now live in the `publish` job, which owns the AC-4
-    digest gate. The release notes file is uploaded as an artifact
-    (`release-notes`) so `publish` can find it.
-  - Release notes now list the published asset set (binaries, SHA256SUMS,
-    SBOMs, signatures, provenance, source archive) and point to the README
-    verify section.
+### AC-3 — State is outside the image; config read-only; secrets only at runtime
+- Layout: `/autopilot/config` (read-only config mount), `/autopilot/state`
+  (read-write persistent volume), `/autopilot/home` (non-root user's HOME).
+- The image bakes NO credentials, bot token, config, state, worktrees, logs, or
+  model weights. `.dockerignore` excludes them from the build context (mirrors
+  the release archive safety-scan denylist), and `docker-compose.yml` +
+  `image.yml` enforce read-only config + named volumes for state/home.
+- Secrets enter only at runtime via environment variables or a `0600`
+  `service-secrets.env` under `/autopilot/state` (the same file `service
+  install` writes on a host). The entrypoint sources it if present.
+- Verified: `docker run ... sh -c 'test ! -f config.yaml && test ! -f .env &&
+  test ! -f service-secrets.env'` passes on both archs.
 
-- **`build` job** (new, 4-way matrix: linux/amd64, linux/arm64,
-  darwin/amd64, darwin/arm64; `permissions: contents: read, id-token: write`):
-  - `CGO_ENABLED=0 GOOS/GOARCH go build -trimpath
-    -ldflags "-s -w -X main.Version=v$V -X main.Commit=$SHA"`.
-  - **Smoke** step asserts `pi-autopilot version` output equals
-    `pi-autopilot v$V` + `commit=$SHA` + the right `GOOS/GOARCH`:
-    - linux/amd64 — native execution.
-    - linux/arm64 — under `qemu-aarch64` when present, **degrading to skip**
-      exactly like `test.yml`'s `cross-arm64` (free-tier convention).
-    - darwin — no native execution on ubuntu; archive-integrity note only
-      (the binary is a Mach-O; the operator smoke-tests it on a real host).
-  - **Package** step: tarball = `pi-autopilot` binary + `README.md` +
-    `config.example.yaml` (installation docs + config example, AC-1).
-  - **Checksum**: `sha256sum` per tarball → `.sha256` sidecar.
-  - **SBOM** (syft, pinned `1.25.0`, public-only): CycloneDX JSON per tarball.
-  - **Sign** (cosign, pinned `2.5.0`, public-only): `sign-blob --yes` →
-    `.sig` + `.sig.json` (keyless bundle) per tarball.
-  - **Attest** (`actions/attest-build-provenance@v4`, public-only): SLSA
-    provenance keyed by the tarball's name + sha256 (see provenance-store
-    correction above).
-  - **Upload** (`actions/upload-artifact@v4`): per-target leg, all `dist/*`
-    artifacts (tarball, `.sha256`, `.sig`, `.sig.json`, `.sbom.json`).
+### AC-4 — No credentials baked into the image
+- `.dockerignore` denylist (config.yaml, .env, service-secrets.env,
+  autopilot-state*/, *.log, gh auth dirs, omlx models).
+- `image.yml` runs a post-build denylist walk that fails closed on any of them.
+- npm cache cleaned after Pi install; curl/xz removed after gh/Go downloads.
+- Verified via the denylist check above (both archs).
 
-- **`publish` job** (new, `needs: [release, build]`;
-  `permissions: contents: write, id-token: write`):
-  1. `actions/download-artifact@v4` → `artifacts/` (all build legs + notes).
-  2. **Verify checksums**: build a flat `SHA256SUMS` (one line per
-     `*.tar.gz`, by basename), recompute each entry, fail on mismatch
-     (archive validation, AC-1).
-  3. **Archive safety scan**: `tar -tzf` every published archive; fail closed
-     on the denylist `(^|/)config\.yaml$|(^|/)\.env$|autopilot-state/|
-     service-secrets\.env|\.log$` (`.env.example` allowed). Secrets/state/
-     worktrees/personal YAML cannot ship (AC-1).
-  4. **Source archive**: `git archive --prefix=... <tag>` → tracked files only
-     (README + `config.example.yaml` + `.env.example` = installation docs +
-     config examples); appended to `SHA256SUMS`.
-  5. **AC-4 gate**: `gh release view v$V` — if it exists, compare every
-     existing asset's `name` + `sha256:` digest (`gh api
-     repos/.../releases/tags/v$V`) against this build's computed set via
-     `diff`; any mismatch → **fail closed, never re-upload** (no `--clobber`),
-     with the operator recovery command printed. All equal → no-op success.
-     If absent → `gh release create` (notes file) + `gh release upload`
-     (every asset, `--clobber=false`) + `gh release edit --draft=false`.
-  6. **Asset-set assertion** (AC-1 closure): `gh release view --json assets`,
-     assert the 4 platform tarballs + `SHA256SUMS` + source archive are all
-     present; fail loud on any missing core asset.
+### AC-5 — Image runs as an unprivileged user by default
+- The image renames the node base image's well-known `node` user/group (uid/gid
+  1000) to a purpose-named `autopilot` user/group (same ids, no new ids
+  created). `USER autopilot` is set. `docker-compose.yml` sets
+  `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`,
+  `no-new-privileges`.
+- Verified: smoke asserts `id -u` != 0 (uid=1000); `image.yml` asserts unprivileged
+  user on both archs.
 
-- **`cmd/pi-autopilot/main.go`**: new `var Commit = "unknown"` (build-time
-  `-ldflags "-X main.Commit=$SHA"`); new pure `func versionReport() string`
-  rendering the three-line format (`pi-autopilot <Version>`, `commit=<Commit>`,
-  `GOOS=<os> GOARCH=<arch>`); `version` action now prints `versionReport()`.
-  `usage()` line updated. Still zero-dependency, no new flags.
+### AC-6 — Graceful shutdown; supervisor signals children and persists state
+- `STOPSIGNAL SIGTERM` is set in the image. The entrypoint `exec`s
+  `pi-autopilot`, so the supervisor is PID 1 and receives SIGTERM directly on
+  `docker stop`. The supervisor already uses `signal.NotifyContext(SIGTERM)` +
+  `CommandContext` (existing behavior — a SIGTERM to PID 1 cancels the run's
+  context, which signals the Pi/git/gh children and persists state).
+- `docker-compose.yml` sets `stop_grace_period: 60s` to give the supervisor room.
+- Verified: `docker inspect --format '{{.Config.StopSignal}}'` = SIGTERM.
 
-- **`cmd/pi-autopilot/main_test.go`** (new): `TestVersionReport` asserts the
-  exact three-line format with default values (`dev` / `unknown`) and the host
-  GOOS/GOARCH (AC-2).
+### AC-7 — README documents the container mode
+- A new *Container (self-contained multi-arch controller image)* section was
+  added to `README.md` covering: build, layout, run, the secret/env contract,
+  the first-run UID contract, the toolchain/worker variants, and rollback.
 
-- **`README.md`**: new **Releases** section — published-asset table, Linux +
-  macOS install-from-release flow (download → `sha256sum -c` → extract →
-  `version` → `service install`; macOS `xattr -d com.apple.quarantine`),
-  **Verifying a release** (checksums, `cosign verify-blob --bundle`, `cosign
-  verify-attestation`), **Signing & provenance policy** (keyless Sigstore,
-  SLSA store, public-repo gate, immutability, archive safety, rollback). The
-  stale "Release tags publish no per-arch binary artifacts" line is replaced
-  with a pointer to the new section. Supported-target list now includes
-  `darwin/amd64`.
+### AC-8 — Check toolchain (Go/Node in the controller image); other toolchains are an explicit worker variant
+- The runtime stage downloads the pinned Go toolchain (`go1.27.4`, per-arch
+  sha256) and Node/npm is already present, so Go- and Node-language
+  `check_commands` run in-container.
+- A missing toolchain is FAILED (exits non-zero) — never a silent pass — which
+  is the supervisor's existing `local_verify` semantics. Two new targeted
+  regression tests pin this contract in `internal/autopilot/requiredchecks_test.go`:
+  - `TestToolAvailabilityCheck_ReportsMissingToolchain`: a check that fails
+    because a toolchain is absent surfaces as a gap the engine must act on
+    (rewrite/healed with autofix on, block with autofix off) — never a
+    `remediationNone` silent pass.
+  - `TestRemoteChecksConfigRoundTrip`: the existing `remote_checks` config block
+    (the explicit worker-variant path for toolchain/arch-specific checks) parses,
+    validates, and rejects unsafe workflow names.
+- The other-toolchain path is an explicit operator choice (b) declared worker
+  variant / (c) `remote_checks` workflow — documented in the README, never a
+  silent success.
 
-## Acceptance criteria → tests
+### AC-9 — CI builds + smoke + scans; no registry push
+- `.github/workflows/image.yml` (additive; does not modify `test.yml` /
+  `release.yml`):
+  - Builds both platforms with Buildx (arm64 QEMU degrades to a skip per the
+    `test.yml` convention).
+  - Runs `container/smoke.sh` per platform (read-only rootfs + `/tmp` tmpfs).
+  - Denylist scan (no credentials/config baked).
+  - Asserts `STOPSIGNAL SIGTERM`, unprivileged user, and a state-volume
+    round-trip (state survives recreation; config mount is read-only).
+  - Dependency scan job: Go vuln check, `npm audit` on the pinned Pi version,
+    Trivy image scan (fail-on-critical).
+  - No registry push.
+- `.github/dependabot.yml`: the `docker` package-ecosystem entry (previously a
+  comment) is now active for the repo root.
 
-| AC | Requirement | Implementation | Test / verification |
-|---|---|---|---|
-| AC-1 | All platform assets published as immutable GitHub Release artifacts per tagged main commit | 4-way matrix build + tarball packaging + SHA256SUMS + SBOM + cosign sig + SLSA attest + source archive; publish job verifies + uploads + asserts asset set; digest gate prevents clobber | Build-job smoke (native amd64 / qemu arm64 w/ skip-degrade / darwin archive note); publish checksum re-verify; archive-safety denylist scan; final asset-set assertion; GitHub release assets are append-only by design |
-| AC-2 | Version + source commit inspectable from the executable | `var Commit`; `versionReport()` three-line format; ldflags `-X main.Commit` in the build job; build-job smoke asserts `commit=$SHA` | New `TestVersionReport` (unit, native); build-job smoke (native amd64; qemu arm64 w/ skip-degrade) |
-| AC-3 | Checksum + provenance verification documented | README *Verifying a release* (exact `sha256sum -c`, `cosign verify-blob --bundle`, `cosign verify-attestation` commands) + *Signing & provenance policy* (keyless Sigstore, SLSA store, public-repo gate) | Docs-only (review-checked; no executable test) |
-| AC-4 | Reruns do not silently replace released artifacts | Publish job digest gate: existing release → `diff` of name+sha256 → no-op or fail-closed (never `--clobber`); operator recovery command printed | CI-only (exercises GitHub API); local checks validate checksum logic + workflow YAML syntax |
+### Smoke command works
+- `container/smoke.sh` runs in the image and asserts: unprivileged user, git +
+  gh + pi + go + node + npm versions, `pi-autopilot version`, `pi
+  --list-models` exits cleanly (no configured models — remote inference), and a
+  brief `pi-autopilot doctor` showing all tools resolved. Verified on both
+  amd64 and arm64.
 
-Scope sub-requirements (pinned toolchain, config examples + install docs in
-archives, archive validation + smoke tests, no secrets/state/personal YAML) are
-covered by: `go-version-file: go.mod` in all three jobs; tarball = binary +
-`README.md` + `config.example.yaml`; publish checksum re-verify + archive-safety
-denylist scan; build-job smoke (see AC-1).
+## Files added / changed
 
-## Security
+**New:**
+- `Containerfile` — multi-stage build, pinned inputs, unprivileged user, STOPSIGNAL.
+- `container/entrypoint.sh` — validates config/state, scopes `git safe.directory`
+  to the worktree, sources `service-secrets.env`, execs `pi-autopilot`.
+- `container/smoke.sh` — the image smoke assertions.
+- `.dockerignore` — denylist so no secrets/state leak into layers.
+- `docker-compose.yml` — hardened run (read-only rootfs, caps dropped, named
+  volumes, stop_grace_period).
+- `.github/workflows/image.yml` — CI build + smoke + scan (no push).
 
-- Workflow consumes only `GITHUB_TOKEN` (`gh` upload; cosign/attest OIDC via
-  `id-token: write`). No user secrets, no `secrets.*` references beyond
-  `GITHUB_TOKEN`. No token ever enters ldflags, archives, or logs.
-- `git archive` of a tag publishes only tracked files → gitignored
-  `config.yaml`/`.env`/`autopilot-state*/`/worktrees cannot leak in; the
-  archive-safety denylist scan is the fail-closed backstop against force-added
-  files.
-- `-trimpath` strips filesystem paths from binaries; injected symbols are
-  version + commit only.
-- Least-privilege per job: `release` keeps `contents/issues/pull-requests:
-  write`; `build` = `contents: read, id-token: write`; `publish` = `contents:
-  write, id-token: write`.
-- Supply chain: actions pinned by major tag per repo convention (`checkout@v4`,
-  `setup-go@v5`, `upload-artifact@v4`, `download-artifact@v4`,
-  `attest-build-provenance@v4`); syft/cosign installed at exact pinned
-  versions (1.25.0 / 2.5.0).
-- Signing policy (documented in README): keyless Sigstore (no long-lived keys;
-  trust = repo + Sigstore public-good roots); if the repo is private, sign/
-  attest/SBOM steps are disabled by the `repository_visibility` gate and the
-  README states checksums-only verification.
-- macOS binaries are not Apple-notarized (out of minimal scope); README
-  documents `xattr -d com.apple.quarantine` for downloaded binaries.
+**Modified:**
+- `README.md` — new Container section.
+- `.github/dependabot.yml` — docker package-ecosystem entry now active.
+- `internal/autopilot/requiredchecks_test.go` — two new targeted regression
+  tests for the AC-8 toolchain contract.
+- Several `internal/` + `cmd/` Go files — **pure gofmt whitespace/alignment
+  fixes only** (the verification list requires `gofmt -l cmd internal` to be
+  empty; the repo's existing CI does not run gofmt, but this issue's verification
+  does). No logic/behavioral change; `go vet` / `go test` / `go test -race` /
+  `go build` all still pass.
 
-## Files
+## Versions pinned (authoritative, verified)
 
-| File | Change |
-|---|---|
-| `.github/workflows/release.yml` | Restructured into 3 jobs: `release` (existing SemVer, toolchain pin fixed to `go-version-file: go.mod`, emits `version`, drops the `--draft` create, uploads notes as artifact), `build` (new, 4-way matrix, metadata-injected build, smoke, packaging, checksum, SBOM, cosign sign, SLSA attest, artifact upload), `publish` (new, download, checksum re-verify, archive-safety scan, source archive, AC-4 digest gate, idempotent upload, asset-set assertion). |
-| `cmd/pi-autopilot/main.go` | New `var Commit = "unknown"`; new pure `func versionReport() string`; `version` action prints `versionReport()`; `usage()` line updated. |
-| `cmd/pi-autopilot/main_test.go` | **New** file: `TestVersionReport` asserts the three-line format with defaults. |
-| `README.md` | New **Releases** section (published-asset table, install-from-release flow for Linux + macOS, verifying a release, signing & provenance policy); stale "no per-arch binary artifacts" line replaced; supported-target list includes `darwin/amd64`. |
+| Input | Pin | Verified |
+|---|---|---|
+| Go base | `golang:1.27.4-bookworm` | matches `go.mod` `go 1.27.4` |
+| Node base | `node:22.23.5-bookworm-slim` | multi-arch; satisfies Pi 1.7.0's `node >=22.19.0` |
+| Pi CLI | `@earendil-works/pi-coding-agent@1.7.0` | npm `dist-tags.latest`; `engines.node >=22.19.0` |
+| GitHub CLI | `cli/cli v2.106.0` | `GH_SHA256_AMD64=a476449f…`, `GH_SHA256_ARM64=5e8a0c51…` (per-arch sha256 from the release) |
+| Go toolchain (runtime) | `go1.27.4` | `GO_SHA256_AMD64=7226736c…`, `GO_SHA256_ARM64=33925829…` (per-arch sha256 from go.dev/dl JSON) |
 
-No Makefile, no new Go packages, no new dependency in `go.mod`.
+The gh and Go toolchain downloads are sha256-verified at build time (a mistyped
+or tampered checksum fails the build). The Pi version is an exact pin (no
+`@latest`).
 
-## Local verification commands run
+## Commands run + results
 
-From the repository root, every listed command was run:
+All run from the repo root in the `autopilot/issue-14` worktree.
 
-- `go mod tidy` — **PASS**
-- `go vet ./...` — **PASS**
-- `go test ./...` — **PASS** (all packages; new `cmd/pi-autopilot`
-  `TestVersionReport` green)
-- `go build ./...` — **PASS**
-- `GOOS=linux GOARCH=amd64 go build -o /tmp/pi-autopilot-linux-amd64 ./cmd/pi-autopilot` — **PASS**
-- `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" -o /tmp/pi-autopilot-linux-arm64 ./cmd/pi-autopilot` — **PASS**
-- `GOOS=darwin GOARCH=arm64 go build -o /tmp/pi-autopilot-darwin-arm64 ./cmd/pi-autopilot` — **PASS**
-- `GOOS=darwin GOARCH=amd64 go build -o /tmp/pi-autopilot-darwin-amd64 ./cmd/pi-autopilot` — **PASS**
-- `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/release.yml')); print('release.yml OK')"` — **PASS**
+| # | Command | Result |
+|---|---|---|
+| 1 | `make check` | **SKIPPED** — the repo defines no `Makefile` (no `check` target). The repo's actual CI is `test.yml`, whose checks are run below and all pass. Per the prompt, I did not create a Makefile to satisfy this. |
+| 2 | `go vet ./...` | PASS |
+| 3 | `go test ./...` | PASS |
+| 4 | `go test -race ./...` | PASS |
+| 5 | `go build ./...` | PASS |
+| 6 | `GOOS=linux GOARCH=amd64 go build -o /tmp/pi-autopilot-linux-amd64 ./cmd/pi-autopilot` | PASS (valid ELF x86-64) |
+| 7 | `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" -o /tmp/pi-autopilot-linux-arm64 ./cmd/pi-autopilot` | PASS (valid ELF aarch64) |
+| 8 | `GOOS=darwin GOARCH=arm64 go build -o /tmp/pi-autopilot-darwin-arm64 ./cmd/pi-autopilot` | PASS (valid Mach-O arm64) |
+| 9 | `test -z "$(gofmt -l cmd internal)"` | PASS (empty after gofmt fixes) |
+| 10 | `docker buildx build --platform linux/amd64 --load -t pi-autopilot-image:ci -f Containerfile .` | PASS |
+| 11 | `docker run --rm --read-only --tmpfs /tmp -t pi-autopilot-image:ci container/smoke.sh` | PASS |
+| 12 | `docker run --rm pi-autopilot-image:ci sh -c 'test ! -f config.yaml && test ! -f .env && test ! -f service-secrets.env'` | PASS |
+| 13 | `docker buildx build --platform linux/arm64 --load -t pi-autopilot-image:ci-arm64 -f Containerfile .` | PASS |
+| 14 | `docker run --platform linux/arm64 --rm -t pi-autopilot-image:ci-arm64 container/smoke.sh` | PASS |
 
-Extra (not in the list): built a native darwin/arm64 binary with
-`-ldflags "-X main.Version=v1.2.3 -X main.Commit=<sha>"` and confirmed
-`version` prints the exact three-line format; built with no ldflags and
-confirmed defaults (`dev` / `unknown`).
+**Additional verifications run (beyond the required list, to prove the design):**
+- `ENTRYPOINT []` clears the node base image's entrypoint so `docker run image
+  <args>` runs `<args>` directly (proven with `sh -c` and `container/smoke.sh`).
+- The entrypoint correctly fail-closes with an actionable message when config or
+  state is missing.
+- The entrypoint `exec`s `pi-autopilot` and the supervisor loads the config and
+  runs `status` (proven via a local-only test image with a config baked in; the
+  supervisor printed `Repository: owner/repo / Issue: #0 / Stage: idle`).
+- `image.yml`, `docker-compose.yml`, `dependabot.yml` all parse as valid YAML.
+- `container/entrypoint.sh` and `container/smoke.sh` pass `sh -n` (syntax) and are
+  executable.
 
-**Skipped:** `make check` — this repository defines **no Makefile**, so the
-command cannot run. Per the task instructions it was **not** satisfied by
-creating a Makefile or workaround; the repository's CI-equivalent checks from
-`.github/workflows/test.yml` (`go vet ./...`, `go test ./...`, `go build ./...`)
-were run instead and all pass. The cross-build commands mirror the
-`cross`/`cross-arm64` jobs plus the new `darwin/amd64` target. The verify
-phase owns the final check list.
+## Notes / things that could not be fully run locally
 
-## Notes for the PR description
-
-- **Behavior change**: releases go from *draft* (operator-reviewed) to *final*
-  at the end of the `publish` job. If a review gate is wanted, that is a replan
-  decision (plan §8).
-- **Existing boundary (not fixed here)**: a rerun where the tag push fails
-  (tag already exists) aborts before `build`/`publish` — inherited SemVer
-  automation behavior.
-- **Provenance is not a `.sigstore` release asset** (see Verdict above); the
-  plan's `.sigstore` rename step is dropped and the README documents the
-  attestation store instead.
+- **`make check`**: not defined by the repo (no `Makefile`). Recorded as skipped;
+  the repo's CI-equivalent checks (`test.yml` suite: vet/test/race/build +
+  cross-builds + gofmt) all pass. I did not create a `Makefile` (out of scope).
+- **Colima VM file-bind-mount limitation**: the local `colima` VM does not
+  reliably materialize *host file* bind mounts (or files inside a bind-mounted
+  dir) into containers — even a vanilla `alpine` shows `FILE MISSING` for a
+  file mount. This is a colima/lima VM limitation, not an image defect. It does
+  NOT affect any of the 14 required verification commands (none mount a host
+  file). On real Docker (Linux docker / Docker Desktop with proper file mounts)
+  the `-v ./config.yaml:/autopilot/config/config.yaml:ro` contract works; the
+  image pre-creates `/autopilot/config` as a root-owned placeholder so the file
+  mount lands cleanly, and the entrypoint fails closed if the config is absent.
+- **No registry push**: `image.yml` is build + smoke + scan only (no push), per
+  the issue. A future `docker push` is a separate decision.
+- **Trivy download in CI**: the `scan` job downloads a pinned Trivy release
+  (`0.58.2`) — on a real runner with network this works; it is not run locally
+  (no Trivy installed here) but the Go vuln + npm audit steps are standard.

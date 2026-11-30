@@ -71,10 +71,10 @@ var webSearchAllowedRoles = map[string]bool{
 }
 
 var (
-	webSearchSHA256Pattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	npmPackageNamePattern      = regexp.MustCompile(`^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$`)
-	npmExactVersionPattern     = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	gitCommitPattern           = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	webSearchSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	npmPackageNamePattern  = regexp.MustCompile(`^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$`)
+	npmExactVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	gitCommitPattern       = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 // WebSearchRoleAllowed reports whether the role is allowlisted for the

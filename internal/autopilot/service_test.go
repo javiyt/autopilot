@@ -422,7 +422,9 @@ func serviceSeams(t *testing.T, exec func(ctx context.Context, dir, name string,
 func okPreCheck(ctx context.Context, cfg Config) (string, error) { return "platform: test", nil }
 
 // failingPreCheck is a faked failing doctor gate.
-func failingPreCheck(ctx context.Context, cfg Config) (string, error) { return "", fmt.Errorf("pi: not-found") }
+func failingPreCheck(ctx context.Context, cfg Config) (string, error) {
+	return "", fmt.Errorf("pi: not-found")
+}
 
 // execRecorder records every daemon call so tests can assert the exact
 // launchctl/systemctl sequences (bootout precedes bootstrap, restart present,
@@ -879,14 +881,14 @@ func TestServiceRestart(t *testing.T) {
 		if _, err := ServiceRestart(); err != nil {
 			t.Fatal(err)
 		}
-		if !rec.has("systemctl --user restart "+serviceUnit) {
+		if !rec.has("systemctl --user restart " + serviceUnit) {
 			t.Fatalf("expected systemctl --user restart, got: %v", rec.names())
 		}
 	} else if runtime.GOOS == "darwin" {
 		if _, err := ServiceRestart(); err != nil {
 			t.Fatal(err)
 		}
-		if !rec.has("launchctl kickstart -k gui/"+strconv.Itoa(os.Getuid())+"/"+serviceLabel) {
+		if !rec.has("launchctl kickstart -k gui/" + strconv.Itoa(os.Getuid()) + "/" + serviceLabel) {
 			t.Fatalf("expected launchctl kickstart -k, got: %v", rec.names())
 		}
 	}

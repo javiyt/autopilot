@@ -15,9 +15,9 @@ const (
 )
 
 type SemVerConfig struct {
-	AutoTag        bool   `yaml:"auto_tag"`
-	TagName        string `yaml:"tag_name"`
-	GenerateNotes  bool   `yaml:"generate_notes"`
+	AutoTag         bool   `yaml:"auto_tag"`
+	TagName         string `yaml:"tag_name"`
+	GenerateNotes   bool   `yaml:"generate_notes"`
 	ReleaseNotesDir string `yaml:"release_notes_dir"`
 }
 
