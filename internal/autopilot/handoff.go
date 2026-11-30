@@ -14,7 +14,10 @@ import (
 // Handoff is the durable contract between independent Pi sessions. A phase
 // writes its report and this manifest before moving the supervisor's state.
 type Handoff struct {
-	IssueNumber int       `json:"issue_number"`
+	IssueNumber int `json:"issue_number"`
+	// RunID identifies the specific attempt (issue #19): repeated attempts on
+	// the same issue number produce distinct handoff records.
+	RunID       string    `json:"run_id,omitempty"`
 	MergePolicy string    `json:"merge_policy"`
 	FromPhase   string    `json:"from_phase"`
 	ToPhase     string    `json:"to_phase"`
@@ -72,7 +75,7 @@ func (a *App) recordHandoff(ctx context.Context, s State, from, next, report str
 		model = a.modelFor(s, from).ID
 	}
 	handoff := Handoff{
-		IssueNumber: s.Issue.Number, MergePolicy: s.MergePolicy, FromPhase: from, ToPhase: next, Model: model,
+		IssueNumber: s.Issue.Number, RunID: s.RunID, MergePolicy: s.MergePolicy, FromPhase: from, ToPhase: next, Model: model,
 		ReportFile: reportName, StatusFile: statusName, CompletedAt: time.Now().UTC(),
 	}
 	// Historical handoffs help diagnose past corrections; the latest handoff

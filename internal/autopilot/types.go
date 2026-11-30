@@ -693,6 +693,10 @@ type Issue struct {
 type State struct {
 	Issue Issue  `json:"issue"`
 	Phase string `json:"phase"`
+	// RunID is the durable, per-attempt run identifier set at beginIssue
+	// (issue #19): recorded in handoff manifests so repeated attempts on the
+	// same issue number are distinguishable in durable artifacts.
+	RunID string `json:"run_id,omitempty"`
 	// Repo and Milestone persist the target of a /begin so a supervisor
 	// restarted with an empty configured repo resumes the same repository.
 	Repo           string            `json:"repo,omitempty"`

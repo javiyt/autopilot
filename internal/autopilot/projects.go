@@ -41,8 +41,8 @@ type Inference struct {
 	Backends []InferenceBackend `yaml:"backends"`
 }
 
-// Workers holds worker/resource policies. Validated and stored, but NOT
-// enforced (no scheduling yet).
+// Workers holds worker/resource policies. Enforced by the Supervisor
+// (issue #19): MaxParallel bounds concurrent project runners (default 1).
 type Workers struct {
 	MaxParallel int `yaml:"max_parallel"`
 }

@@ -97,9 +97,9 @@ Guarantees:
 
 The initial install needs the npm registry (or git) reachable once from the supervisor host; afterward the pin is never re-fetched and no `pi update` is ever run by the supervisor.
 
-## Multi-project configuration (issue #18)
+## Multi-project configuration (issues #18 / #19)
 
-`config.yaml` may define a `projects[]` registry to manage multiple independent repositories from one config file. One supervisor process runs one project at a time; select with `-project <id>` or auto-select when exactly one project is enabled.
+`config.yaml` may define a `projects[]` registry to manage multiple independent repositories from one config file. In multi mode, `run` without `-project` starts one Supervisor that runs every enabled project concurrently, bounded by `workers.max_parallel` (default `1`); each project is fully isolated (its own state dir, lock, worktree, artifacts, Pi registry and session logs). Select a single project with `-project <id>` for legacy-equivalent single-runner behavior.
 
 ```yaml
 version: 1
@@ -125,7 +125,7 @@ inference:
       api_key: "${OMLX_API_KEY}"
 ```
 
-Legacy configs (no `projects`) load unchanged — the migration adapter is in-memory only and the YAML file is never rewritten. See [docs/multi-project.md](docs/multi-project.md) for the full schema, validation rules, and resolution order.
+Legacy configs (no `projects`) load unchanged — the migration adapter is in-memory only and the YAML file is never rewritten. A multi-project config that first starts over a pre-#18 state tree migrates the legacy layout into the single enabled project's dir with byte-for-byte backups (corrupt or ambiguous state is refused explicitly, nothing half-moved). See [docs/multi-project.md](docs/multi-project.md) for the full schema, validation rules, resolution order, concurrency, Telegram routing, and migration semantics.
 
 ## Remote inference: Raspberry Pi (Linux ARM64) → Mac Studio
 
