@@ -23,6 +23,16 @@ milestone: ""
 label: ""
 
 # Directory for state and artifacts (relative to config)
+# 
+# Container deployment (issue #15): the Quadlet unit sets
+# Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state, and this value is
+# expanded by ReadConfig's env-var expansion. To keep ONE config file usable
+# both natively and in the container, set state_dir to a relative path (as
+# below) — it resolves against the config dir on the host, and the container
+# entrypoint overrides it via PI_AUTOPILOT_STATE_DIR. Alternatively, use an
+# explicit env reference: state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"
+# so the container's env override wins and the host default (./autopilot-state)
+# is used when the var is unset.
 state_dir: ./autopilot-state
 
 # Managed (isolated) Pi agent directory holding the generated models.json.

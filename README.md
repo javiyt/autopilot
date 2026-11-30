@@ -658,6 +658,160 @@ The controller image carries the **Go toolchain** (`go1.27.4`) and **Node/npm**,
 
 The image is stateless (all durable state is on the `autopilot-state` volume). Rollback = pull/rebuild the previous image tag and `docker compose up -d` again — the state volume is untouched by design. To discard state entirely, remove the volume (`docker volume rm pi-autopilot_autopilot-state`) — never do this while a run is active.
 
+## Container deployment (rootless Podman Quadlet)
+
+The supervisor can be deployed as a **rootless Podman Quadlet** container under the systemd *user* manager (no sudo, no Docker). This is the recommended always-on deployment on a Raspberry Pi: the container survives reboot, restarts on failure, and shares the same state dir + takeover lock as a native supervisor.
+
+### Prerequisites
+
+- Raspberry Pi OS 64-bit (linux/arm64)
+- Rootless `podman` with Quadlet support (`podman quadlet` — verify with `podman version`
+  + `systemctl --user status podman-user@.service` or the equivalent user-session setup)
+- A systemd user session (`systemctl --user status` must work)
+- The controller image loaded locally (`podman image load -i release-image.tar` or a local
+  build from `Containerfile`) — there is no registry push (issue #14 decision)
+- **Minimum Podman version**: the Quadlet directives used (`RootFileSystem=`,
+  `ContainerFile=`, `ContainerCapDrop=`, `ContainerReadWritePaths=`) require a
+  Podman release with Quadlet `.container` support. Verify with
+  `podman quadlet --help`; if the directives are unavailable, the install
+  pre-gate will report it.
+
+### Install
+
+```sh
+# 1. Load the image locally (from a release tar or a local build).
+podman image load -i pi-autopilot-release.tar
+#    or: docker buildx build --platform linux/arm64 --load -t pi-autopilot:ci -f Containerfile .
+
+# 2. Use ONE portable config: set state_dir to an env reference so the same
+#    file works natively (default) and in the container (env override).
+#    In config.yaml:
+#      state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"
+
+# 3. Install the Quadlet unit (renders the unit, writes it 0600, enables + starts).
+pi-autopilot container install -config config.yaml -image pi-autopilot:ci
+
+# 4. Enable linger so the container starts at boot without a login session.
+loginctl enable-linger
+```
+
+`container install` is fail-closed: it runs the full `doctor` pre-enable gate
+(git/gh/pi presence, `gh auth status`, managed Pi + models, key sources, remote
+endpoints) and refuses to write anything if the gate fails. It also enforces the
+takeover gate: it refuses when the native `pi-autopilot.service` unit is present
+(`pi-autopilot service uninstall` first) — only one supervisor may run over a
+given state dir.
+
+Preview without applying: `pi-autopilot container install -config config.yaml -image pi-autopilot:ci -dry-run`
+
+### Layout (three documented host mounts)
+
+| Host path | Container path | Mode | Purpose |
+|---|---|---|---|
+| `config.yaml` (absolute) | `/autopilot/config/config.yaml` | `:ro` | read-only config (the one portable file) |
+| `state_dir` (absolute) | `/autopilot/state` | rw | persistent state (state.json, worktrees, pi/agent, pi/sessions, service-secrets.env) |
+| `~` (absolute) | `/autopilot/home` | rw | the unprivileged user's HOME (git config, gh creds) |
+
+The Quadlet unit sets `Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state`, which
+`ReadConfig`'s env-var expansion resolves the config's `state_dir` to — so the same
+`config.yaml` file works both natively (env var unset → `./autopilot-state`) and in
+the container (env var set → `/autopilot/state`).
+
+### Security posture (AC-3)
+
+The rendered Quadlet unit enforces a default-deny posture:
+
+- **No `Privileged=`** — unprivileged, `ContainerUser=1000:1000`
+- **No `Network=host`** — default per-container bridge network, outbound-only
+  (GitHub API, remote inference endpoint, Telegram Bot API polling); no port
+  bindings
+- **`RootFileSystem=ro`** — read-only rootfs; only `/tmp` (`ContainerReadWritePaths=/tmp`)
+  and the three declared volumes are writable
+- **`ContainerCapDrop=ALL`** — no capabilities
+- **Secrets** — the container entrypoint sources the owner-only `0600`
+  `<state_dir>/service-secrets.env` (the same file `service install` writes on a
+  host). The Quadlet unit carries no `EnvironmentFile=` and no secret values: a
+  missing secret file must not hard-fail systemd before first-run; the
+  supervisor's own `run` fatals on a missing token (fail-closed either way, one
+  source of truth)
+
+### Operations
+
+```sh
+# Status (unit state + takeover lock probe: held/free)
+pi-autopilot container status -config config.yaml
+
+# Logs
+journalctl --user -u autopilot.service
+podman logs pi-autopilot
+
+# Stop / start / restart
+systemctl --user stop autopilot.service
+systemctl --user start autopilot.service
+systemctl --user restart autopilot.service
+# or:
+pi-autopilot container stop
+pi-autopilot container start
+pi-autopilot container restart
+
+# Host-side status (no container needed; reads state.json)
+pi-autopilot status -config config.yaml
+```
+
+### Update / rollback (image swap, state untouched)
+
+```sh
+# Update: re-point the unit at a new image ref, reload + restart. The new
+# image must be loaded locally first (podman image load -i ... or build).
+pi-autopilot container update -config config.yaml -image pi-autopilot:ci-new
+
+# Rollback: restore the previous image ref (tracked in state_dir/container-image.json).
+pi-autopilot container rollback -config config.yaml
+```
+
+The state volume is untouched by design (stateless-image, issue #14): `state.json`,
+worktrees, the managed Pi install, and `service-secrets.env` all survive the image
+swap. The Telegram controls are preserved because the secret file is on the state
+volume, not in the image.
+
+### Reboot recovery checklist
+
+1. `loginctl enable-linger` (one-time) — the user's systemd session starts at boot
+   without a login.
+2. `systemctl --user is-enabled autopilot.service` → `enabled` (set by `container install`).
+3. After reboot: `systemctl --user status autopilot.service` → `active (running)`.
+4. `pi-autopilot status -config config.yaml` → the supervisor resumed `state.json`
+   (the phase/issue survive reboot; the flock is re-acquired at start).
+5. If the container is `failed`: `journalctl --user -u autopilot.service` for the
+   cause. The unit has `StartLimitIntervalSec=60` / `StartLimitBurst=5` so a
+   lock-losing container restarts at a bounded rate instead of hammering.
+
+### Native ↔ container switchover
+
+The two deployments share the same state dir + flock. To switch:
+
+1. Stop the current deployment: `pi-autopilot container stop` (or `service stop`).
+2. Uninstall it: `pi-autopilot container uninstall` (or `service uninstall`).
+   This removes the unit + image record (container) or unit + secret file (native).
+3. Install the other: `pi-autopilot service install -config config.yaml` (or
+   `container install`). The takeover gate enforces step 2 (it refuses if the
+   other deployment's unit is still present).
+4. The flock guarantees that even a mis-configuration that skips step 2 cannot
+   run two supervisors over the same state dir — the second one fails at start.
+
+### Uninstall
+
+```sh
+pi-autopilot container uninstall -config config.yaml
+```
+
+Removes the Quadlet unit (`~/.config/containers/systemd/autopilot.container`),
+disables the container (`systemctl --user disable --now autopilot.service`),
+removes the image record (`state_dir/container-image.json`), and reloads systemd.
+It is idempotent (absence is fine). The state volume (state.json, worktrees,
+managed Pi, secret file) is left in place — remove it manually if you want a
+clean slate.
+
 ## Releases
 
 Every tagged main commit publishes an immutable set of GitHub Release assets: per-platform binaries, a release-level `SHA256SUMS`, per-binary CycloneDX SBOMs, keyless Sigstore signatures, and SLSA build provenance. GitHub release assets are append-only — a CI rerun never silently replaces a published asset; the workflow fails closed on any digest mismatch instead.

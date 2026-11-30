@@ -1,0 +1,59 @@
+# Pi Autopilot controller container (issue #15) — rootless Podman Quadlet.
+#
+# This file is the reference for a manual install. For an automated install,
+# run:
+#
+#   pi-autopilot container install -config /path/to/config.yaml -image pi-autopilot:ci
+#
+# which renders this template with the resolved host paths and writes it to
+# ~/.config/containers/systemd/autopilot.container (mode 0600). The Podman
+# generator derives the systemd unit `autopilot.service` from the file name.
+#
+# Manual install (copy this file, replace the <...> placeholders, then):
+#   sudo -u <user> systemctl --user daemon-reload
+#   systemctl --user enable --now autopilot.service
+#
+# Placeholders to replace (one per host path — exactly three documented mounts):
+#   <config-path>  absolute path to the operator's config.yaml (read-only mount)
+#   <state-dir>    absolute path to the host state dir (read-write mount)
+#   <home-dir>     absolute path to the host user's home (read-write mount)
+#
+# Security posture (AC-3):
+#   - No Privileged= (unprivileged, uid/gid 1000)
+#   - No Network=host (default per-container bridge, outbound-only)
+#   - RootFileSystem=ro (read-only rootfs; only /tmp + the declared volumes writable)
+#   - ContainerCapDrop=ALL (no capabilities)
+#   - Config mount is read-only (:ro)
+#
+# Takeover lock (AC-4): the state dir is a bind mount of the same host directory
+# the native supervisor uses, so the existing flock on supervisor.lock is shared.
+# Only one supervisor may run over a given state dir; `container install` refuses
+# if the native pi-autopilot.service is present, and `service install` refuses if
+# this Quadlet unit is present.
+
+[Unit]
+Description=Pi Autopilot controller container (rootless Podman Quadlet)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Container]
+ContainerName=pi-autopilot
+Image=<image-ref>
+ContainerUser=1000:1000
+RootFileSystem=ro
+ContainerReadWritePaths=/tmp
+ContainerCapDrop=ALL
+ContainerFile=<config-path>:/autopilot/config/config.yaml:ro
+ContainerVolume=<state-dir>:/autopilot/state
+ContainerVolume=<home-dir>:/autopilot/home
+Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
