@@ -658,6 +658,32 @@ The controller image carries the **Go toolchain** (`go1.27.4`) and **Node/npm**,
 
 The image is stateless (all durable state is on the `autopilot-state` volume). Rollback = pull/rebuild the previous image tag and `docker compose up -d` again — the state volume is untouched by design. To discard state entirely, remove the volume (`docker volume rm pi-autopilot_autopilot-state`) — never do this while a run is active.
 
+### GHCR image (published on every release)
+
+Every SemVer release (a version-bumping push to `main`) publishes a multi-arch image (linux/amd64 + linux/arm64) to GitHub Container Registry, and the release workflow fails closed if the image is not verified and resolvable before the release completes:
+
+- `ghcr.io/<owner>/<repo>:v<V>` — the immutable version tag (matches the git tag and the `pi-autopilot version` output), plus a moving `:latest` tag
+- **Verify-before-tag**: the multi-arch manifest is integrity-checked, Trivy-scanned (fail-on-critical), and cosign-signed + verified keylessly (public repos) *before* the version tag is minted — an unverified image is never addressable by a stable tag
+- BuildKit SBOM + SLSA provenance are pushed as OCI artifacts alongside the image
+- The release notes record the version, the source commit, and the full immutable ref `ghcr.io/<owner>/<repo>@sha256:<digest>`
+- Reruns are idempotent and non-destructive: a matching digest is a no-op, a differing digest fails closed (the tag is never overwritten in place)
+
+Pull by version, then pin the immutable digest from the release notes:
+
+```bash
+podman pull ghcr.io/<owner>/<repo>@sha256:<digest>   # or: docker pull
+```
+
+Verify the keyless signature (public repos; the GitHub actor identity is in the release workflow run):
+
+```bash
+cosign verify ghcr.io/<owner>/<repo>@sha256:<digest> \
+  --certificate-identity "<github actor>@users.noreply.github.com" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+```
+
+**Package visibility**: the first push creates the GHCR package **private** by default. To allow anonymous pulls, the repository owner must set the package to public in *Settings → Packages → public* (no workflow token can do this). Until then, pull with `podman login ghcr.io` (any user with access to the repository).
+
 ## Container deployment (rootless Podman Quadlet)
 
 The supervisor can be deployed as a **rootless Podman Quadlet** container under the systemd *user* manager (no sudo, no Docker). This is the recommended always-on deployment on a Raspberry Pi: the container survives reboot, restarts on failure, and shares the same state dir + takeover lock as a native supervisor.
@@ -668,8 +694,9 @@ The supervisor can be deployed as a **rootless Podman Quadlet** container under 
 - Rootless `podman` with Quadlet support (`podman quadlet` — verify with `podman version`
   + `systemctl --user status podman-user@.service` or the equivalent user-session setup)
 - A systemd user session (`systemctl --user status` must work)
-- The controller image loaded locally (`podman image load -i release-image.tar` or a local
-  build from `Containerfile`) — there is no registry push (issue #14 decision)
+- The controller image available locally — either pull the published release
+  image (`podman pull ghcr.io/<owner>/<repo>@sha256:<digest>`, see
+  *GHCR image (published on every release)* above) or build it from `Containerfile`
 - **Minimum Podman version**: the Quadlet directives used (`RootFileSystem=`,
   `ContainerFile=`, `ContainerCapDrop=`, `ContainerReadWritePaths=`) require a
   Podman release with Quadlet `.container` support. Verify with
@@ -761,9 +788,12 @@ pi-autopilot status -config config.yaml
 ### Update / rollback (image swap, state untouched)
 
 ```sh
-# Update: re-point the unit at a new image ref, reload + restart. The new
-# image must be loaded locally first (podman image load -i ... or build).
-pi-autopilot container update -config config.yaml -image pi-autopilot:ci-new
+# Update: re-point the unit at a new image ref, reload + restart. With a
+# published GHCR image the new ref is the immutable digest from the release
+# notes (podman pulls it at container start):
+pi-autopilot container update -config config.yaml \
+  -image ghcr.io/<owner>/<repo>@sha256:<digest>
+# (or a locally loaded ref: -image pi-autopilot:ci-new)
 
 # Rollback: restore the previous image ref (tracked in state_dir/container-image.json).
 pi-autopilot container rollback -config config.yaml
@@ -814,7 +844,7 @@ clean slate.
 
 ## Releases
 
-Every tagged main commit publishes an immutable set of GitHub Release assets: per-platform binaries, a release-level `SHA256SUMS`, per-binary CycloneDX SBOMs, keyless Sigstore signatures, and SLSA build provenance. GitHub release assets are append-only — a CI rerun never silently replaces a published asset; the workflow fails closed on any digest mismatch instead.
+Every tagged main commit publishes an immutable set of GitHub Release assets: per-platform binaries, a release-level `SHA256SUMS`, per-binary CycloneDX SBOMs, keyless Sigstore signatures, and SLSA build provenance — plus a versioned, signed multi-arch GHCR image (see *Container → GHCR image (published on every release)*). GitHub release assets are append-only — a CI rerun never silently replaces a published asset; the workflow fails closed on any digest mismatch instead.
 
 ### Published assets (per release `v<V>`)
 
@@ -929,7 +959,7 @@ The merge policy for an issue remains **immutable once started**. Changing confi
 
 ## Dependency updates (Dependabot)
 
-`.github/dependabot.yml` keeps Go modules (`gomod`) and GitHub Actions (`github-actions`) up to date on a **weekly** schedule. The repository has no Dockerfiles, so no `docker` entry exists; add one with a matching `directory` when a Dockerfile appears.
+`.github/dependabot.yml` keeps Go modules (`gomod`), GitHub Actions (`github-actions`) and Docker/OCI base-image pins (`docker`, for the `Containerfile` at the repository root) up to date on a **weekly** schedule.
 
 Rules applied to automated dependency PRs:
 
