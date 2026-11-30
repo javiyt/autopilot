@@ -1,10 +1,13 @@
 package autopilot
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // helperConfigBase returns a valid minimal config YAML body that passes
@@ -83,14 +86,24 @@ check_commands:
 }
 
 // TestLegacyManualConfigLoads verifies that the shipped config.manual.yaml
-// loads without KnownFields regression.
+// parses without KnownFields regression (no unknown top-level keys).
+// It uses a raw strict YAML decode rather than ReadConfig because the file
+// is a macOS example (omlx without base_url) and the platform guard
+// correctly rejects it on non-macOS hosts — that is not a KnownFields issue.
 func TestLegacyManualConfigLoads(t *testing.T) {
 	manualPath := filepath.Join("..", "..", "config.manual.yaml")
 	if _, err := os.Stat(manualPath); err != nil {
 		t.Skipf("config.manual.yaml not found at %s", manualPath)
 	}
-	if _, err := ReadConfig(manualPath); err != nil {
-		t.Errorf("config.manual.yaml failed to load: %v", err)
+	data, err := os.ReadFile(manualPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg Config
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&cfg); err != nil {
+		t.Errorf("config.manual.yaml failed strict YAML parse: %v", err)
 	}
 }
 

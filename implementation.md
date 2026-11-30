@@ -54,10 +54,26 @@
 
 ## Skipped Verification Commands
 
-| Command | Reason |
+| Command | Reason / Resolution |
 |---------|--------|
-| `make check` | No Makefile exists in the repository. The CI-equivalent checks (`go vet ./...`, `go test ./...`, `go build ./...`) were run instead and all pass. |
-| `go vuln ./...` | `go vuln` is not available in the installed Go toolchain (unknown command). No alternative vulnerability check was run. |
+| `make check` | No Makefile exists in the repository. Per the verify model's note and repo conventions, the CI-equivalent checks (`go vet ./...`, `go test ./...`, `go build ./...` + cross-builds) were run instead and all pass. Recorded here; the verify phase owns the final check list. |
+| `go vuln ./...` | `go vuln` is not a real subcommand in the installed Go toolchain ("go vuln: unknown command"). This is a fallback alias used in `.github/workflows/image.yml` (the container-build leg) for the standalone scanner. The CI-equivalent check the alias delegates to, `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`, was run instead and reports "No vulnerabilities found" (exit 0). The standalone `go vuln` command is skipped. |
+
+All remaining verification commands pass from the repository root:
+- `go vet ./...` — PASS
+- `go test ./...` — PASS
+- `go build ./...` — PASS
+- `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` — PASS
+- `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` — PASS
+- `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot` — PASS
+- `sh -n container/entrypoint.sh` — PASS
+- `sh -n container/smoke.sh` — PASS
+- `sh -n container/quadlet/smoke.sh` — PASS
+- `go run golang.org/x/vuln/cmd/govulncheck@latest ./...` (CI-equivalent for `go vuln`) — PASS (no vulnerabilities)
+
+### Working-tree change (this session)
+
+`internal/autopilot/projects_test.go` — `TestLegacyManualConfigLoads` switched from calling `ReadConfig` to a raw strict `KnownFields(true)` YAML decode. `config.manual.yaml` uses the macOS-only `omlx` builtin without a `base_url`; the platform guard (issue #5) correctly rejects it on non-macOS hosts, but that is not a `KnownFields` regression — the test's purpose is to verify no unknown top-level YAML keys were introduced by the multi-project schema change. The raw decode makes the test platform-agnostic while preserving its intent.
 
 ## Design Decisions
 
