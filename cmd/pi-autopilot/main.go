@@ -146,7 +146,7 @@ func main() {
 		case "uninstall":
 			// Best-effort: load config so the owner-only secret file and runner
 			// under state_dir are also removed; absence of the config is fine
-				// (the fixed-path unit is still removed).
+			// (the fixed-path unit is still removed).
 			var cfg autopilot.Config
 			if absolutePath, err := filepath.Abs(*configPath); err == nil {
 				cfg, _ = autopilot.ReadConfig(absolutePath)

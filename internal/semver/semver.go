@@ -10,11 +10,11 @@ import (
 )
 
 type SemanticVersionManager struct {
-	gitDir    string
-	tagsLock  sync.RWMutex
-	tags      map[string]SemVer
-	current   SemVer
-	locked    bool
+	gitDir   string
+	tagsLock sync.RWMutex
+	tags     map[string]SemVer
+	current  SemVer
+	locked   bool
 }
 
 func New(gitDir string) (*SemanticVersionManager, error) {
@@ -103,8 +103,8 @@ func (vm *SemanticVersionManager) GetPreviousVersion() SemVer {
 
 func (vm *SemanticVersionManager) sortTags() []string {
 	type tv struct {
-		Tag      string
-		Version  SemVer
+		Tag     string
+		Version SemVer
 	}
 	var tagged []tv
 	for tag, version := range vm.tags {

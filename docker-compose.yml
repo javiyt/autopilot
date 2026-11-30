@@ -1,0 +1,61 @@
+# Pi Autopilot container run (issue #14).
+#
+# Convenience compose for a self-contained controller node. The inference
+# target is ALWAYS remote (the image ships no oMLX/Ollama client and no model
+# weights); the supervisor probes the operator-declared OpenAI/Anthropic-
+# compatible endpoint declared in the mounted config.yaml.
+#
+# Layout:
+#   /autopilot/config   read-only mount of the operator's config.yaml
+#   /autopilot/state    read-write persistent volume (state.json, worktrees,
+#                       pi/agent, pi/sessions, service-secrets.env)
+#   /autopilot/home     read-write volume for the unprivileged user's HOME
+#
+# Secrets are delivered ONLY at runtime, never baked into the image:
+#   - environment variables (PI_AUTOPILOT_TELEGRAM_TOKEN, OMLX_API_KEY,
+#     GH_TOKEN, ...) via the operator's env_file or --env-file, and/or
+#   - a 0600 service-secrets.env mounted under /autopilot/state (the same
+#     file `pi-autopilot service install` writes on a host).
+#
+# First run: chown the state/home volumes to the container UID (1000) or run
+# with `user: "1000:1000"` matching the pre-populated owner. See README →
+# *Container (self-contained multi-arch controller image)*.
+services:
+  pi-autopilot:
+    image: pi-autopilot:ci   # build from ./Containerfile first
+    container_name: pi-autopilot
+    # Unprivileged by default (the image already sets USER autopilot / UID 1000).
+    # Keep this explicit so an operator's volume chown contract is visible.
+    user: "1000:1000"
+    # Hardening: read-only root filesystem; only /tmp (tmpfs) and the declared
+    # volumes are writable. All capabilities dropped.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    # The entrypoint execs pi-autopilot; give the supervisor room to persist
+    # state + signal its Pi/git/gh children on SIGTERM (AC-6).
+    stop_grace_period: 60s
+    environment:
+      # Placeholders only — the operator overrides these at runtime.
+      # Values come from the operator's env_file / --env-file, never baked.
+      PI_AUTOPILOT_TELEGRAM_TOKEN: "${PI_AUTOPILOT_TELEGRAM_TOKEN:-}"
+      OMLX_API_KEY: "${OMLX_API_KEY:-}"
+      GH_TOKEN: "${GH_TOKEN:-}"
+      # Optional OpenAI/Anthropic keys for non-omlx providers.
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+    volumes:
+      # Read-only config: the operator's config.yaml.
+      - ./config.yaml:/autopilot/config/config.yaml:ro
+      # Read-write persistent state: survives container recreation (AC-3).
+      - autopilot-state:/autopilot/state
+      # Read-write HOME for the unprivileged user (git config, gh creds).
+      - autopilot-home:/autopilot/home
+volumes:
+  autopilot-state:
+  autopilot-home:

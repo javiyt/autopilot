@@ -471,7 +471,7 @@ WantedBy=default.target
 }
 
 // shellQuote wraps a value in single quotes for POSIX sh, escaping embedded
-// single quotes as '\''.
+// single quotes as '\”.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

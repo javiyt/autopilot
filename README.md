@@ -582,6 +582,82 @@ pi-autopilot service uninstall
 
 **Architecture & binary**: the unit always points at the *current* executable (`os.Executable()`), which is by definition built for the host architecture. Supported targets are `darwin/arm64`, `linux/arm64`, `linux/amd64`, and `darwin/amd64`; `pi-autopilot version` prints the version, the source commit, and `GOOS/GOARCH` so you can confirm a build matches its host and inspect its exact source revision. The install output reports `platform: <os>/<arch>` and the resolved binary path. Release tags now publish signed, checksummed per-platform binary artifacts — see the *Releases* section below.
 
+## Container (self-contained multi-arch controller image)
+
+The supervisor ships as a self-contained, multi-arch OCI image (`Containerfile` at the repo root) that bundles the Autopilot binary, Node.js, Pi (the `@earendil-works/pi-coding-agent` CLI), Git, GitHub CLI, the Go toolchain, and CA certificates. **Model inference is always remote** — the image ships no oMLX/Ollama client and no model weights; the supervisor probes the OpenAI/Anthropic-compatible endpoint you declare in `config.yaml` (e.g. a Mac Studio oMLX server, see *Remote inference* above).
+
+### Build
+
+```
+# Multi-arch (linux/amd64 + linux/arm64):
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION=v1.2.3 --build-arg COMMIT=$(git rev-parse HEAD) \
+  -t pi-autopilot:ci .
+
+# Single arch (e.g. the Raspberry Pi target):
+docker buildx build --platform linux/arm64 --load -t pi-autopilot:ci -f Containerfile .
+```
+
+Every external input is pinned in the `Containerfile`: base image tags (`golang:1.27.4-bookworm`, `node:22.23.5-trixie-slim`), the exact Pi npm version (`@earendil-works/pi-coding-agent@1.7.0`), the gh release tag + per-arch sha256 (`cli/cli v2.106.0`), and the Go toolchain release + per-arch sha256 (`go1.27.4`). The gh and Go toolchains are downloaded per-arch and **sha256-verified at build** — a tampered or mistyped checksum fails the build. The runtime base is Debian 13 (trixie) because Debian 12's `zlib1g` carries a `will_not_fix` critical CVE (CVE-2023-45853) that would block the fail-on-critical image scan; trixie ships the fixed zlib 1.3.1.
+
+### Layout
+
+| Path | Mount | Mode | Contents |
+|---|---|---|---|
+| `/autopilot/config` | `config.yaml` | read-only | the operator's config |
+| `/autopilot/state` | persistent volume | read-write | `state.json`, `worktrees/`, `pi/agent`, `pi/sessions`, `service-secrets.env` |
+| `/autopilot/home` | volume | read-write | the unprivileged user's HOME (git config, gh credentials) |
+
+The image runs the **`autopilot` user (UID/GID 1000)** — never root. `docker-compose.yml` sets `read_only: true` (with a `/tmp` tmpfs), `cap_drop: [ALL]`, `no-new-privileges`, `user: "1000:1000"`, and `stop_grace_period: 60s`. `STOPSIGNAL SIGTERM` is set in the image so `docker stop` sends SIGTERM straight to the supervisor (PID 1 via the entrypoint `exec`), which signals its Pi/git/gh children and persists state before exiting.
+
+### Run
+
+```
+# With compose (see docker-compose.yml):
+docker compose up -d
+
+# Or directly:
+docker run -d --name pi-autopilot \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  -v $(pwd)/config.yaml:/autopilot/config/config.yaml:ro \
+  -v autopilot-state:/autopilot/state \
+  -v autopilot-home:/autopilot/home \
+  --env-file ./env \      # PI_AUTOPILOT_TELEGRAM_TOKEN, OMLX_API_KEY, GH_TOKEN, etc.\
+  --stop-timeout 60 \
+  pi-autopilot:ci
+```
+
+The entrypoint fails closed if `/autopilot/config/config.yaml` is missing or `/autopilot/state` is not writable, with an actionable message. It sources `/autopilot/state/service-secrets.env` if present (the same owner-only `0600` file `service install` writes on a host — see *System service*), then `exec`s `pi-autopilot run -config /autopilot/config/config.yaml`.
+
+### Secret / env contract (never baked)
+
+No credentials, bot token, `gh` auth material, or model weights exist in any image layer. `config.yaml`, `.env`, `service-secrets.env`, `autopilot-state*/` and `*.log` are excluded from the build context by `.dockerignore` (mirroring the release archive safety-scan denylist), and CI runs a post-build denylist walk that fails closed on any of them (AC-4). Secrets enter **only at runtime**:
+
+- **environment variables** (`PI_AUTOPILOT_TELEGRAM_TOKEN`, `OMLX_API_KEY`, `GH_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, …) via `--env-file` / compose `environment`, and/or
+- the **`service-secrets.env`** owner-only file mounted under `/autopilot/state` (mode `0600`).
+
+### First-run UID contract
+
+The container user is UID/GID 1000. Pre-populated `autopilot-state` / `autopilot-home` volumes owned by a different host UID will trip git's *dubious ownership* guard. Either:
+
+- `chown -R 1000:1000` the volumes once before first run, **or**
+- run with `user: "<host-uid>:<host-gid>"` matching the volume owner.
+
+The entrypoint scopes `git safe.directory` to the worktrees root (`/autopilot/state/worktrees`) and its direct children (`issue-<n>` directories) — **never the global `*` wildcard** — so a compromised host file outside the worktree tree cannot be silently trusted by git.
+
+### Toolchain & worker variants
+
+The controller image carries the **Go toolchain** (`go1.27.4`) and **Node/npm**, so Go- and Node-language `check_commands` run in-container. Repositories that need other toolchains are served by an explicit path rather than silently counting a missing toolchain as success:
+
+- **(a) built-in** — Go + Node are present; a check command referencing a *missing* binary exits non-zero and is recorded **failed** (the supervisor's existing `local_verify` semantics — a missing toolchain is a failure/block, never a silent pass).
+- **(b) declared worker variant** — build a sibling image that adds the extra toolchain for repos that need it (out of scope for the controller image; keep the controller lean).
+- **(c) `remote_checks`** — the existing `remote_checks` config block (see `config.example.yaml`) dispatches a same-repo GitHub Actions workflow on the exact head commit to satisfy architecture-specific / toolchain-specific checks the container records `BLOCKED`.
+
+### Rollback
+
+The image is stateless (all durable state is on the `autopilot-state` volume). Rollback = pull/rebuild the previous image tag and `docker compose up -d` again — the state volume is untouched by design. To discard state entirely, remove the volume (`docker volume rm pi-autopilot_autopilot-state`) — never do this while a run is active.
+
 ## Releases
 
 Every tagged main commit publishes an immutable set of GitHub Release assets: per-platform binaries, a release-level `SHA256SUMS`, per-binary CycloneDX SBOMs, keyless Sigstore signatures, and SLSA build provenance. GitHub release assets are append-only — a CI rerun never silently replaces a published asset; the workflow fails closed on any digest mismatch instead.

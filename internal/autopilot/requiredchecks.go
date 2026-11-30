@@ -211,7 +211,7 @@ func (d rulesetDoc) requiredStatusCheckContexts() []string {
 	var out []string
 	for _, raw := range d.Rules {
 		var rule struct {
-			Type string `json:"type"`
+			Type       string `json:"type"`
 			Parameters struct {
 				Required []struct {
 					Context string `json:"context"`

@@ -15,7 +15,7 @@ func TestEndpointURLMatchesRegistry(t *testing.T) {
 	cases := []struct {
 		provider, baseURL, wantBase, wantAPI string
 	}{
-		{"omlx", "", "", ""},                              // built-in local
+		{"omlx", "", "", ""}, // built-in local
 		{"omlx", "https://mac-studio:8000/v1", "https://mac-studio:8000/v1", "openai-completions"},
 		{"ollama", "", "http://localhost:11434/v1", "openai-completions"},
 		{"ollama", "http://host:11434", "http://host:11434/v1", "openai-completions"},

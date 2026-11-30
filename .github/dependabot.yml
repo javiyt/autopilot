@@ -36,13 +36,22 @@ updates:
           - "patch"
     open-pull-requests-limit: 5
 
-# No `docker` entries: the repository currently has no Dockerfiles.
-# If a Dockerfile is added, add a matching entry:
-#
-#   - package-ecosystem: "docker"
-#     directory: "<path containing the Dockerfile>"
-#     schedule:
-#       interval: "weekly"
-#     labels:
-#       - "dependencies"
-#       - "docker"
+  # Docker / OCI images (Containerfile at the repository root, issue #14).
+  # The repository now ships a multi-arch controller image; Dependabot tracks
+  # the pinned base-image tags + the gh/Go release pins declared as ARGs.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "docker"
+    groups:
+      docker:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 5
+
