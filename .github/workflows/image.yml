@@ -75,9 +75,12 @@ jobs:
           '
 
       - name: Assert STOPSIGNAL SIGTERM (AC-6)
+        # Note: `docker inspect` has no --platform flag (unlike `docker run`);
+        # the loaded image here is single-platform per matrix leg, so a plain
+        # inspect reads exactly the built platform's config.
         run: |
           set -eu
-          SIGNAL=$(docker inspect --format '{{.Config.StopSignal}}' --platform "${{ matrix.platform }}" pi-autopilot-image:ci 2>/dev/null || true)
+          SIGNAL=$(docker inspect --format '{{.Config.StopSignal}}' pi-autopilot-image:ci)
           [ "$SIGNAL" = "SIGTERM" ] || { echo "STOPSIGNAL is $SIGNAL, expected SIGTERM"; exit 1; }
           echo "STOPSIGNAL=SIGTERM verified"
 
@@ -164,12 +167,15 @@ jobs:
 
       - name: Image scan (Trivy, fail-on-critical, AC-9)
         # Scan the built image; CRITICAL findings block, High is advisory.
+        # Trivy release assets follow the trivy_<ver>_Linux-64bit.tar.gz naming
+        # scheme (e.g. v0.76.2); -f makes curl fail closed on HTTP errors so a
+        # 404 page can never be mistaken for the archive.
         run: |
           set -eu
-          Trivy_VERSION=0.58.2
-          curl -sSL "https://github.com/aquasecurity/trivy/releases/download/v${Trivy_VERSION}/trivy_${Trivy_VERSION}_Linux-x86_64.tar.gz" -o /tmp/trivy.tar.gz
+          Trivy_VERSION=0.76.2
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${Trivy_VERSION}/trivy_${Trivy_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tar.gz
           tar -xzf /tmp/trivy.tar.gz -C /tmp && /tmp/trivy version
-          # Build both platforms then scan the amd64 image (Trivy scans the
-          # layers regardless of arch).
-          docker buildx build --platform linux/amd64 --load --tag pi-autopilot-image:ci -f Containerfile . 2>/dev/null || true
+          # Build the amd64 image (the build must succeed; a stale or missing
+          # image would make the scan result meaningless).
+          docker buildx build --platform linux/amd64 --load --tag pi-autopilot-image:ci -f Containerfile .
           /tmp/trivy image --severity CRITICAL --exit-code 1 pi-autopilot-image:ci

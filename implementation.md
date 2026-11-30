@@ -200,6 +200,45 @@ All run from the repo root in the `autopilot/issue-14` worktree.
   mount lands cleanly, and the entrypoint fails closed if the config is absent.
 - **No registry push**: `image.yml` is build + smoke + scan only (no push), per
   the issue. A future `docker push` is a separate decision.
-- **Trivy download in CI**: the `scan` job downloads a pinned Trivy release
-  (`0.58.2`) — on a real runner with network this works; it is not run locally
-  (no Trivy installed here) but the Go vuln + npm audit steps are standard.
+- **Trivy download in CI**: see *CI rework* below — the originally pinned
+  Trivy `0.58.2` asset URL was wrong and has been fixed.
+
+## CI rework (after PR #48 run 46392024434, head 209f7c7)
+
+The first CI run of `image.yml` had two job failures, both with root causes
+inspected from `gh run view --log` (not blind reruns). Both are workflow-file
+defects, not image defects — every image smoke assertion in the run PASSED
+(uid≠0, git/gh/pi/go/node/npm, doctor, denylist, git-on-volume):
+
+1. **`Build + smoke (linux/amd64)` — "STOPSIGNAL is , expected SIGTERM" (exit 1).**
+   Root cause: `docker inspect` has no `--platform` flag (unlike `docker run`).
+   The step had `2>/dev/null || true` which swallowed the `unknown flag:
+   --platform` error (rc=125), so `SIGNAL` was empty and the assertion
+   mis-fired. The image's `Config.StopSignal` is correctly `SIGTERM`
+   (verified locally: `docker inspect --format '{{.Config.StopSignal}}'
+   pi-autopilot-image:ci` → `SIGTERM`).
+   Fix: removed the invalid `--platform` flag from the inspect step (the
+   `--load`ed image is single-platform per matrix leg, so a plain inspect
+   reads exactly the built platform's config) and dropped the error-swallowing
+   `|| true` so a real inspect failure can never masquerade as "empty signal".
+
+2. **`Dependency scan (fail-on-critical)` — exit 127 (`/tmp/trivy: No such
+   file or directory`).**
+   Root cause: the pinned Trivy asset URL was wrong on two counts:
+   - `0.58.2` is not a published Trivy release tag (tags are `v`-prefixed,
+     e.g. `v0.76.2`); the download returned a 404 HTML page.
+   - Trivy release assets use the `trivy_<ver>_Linux-64bit.tar.gz` naming
+     scheme, not `Linux-x86_64`.
+   `curl -sSL` (no `-f`) downloaded the 404 page "successfully", then
+   `tar` failed with "not in gzip format", leaving `/tmp/trivy` absent.
+   Fix (verified against the aquasecurity/trivy GitHub releases API):
+   - pin `Trivy_VERSION=0.76.2` with asset
+     `trivy_0.76.2_Linux-64bit.tar.gz` (tag `v0.76.2` in the download URL);
+   - add `-f` to curl so any HTTP error fails the step closed;
+   - removed `|| true` / `2>/dev/null` on the pre-scan buildx build so a
+     build failure surfaces directly instead of scanning a stale image.
+
+Only `.github/workflows/image.yml` changed in this rework (Containerfile and
+all Go code untouched). All local verification commands were re-run after the
+fix: full Go suite PASS, amd64 build+smoke+denylist PASS, arm64 build+smoke
+PASS, and the corrected STOPSIGNAL inspect command PASS.
