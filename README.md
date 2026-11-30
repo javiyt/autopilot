@@ -174,6 +174,24 @@ of burning the stage's code-fix retry counter:
   errors, and rejected credentials keep their existing retry → block
   behavior.
 
+## Operations documentation
+
+Step-by-step runbooks for deploying, securing, diagnosing, and smoke-testing
+the supervisor. Each is self-contained and cites the README sections above
+as the source of truth for behavior:
+
+- **[Deployment playbook](docs/deployment-playbook.md)** — Raspberry Pi + Mac
+  Studio end-to-end setup: native systemd and rootless Podman Quadlet paths,
+  install → upgrade → rollback → reboot recovery, native↔container switchover.
+- **[Security & recovery runbook](docs/security-runbook.md)** — hardening,
+  secret management/rotation, backup/restore, outage recovery, incident
+  response.
+- **[Diagnostic runbook](docs/diagnostic-runbook.md)** — systematic diagnosis:
+  authentication, remote oMLX downtime/OOM/context, Telegram model switching,
+  blocked stages, architecture-dependent checks.
+- **[Smoke-test checklist](docs/smoke-test-checklist.md)** — end-to-end
+  issue → PR → CI → merge validation, manual and auto merge-policy variants.
+
 ## Linux Installation
 
 ### Requirements
@@ -183,7 +201,12 @@ of burning the stage's code-fix retry counter:
 - **GIT**: `git` in PATH
 - **gh**: GitHub CLI authenticated (`gh auth status`)
 - **pi**: <https://pi.dev> installed locally
-- **Ollama models**: Select models based on your hardware specifications
+- **Model inference**: Run locally (Ollama) or remotely (a Mac Studio oMLX
+  server, an OpenAI/Anthropic-compatible endpoint, or a remote Ollama).
+  For the canonical Raspberry Pi → Mac Studio topology, see the
+  [Remote inference](#remote-inference-raspberry-pi-linux-arm64--mac-studio)
+  section and the
+  [deployment playbook](docs/deployment-playbook.md).
 
 ### Installation
 
@@ -202,7 +225,21 @@ cp config.example.yaml config.yaml
 chmod 600 config.yaml
 ```
 
-### Ollama Configuration
+### Ollama Configuration (local inference)
+
+> **Remote inference is a first-class option.** On a Raspberry Pi, the
+> recommended topology is to run inference on a Mac Studio (or any
+> OpenAI/Anthropic-compatible endpoint) and point `config.yaml` at it with a
+> `base_url`. See the
+> [Remote inference](#remote-inference-raspberry-pi-linux-arm64--mac-studio)
+> section and the
+> [deployment playbook](docs/deployment-playbook.md).
+> Local Ollama is an alternative for hosts with sufficient RAM.
+>
+> **Doctor pre-flight**: any remote-endpoint `config.yaml` must pass
+> `pi-autopilot doctor` before the supervisor will run — the endpoint must
+> answer `GET /models`. The supervisor fails/blocks on an unreachable or
+> rejected endpoint; it never silently falls back to a local provider.
 
 1. Install Ollama: <https://ollama.com>
 2. Download recommended models:
