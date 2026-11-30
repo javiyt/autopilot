@@ -37,9 +37,14 @@ type Supervisor struct {
 	runnerIDs   map[string]int // project id -> index into runners
 	telegram    *Telegram
 	maxParallel int
-	mu          sync.Mutex
-	statePath   string // <global>/supervisor.json
-	lockFile    *os.File
+	// pool is the single shared BackendPool (issue #20) that bounds concurrent
+	// Pi sessions per inference backend across ALL runners. It is built once
+	// from the registry config and assigned to every runner. A legacy/multi
+	// config with no capacity keys yields a fully permissive pool (legacy no-op).
+	pool      *BackendPool
+	mu        sync.Mutex
+	statePath string // <global>/supervisor.json
+	lockFile  *os.File
 }
 
 // NewSupervisor resolves the enabled projects of a multi-project config,
@@ -99,6 +104,10 @@ func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
 		lockFile:    lockFile,
 		statePath:   filepath.Join(cfg.StateDir, "supervisor.json"),
 	}
+	// Build the single shared backend pool (issue #20) from the registry
+	// config. It is shared by every runner so a named backend's capacity is
+	// enforced across projects that resolve to the same PiProviderKey.
+	s.pool = NewBackendPool(BuildPoolSpec(cfg))
 	for i, id := range enabled {
 		eff, err := cfg.SelectProject(id)
 		if err != nil {
@@ -115,6 +124,7 @@ func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
 		app.telegram = s.telegram // shared bot for notifications (no per-runner poll)
 		app.pollTelegram = false  // the Supervisor owns the single poll loop
 		app.multiMode = true      // /begin and repo switching are fail-close
+		app.pool = s.pool         // shared registry-wide backend pool (issue #20)
 		s.runners = append(s.runners, app)
 		s.runnerIDs[eff.SelectedProjectID] = i
 	}
@@ -290,6 +300,13 @@ func (s *Supervisor) Status() string {
 			b.WriteString("  " + line + "\n")
 		}
 	}
+	// Backend pool section (issue #20, AC-6): per-backend held/queue, per-
+	// project wait reason. Omitted when the pool is empty/permissive so a
+	// feature-off registry renders exactly as before (byte-identical).
+	if section := s.pool.poolSummary(); section != "" {
+		b.WriteString("\n")
+		b.WriteString(section)
+	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
@@ -340,6 +357,22 @@ func maxParallelOf(cfg Config) int {
 		mp = 1
 	}
 	return mp
+}
+
+// priorityOf resolves the priority of the selected project in a materialized
+// effective config (issue #20): the BackendPool uses it to order waiters on a
+// saturated backend (higher first). In legacy single-project mode there is no
+// registry entry, so the priority is 0 (baseline).
+func priorityOf(cfg Config) int {
+	if cfg.SelectedProjectID == "" {
+		return 0
+	}
+	for _, p := range cfg.Projects {
+		if p.ID == cfg.SelectedProjectID {
+			return p.Priority
+		}
+	}
+	return 0
 }
 
 // runBounded runs one worker per item concurrently, at most n items in flight

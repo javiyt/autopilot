@@ -24,6 +24,11 @@ type Project struct {
 	AutoMerge *bool `yaml:"auto_merge"`
 	// Models: per-role overrides, merged over global models.
 	Models map[string]ModelProfile `yaml:"models"`
+	// MaxInferenceSessions is the project's own ceiling on concurrent Pi
+	// sessions (issue #20). It composes with workers.max_inference and the
+	// backend's max_concurrent_sessions: a runner is blocked only when ITS OWN
+	// sessions fill this cap. 0 (absent) = unlimited (legacy no-op).
+	MaxInferenceSessions int `yaml:"max_inference_sessions"`
 }
 
 // InferenceBackend is a named inference endpoint that project model profiles
@@ -34,6 +39,11 @@ type InferenceBackend struct {
 	BaseURL   string `yaml:"base_url"`
 	APIKey    string `yaml:"api_key"`
 	rawAPIKey string
+	// MaxConcurrentSessions is the backend's ceiling on concurrent Pi sessions
+	// (issue #20 AC-1). 0 (absent) = unlimited (legacy no-op). The capacity is
+	// keyed by the backend's PiProviderKey (provider+base_url), so two names
+	// behind the same protocol share one endpoint cap.
+	MaxConcurrentSessions int `yaml:"max_concurrent_sessions"`
 }
 
 // Inference holds the named backend registry.
@@ -43,8 +53,21 @@ type Inference struct {
 
 // Workers holds worker/resource policies. Enforced by the Supervisor
 // (issue #19): MaxParallel bounds concurrent project runners (default 1).
+// (issue #20) MaxInference and MaxLocalJobs bound the shared BackendPool:
+// the global Pi-session cap across all backends and the registry-wide local
+// check-process cap, respectively. Both default to 0 = unlimited (legacy
+// no-op), so an existing config is byte-identical at runtime.
 type Workers struct {
 	MaxParallel int `yaml:"max_parallel"`
+	// MaxInference is the GLOBAL ceiling on concurrent Pi sessions across ALL
+	// inference backends (issue #20). It composes with each backend's
+	// max_concurrent_sessions: a lease is granted only when BOTH the specific
+	// backend and this global cap have room. 0 (default) = unlimited.
+	MaxInference int `yaml:"max_inference"`
+	// MaxLocalJobs bounds the registry-wide concurrent deterministic (local)
+	// check processes (issue #20 AC-3). 0 (default) = unlimited, so local
+	// checks run exactly as today when the key is absent.
+	MaxLocalJobs int `yaml:"max_local_jobs"`
 }
 
 // validateProjects runs all load-time validation rules for the multi-project

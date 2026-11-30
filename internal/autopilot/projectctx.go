@@ -27,6 +27,10 @@ type ProjectCtx struct {
 	AutoMerge       bool
 	MaxStageRetries int
 	PollSeconds     int
+	// Priority is the project's ordering weight (issue #19). The Supervisor
+	// uses it to tie-break the work pool; the shared BackendPool (issue #20)
+	// uses it to order waiters on a saturated backend (higher first).
+	Priority int
 }
 
 // BuildProjectCtx derives the immutable per-project context from a
@@ -47,5 +51,6 @@ func BuildProjectCtx(cfg Config) ProjectCtx {
 		AutoMerge:       cfg.AutoMerge,
 		MaxStageRetries: cfg.MaxStageRetries,
 		PollSeconds:     cfg.PollSeconds,
+		Priority:        priorityOf(cfg),
 	}
 }
