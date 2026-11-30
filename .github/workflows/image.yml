@@ -23,7 +23,7 @@ jobs:
         # Degrade-to-skip convention from test.yml cross-arm64: the cross-BUILD
         # is the hard gate; the runtime smoke degrades to a skip when the
         # emulated runtime is unavailable, so the free tier stays green.
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         id: buildx
