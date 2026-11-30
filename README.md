@@ -97,6 +97,36 @@ Guarantees:
 
 The initial install needs the npm registry (or git) reachable once from the supervisor host; afterward the pin is never re-fetched and no `pi update` is ever run by the supervisor.
 
+## Multi-project configuration (issue #18)
+
+`config.yaml` may define a `projects[]` registry to manage multiple independent repositories from one config file. One supervisor process runs one project at a time; select with `-project <id>` or auto-select when exactly one project is enabled.
+
+```yaml
+version: 1
+# repo: ""  (must be empty in multi mode)
+state_dir: ./autopilot-state
+
+projects:
+  - id: alpha
+    repo: owner/alpha
+    milestone: "v1.0"
+    state_dir: ./autopilot-state/alpha
+    auto_merge: false
+  - id: beta
+    repo: owner/beta
+    # state_dir: absent => ./autopilot-state/beta
+    # auto_merge: absent => inherit global
+
+inference:
+  backends:
+    - name: mac-studio
+      provider: omlx
+      base_url: https://mac-studio:8000/v1
+      api_key: "${OMLX_API_KEY}"
+```
+
+Legacy configs (no `projects`) load unchanged — the migration adapter is in-memory only and the YAML file is never rewritten. See [docs/multi-project.md](docs/multi-project.md) for the full schema, validation rules, and resolution order.
+
 ## Remote inference: Raspberry Pi (Linux ARM64) → Mac Studio
 
 The supervisor runs on a Raspberry Pi and sends inference to a Mac Studio

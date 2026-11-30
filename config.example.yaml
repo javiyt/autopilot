@@ -351,3 +351,94 @@ telegram_chat_id: 0
 #   ANTHROPIC_API_KEY=sk-... ./pi-autopilot run -config config.yaml
 #
 # Or configure directly in YAML under api_key
+
+# ======================= MULTI-PROJECT REGISTRY (issue #18) =======================
+#
+# The projects[] registry lets one config.yaml define multiple independent
+# projects. ONE supervisor process runs ONE project at a time (select with
+# -project <id>, or auto-select when exactly one project is enabled).
+#
+# Schema version (optional; absent = 1; only 1 is supported):
+# version: 1
+#
+# Legacy single-project mode (no projects[]): the top-level scalars above
+# (repo, milestone, label, state_dir, models, ...) define the single project.
+# This is the default and remains fully backward-compatible.
+#
+# Multi mode (projects[] non-empty):
+#   - Top-level repo MUST be empty (error: "cannot set both repo and projects")
+#   - manual_repo / manual_milestone are rejected in multi mode
+#   - Top-level milestone/label/models/allowed_models act as global defaults
+#   - Each project overrides the globals field-by-field
+#
+# Per-project fields (all optional unless noted):
+#   id            (required) stable alias [A-Za-z0-9_-]+, unique, case-sensitive
+#   repo          (required) owner/name format
+#   milestone     "" = inherit global milestone
+#   label         "" = inherit global label
+#   priority      int >= 0, default 0 (stored, not used for scheduling yet)
+#   enabled       true = active, false = paused; absent = true
+#   state_dir     relative to config dir; absent = <global state_dir>/<id>
+#   check_commands  list of commands; absent = inherit global
+#   auto_merge    true/false; absent = inherit global auto_merge
+#   models        per-role overrides; absent roles inherit global
+#
+# Example: two projects with a shared global model default:
+#
+# version: 1
+# # repo: ""  (must be empty in multi mode)
+# # milestone: ""  (global default; projects override)
+# # label: ""
+# state_dir: ./autopilot-state  (global default; per-project overrides below)
+#
+# projects:
+#   - id: alpha
+#     repo: owner/alpha
+#     milestone: "v1.0"
+#     label: agent-ready
+#     priority: 1
+#     enabled: true
+#     state_dir: ./autopilot-state/alpha
+#     check_commands:
+#       - make check
+#     auto_merge: false
+#     models:
+#       plan:
+#         provider: ollama
+#         id: qwen2.5:14b
+#         thinking: high
+#   - id: beta
+#     repo: owner/beta
+#     milestone: "v2.0"
+#     enabled: true
+#     # state_dir: absent => ./autopilot-state/beta
+#     # auto_merge: absent => inherit global
+#     # models: absent => inherit all global models
+#
+# Named inference backends (optional; referenced by project model profiles):
+#
+# inference:
+#   backends:
+#     - name: mac-studio
+#       provider: omlx
+#       base_url: https://mac-studio:8000/v1
+#       api_key: "${OMLX_API_KEY}"  # env reference, never a literal key
+#     - name: ollama-local
+#       provider: ollama
+#       base_url: http://localhost:11434
+#
+# Project models can reference a backend by name (mutually exclusive with
+# explicit provider/base_url):
+#
+#   - id: alpha
+#     repo: owner/alpha
+#     models:
+#       plan:
+#         backend: mac-studio
+#         id: Qwen3.8-27B-4bit
+#         thinking: high
+#
+# Worker/resource policies (validated and stored; NOT enforced yet):
+#
+# workers:
+#   max_parallel: 1  # must be >= 1 when set; 0 = not set
