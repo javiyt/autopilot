@@ -110,6 +110,14 @@ func validateProjects(cfg Config) error {
 				return fmt.Errorf("project %q: id must match [A-Za-z0-9_-]+", id)
 			}
 		}
+		// Reserved command-scope keywords (issue #22): "all" is the
+		// registry-wide scope token (/pause all, /status all) and
+		// "projects" is reserved defensively for the /projects command.
+		// A project named like a scope keyword would make Telegram
+		// command routing ambiguous, so the config fails loudly.
+		if id == "all" || id == "projects" {
+			return fmt.Errorf("project id %q is reserved (it collides with a Telegram command-scope keyword)", id)
+		}
 		// Duplicate ID check (case-sensitive, trimmed)
 		if prev, ok := seenIDs[id]; ok {
 			return fmt.Errorf("duplicate project id %q (projects[%d] and projects[%d])", id, prev, i)

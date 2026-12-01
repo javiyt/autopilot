@@ -45,6 +45,17 @@ type Supervisor struct {
 	mu        sync.Mutex
 	statePath string // <global>/supervisor.json
 	lockFile  *os.File
+	// selectedMu guards selected: the session-scoped per-user default project
+	// cursor (issue #22, AC-2/AC-4). Maps Telegram userID -> index into
+	// runners. It is a UI convenience held in memory only: a restart reverts
+	// to the no-selection guard, which is the safe direction.
+	selectedMu sync.Mutex
+	selected   map[int64]int
+	// pendingGlobalMu guards pendingGlobal: the in-flight registry-wide
+	// confirmation for /pause all (issue #22, AC-4). One pending action per
+	// user at a time, with a bounded TTL.
+	pendingGlobalMu sync.Mutex
+	pendingGlobal   *pendingGlobalAction
 }
 
 // NewSupervisor resolves the enabled projects of a multi-project config,
@@ -103,6 +114,7 @@ func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
 		maxParallel: maxParallelOf(cfg),
 		lockFile:    lockFile,
 		statePath:   filepath.Join(cfg.StateDir, "supervisor.json"),
+		selected:    map[int64]int{},
 	}
 	// Build the single shared backend pool (issue #20) from the registry
 	// config. It is shared by every runner so a named backend's capacity is
@@ -226,17 +238,49 @@ func (s *Supervisor) poll(ctx context.Context) {
 	}
 }
 
-// route dispatches one incoming Telegram message to the owning runner
-// (AC-2/AC-7). With a single runner every message goes to it (no id needed).
-// With multiple runners the target is the trailing project-id token; an
-// unresolvable target is never guessed — the operator gets usage instead.
+// route dispatches one incoming Telegram message (issue #22): the registry-
+// wide allowlist gate first (AC-3), then registry-level commands (AC-1/AC-2),
+// then per-project routing. With a single runner every remaining message goes
+// to it (no id needed). With multiple runners the target is the trailing
+// project-id token, or the caller's /select cursor when the command is
+// unqualified; an unresolvable target is never guessed — the operator gets
+// usage instead (AC-2).
 func (s *Supervisor) route(ctx context.Context, userID int64, text string) {
+	// AC-3: registry-wide allowlist gate. Supervisor-level commands run below
+	// before any runner delegation, so the Supervisor applies the same check
+	// App.HandleTelegram uses: unauthorized users are answered once and never
+	// reach any command, read-only or otherwise.
+	if s.cfg.AuthorizedUserID > 0 && userID != s.cfg.AuthorizedUserID {
+		s.notify("Access denied. Only authorized users can control this bot.")
+		return
+	}
+	// Registry-level commands (issue #22) are handled at the Supervisor level
+	// for every registry — including single-project ones — so the command
+	// surface is identical regardless of registry size. They are intercepted
+	// BEFORE trailing-id stripping: the scope keyword "all" and the registry
+	// command names themselves are never misread as project ids.
+	if handled := s.routeRegistryCommand(ctx, userID, text); handled {
+		return
+	}
 	if len(s.runners) == 1 {
 		s.runners[0].HandleTelegram(ctx, userID, text)
 		return
 	}
 	commandText, id, found := stripTrailingProjectID(text, s.ids())
 	if !found {
+		// Unqualified command: the user's /select cursor targets it when set
+		// (AC-4); otherwise fail closed — a state-changing command gets
+		// explicit usage guidance, anything else the generic routing hint.
+		cmd := commandName(text)
+		if idx, ok := s.selectedFor(userID); ok {
+			s.runners[idx].HandleTelegram(ctx, userID, text)
+			return
+		}
+		if stateChangingCommands[cmd] {
+			s.notify(fmt.Sprintf("%s can change a project's state and needs a target. Append the project id as the last word (e.g. %s %s) or /select <id> to set your default project. Projects: %s.",
+				cmd, cmd, s.ids()[0], strings.Join(s.ids(), ", ")))
+			return
+		}
 		s.notify(fmt.Sprintf("Multiple projects running (%s). Address one by appending its id as the last word, e.g. /status %s.", strings.Join(s.ids(), ", "), s.ids()[0]))
 		return
 	}
@@ -246,6 +290,251 @@ func (s *Supervisor) route(ctx context.Context, userID int64, text string) {
 		return
 	}
 	s.runners[idx].HandleTelegram(ctx, userID, commandText)
+}
+
+// routeRegistryCommand handles registry-level commands (issue #22) at the
+// Supervisor level: /projects, /status all, /select, /pause all, /resume all,
+// the multi-project /help, and the "confirm <action> all" reply that arms and
+// disarms the /pause all confirmation. It returns handled=true when the
+// message was a registry command (never delegated to a runner).
+func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, text string) bool {
+	text = strings.TrimSpace(text)
+	parts := strings.Fields(text)
+	if len(parts) == 0 {
+		return false
+	}
+	cmd := strings.SplitN(parts[0], "@", 2)[0]
+	rest := strings.TrimSpace(strings.TrimPrefix(text, parts[0]))
+	switch cmd {
+	case "/projects":
+		s.notify(s.projectListing())
+		return true
+	case "/select":
+		s.selectProject(userID, rest)
+		return true
+	case "/help":
+		s.notify(supervisorHelp())
+		return true
+	case "/status":
+		if rest == "all" {
+			s.notify(s.Status())
+			return true
+		}
+		return false
+	case "/pause":
+		if rest == "all" {
+			s.pauseAll(userID)
+			return true
+		}
+		return false
+	case "/resume":
+		if rest == "all" {
+			s.resumeAll()
+			return true
+		}
+		return false
+	}
+	// "confirm <action> all" — the explicit confirmation reply for /pause all
+	// (issue #22, AC-4). Only the exact scope "all" and known actions are
+	// accepted; anything else is refused, never routed to a runner.
+	if cmd == "confirm" {
+		fields := strings.Fields(text)
+		if len(fields) == 3 && fields[2] == "all" && (fields[1] == "pause" || fields[1] == "resume") {
+			s.confirmGlobal(userID, fields[1])
+			return true
+		}
+		s.notify("Nothing to confirm. Use /pause all to request a registry-wide pause.")
+		return true
+	}
+	return false
+}
+
+// selectProject sets (or reports) the caller's default project for
+// unqualified commands (issue #22, AC-2/AC-4). The selection is session-
+// scoped: a UI cursor held in memory per user under selectedMu. It is not
+// durable — a restart reverts to the no-selection guard, which is the safe
+// direction. Unknown ids are refused with the valid list, never guessed.
+func (s *Supervisor) selectProject(userID int64, id string) {
+	if id == "" {
+		if idx, ok := s.selectedFor(userID); ok {
+			s.notify("Default project: " + s.runners[idx].ctx.ID + ". Unqualified commands target it until you /select another.")
+		} else {
+			s.notify("No default project selected. Usage: /select <id> (valid ids: " + strings.Join(s.ids(), ", ") + ")")
+		}
+		return
+	}
+	idx, ok := s.runnerIDs[id]
+	if !ok {
+		s.notify(fmt.Sprintf("Unknown project %q (valid: %s).", id, strings.Join(s.ids(), ", ")))
+		return
+	}
+	s.selectedMu.Lock()
+	if s.selected == nil { // test-constructed supervisors may omit the map
+		s.selected = map[int64]int{}
+	}
+	s.selected[userID] = idx
+	s.selectedMu.Unlock()
+	s.notify("Default project set to " + id + ". Unqualified commands now target " + id + " until you /select another.")
+}
+
+// selectedFor reports the caller's selected runner index (issue #22, AC-2).
+func (s *Supervisor) selectedFor(userID int64) (int, bool) {
+	s.selectedMu.Lock()
+	defer s.selectedMu.Unlock()
+	idx, ok := s.selected[userID]
+	return idx, ok
+}
+
+// commandName extracts the slash-command token of a message (bot suffix
+// stripped), matching the runner's parser in HandleTelegram.
+func commandName(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.SplitN(fields[0], "@", 2)[0]
+}
+
+// stateChangingCommands are the commands that must never be guessed at when
+// multiple projects exist and the caller has no /select cursor (issue #22,
+// AC-2): each one mutates a project's state, so an unqualified invocation is
+// rejected with usage guidance instead of routed.
+var stateChangingCommands = map[string]bool{
+	"/pause":  true,
+	"/resume": true,
+	"/retry":  true,
+	"/skip":   true,
+	"/fix":    true,
+	"/reset":  true,
+}
+
+// globalConfirmTTL bounds how long a /pause all confirmation stays valid
+// (issue #22, AC-4): an accidental or injected message cannot freeze the
+// registry later than this.
+const globalConfirmTTL = 10 * time.Minute
+
+// pendingGlobalAction is the in-flight registry-wide confirmation, held under
+// pendingGlobalMu (issue #22, AC-4).
+type pendingGlobalAction struct {
+	userID int64
+	action string // "pause"
+	exp    time.Time
+}
+
+// pauseAll implements /pause all (issue #22, AC-4). A single-project registry
+// executes immediately (no confirmation round-trip). A multi-project registry
+// arms a bounded confirmation: the operator must reply "confirm pause all".
+func (s *Supervisor) pauseAll(userID int64) {
+	if len(s.runners) == 1 {
+		s.applyGlobal("pause")
+		return
+	}
+	s.pendingGlobalMu.Lock()
+	s.pendingGlobal = &pendingGlobalAction{userID: userID, action: "pause", exp: time.Now().Add(globalConfirmTTL)}
+	s.pendingGlobalMu.Unlock()
+	s.notify(fmt.Sprintf("/pause all will pause ALL %d projects (%s). Send `confirm pause all` within 10 minutes to confirm.", len(s.runners), strings.Join(s.ids(), ", ")))
+}
+
+// resumeAll implements /resume all (issue #22, AC-4): resuming only un-pauses,
+// so it executes directly (still authorized via route). Any pending pause
+// confirmation is voided: the state it described no longer holds.
+func (s *Supervisor) resumeAll() {
+	s.pendingGlobalMu.Lock()
+	s.pendingGlobal = nil
+	s.pendingGlobalMu.Unlock()
+	s.applyGlobal("resume")
+}
+
+// confirmGlobal executes the pending registry-wide action after its explicit
+// confirmation reply (issue #22, AC-4). It requires the same user, the same
+// action and a live TTL; any mismatch is refused, never guessed.
+func (s *Supervisor) confirmGlobal(userID int64, action string) {
+	s.pendingGlobalMu.Lock()
+	pending := s.pendingGlobal
+	matched := pending != nil && pending.userID == userID && pending.action == action && !pending.exp.Before(time.Now())
+	if matched {
+		s.pendingGlobal = nil
+	}
+	s.pendingGlobalMu.Unlock()
+	if !matched {
+		s.notify("Nothing to confirm (no pending \"" + action + " all\" confirmation, or it expired). Send /" + action + " all first.")
+		return
+	}
+	s.applyGlobal(action)
+}
+
+// applyGlobal applies a registry-wide pause/resume to every runner (issue
+// #22, AC-4). Each write goes through the runner's own atomic state path.
+func (s *Supervisor) applyGlobal(action string) {
+	for _, r := range s.runners {
+		_ = r.update(func(st *State) {
+			if action == "pause" {
+				st.Paused = true
+			} else {
+				st.Paused, st.ChatMode = false, false
+			}
+		})
+	}
+	if action == "pause" {
+		s.notify(fmt.Sprintf("Paused all %d projects (%s). Use /resume all to restart them.", len(s.runners), strings.Join(s.ids(), ", ")))
+	} else {
+		s.notify(fmt.Sprintf("Resumed all %d projects (%s).", len(s.runners), strings.Join(s.ids(), ", ")))
+	}
+}
+
+// projectListing renders the /projects output (issue #22, AC-1): one line per
+// project with alias, repo, issue (number + title), phase, paused/blocked
+// reason, followed by the shared backend pool section when it has content.
+// It never prints credentials, recovery-prompt content or chat history.
+func (s *Supervisor) projectListing() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Projects (%d):\n", len(s.runners))
+	for _, r := range s.runners {
+		b.WriteString(s.projectOverview(r))
+	}
+	if section := s.pool.poolSummary(); section != "" {
+		b.WriteString(section)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// projectOverview renders one project's /projects line (issue #22, AC-1):
+// alias, repo, issue number + title (or "no active issue"), phase,
+// paused/blocked state and the truncated failure reason.
+func (s *Supervisor) projectOverview(r *App) string {
+	st := r.snapshot()
+	line := "  " + r.ctx.ID + " (" + r.ctx.Repo + "): "
+	if st.Issue.Number > 0 {
+		line += fmt.Sprintf("issue #%d %q", st.Issue.Number, truncate(st.Issue.Title, 120))
+	} else {
+		line += "no active issue"
+	}
+	line += " | phase: " + st.Phase
+	if st.Paused {
+		line += " | paused"
+	}
+	if st.BlockedPhase != "" {
+		line += " | blocked on " + st.BlockedPhase
+	}
+	if st.LastError != "" {
+		line += ": " + truncate(st.LastError, 200)
+	}
+	return line + "\n"
+}
+
+// supervisorHelp is the multi-project /help text (issue #22): the registry
+// commands plus the trailing-id routing syntax. The legacy single-project
+// /help text is unchanged (byte-identical, AC-9).
+func supervisorHelp() string {
+	return `Commands (multi-project registry):
+/projects: list every project (issue, phase, paused/blocked, backend pool)
+/status all: full registry status
+/status <id>: inspect one project
+/select <id>: set your default project for unqualified commands
+/pause all: pause every project (asks for confirmation)
+/resume all: resume every project
+<command> <id>: run /status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /exit on one project — the project id goes LAST
+Unqualified commands only run after /select <id>. /begin is not available in multi-project mode.`
 }
 
 // stripTrailingProjectID splits a multi-project command into its text and the
@@ -274,31 +563,36 @@ func knownProjectID(token string, ids []string) bool {
 }
 
 // notify sends a registry-level notification to the shared bot (and logs it).
+// The message is prefixed with the "supervisor" alias so an operator can tell
+// registry-level notifications apart from a project's scoped notifications
+// (issue #22, AC-6).
 func (s *Supervisor) notify(message string) {
-	log.Println(message)
+	msg := "supervisor | " + message
+	log.Println(msg)
 	if s.telegram == nil {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := s.telegram.Send(ctx, message); err != nil {
+		if err := sendTelegram(s.telegram, ctx, msg); err != nil {
 			log.Printf("Telegram notification failed: %s", s.telegram.Redact(err.Error()))
 		}
 	}()
 }
 
-// Status aggregates each runner's status under its project id.
+// Status aggregates the registry status for /status all (issue #22, AC-1):
+// each runner's self-describing multi-project status (alias + repo header,
+// issue, phase, pause/block state, models, backends) followed by the shared
+// backend pool section when it has content.
 func (s *Supervisor) Status() string {
 	var b strings.Builder
-	for i, r := range s.runners {
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString("Project " + r.ctx.ID + ":\n")
-		for _, line := range strings.Split(r.Status(), "\n") {
-			b.WriteString("  " + line + "\n")
-		}
+	if len(s.runners) > 1 {
+		fmt.Fprintf(&b, "Registry: %d projects (%s)\n", len(s.runners), strings.Join(s.ids(), ", "))
+	}
+	for _, r := range s.runners {
+		b.WriteString(r.Status())
+		b.WriteString("\n")
 	}
 	// Backend pool section (issue #20, AC-6): per-backend held/queue, per-
 	// project wait reason. Omitted when the pool is empty/permissive so a

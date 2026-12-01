@@ -128,15 +128,57 @@ Supervisor. The single-project commands (`triage`/`status`/`doctor`/`setup`)
 still fail closed when more than one project is enabled and no `-project` is
 given.
 
-## Telegram Routing
+## Telegram Routing (issue #22: project-scoped commands and notifications)
 
 The Supervisor shares ONE Telegram bot with a single persisted polling cursor
-(`<state_dir>/supervisor.json`). With one enabled project every command routes
-to it implicitly. With multiple projects a command is addressed by appending the
-project id as the **last** word, e.g. `/status alpha`, `/pause beta`. An
-unresolvable target is never guessed: the operator gets usage instead. `/begin`
-is not available in multi mode — each project's repository is fixed by its
-registry entry (fail-close, AC-7/AC-8).
+(`<state_dir>/supervisor.json`). All Telegram traffic is serialized by that
+single poll loop and routed by `Supervisor.route`, which:
+
+1. Applies the registry-wide `authorized_user_id` allowlist gate first — an
+   unauthorized user is answered once and never reaches any command, read-only
+   or otherwise (AC-3).
+2. Handles **registry-level commands** before any project-id stripping:
+
+| Command | Scope | Behavior |
+|---------|-------|----------|
+| `/projects` | registry | Lists every project: alias, repo, issue (number + title), phase, paused/blocked reason, then the shared inference backend pool (held slots, waiters). Never prints credentials, recovery-prompt content or chat history. |
+| `/status all` | registry | Full registry status: each project's self-describing `/status` (alias + repo header, issue, phase, models, backends) plus the pool section. |
+| `/select <id>` | per user | Sets the caller's default project for unqualified commands. Session-scoped (in memory): a restart reverts to the no-selection guard, which is the safe direction. Bare `/select` reports the current selection. |
+| `/pause all` | registry | Pauses **every** project. Multi-project registries require a second step: reply `confirm pause all` (10-minute TTL, same user, single in-flight). Single-project registries execute immediately. |
+| `/resume all` | registry | Resumes every project directly (it only un-pauses) and voids any pending `/pause all` confirmation. |
+| `/help` | registry | The registry command matrix plus the trailing-id syntax. |
+
+3. Routes per-project commands by the **trailing project-id token**, e.g.
+   `/status alpha`, `/pause beta`, `/use plan 2 alpha`, `/fix <prompt> alpha`
+   — the id always goes **last** (a prompt ending in a known id is treated as
+   the scope). With multiple projects and no selection, an unqualified
+   state-changing command (`/pause`, `/resume`, `/retry`, `/skip`, `/fix`,
+   `/reset`) is **rejected** with usage guidance naming the valid ids and
+   pointing to `/select <id>`; it is never guessed. Unqualified read-only
+   commands get the routing hint. With exactly one enabled project, every
+   command routes to it with no id (legacy syntax).
+
+`/begin` is not available in multi mode — each project's repository is fixed
+by its registry entry (fail-close). A runner reached *directly* with a
+registry-level command (`/projects`, `/select`, `/status all`, `/pause all`,
+`/resume all`) refuses with a redirect instead of guessing a scope
+(defense-in-depth: every entry point fails closed).
+
+`/help` in multi mode keeps the legacy command list and appends the registry
+commands; a legacy single-project app's `/help` text is byte-identical.
+
+### Notification scope (issue #22, AC-6)
+
+Every runner notification is prefixed with its project scope:
+
+```
+<alias> | <repo> | issue #<n> (<phase>) | <message>
+```
+
+(the `issue #<n>` part is omitted before the first issue; alias + repo alone
+while idle). Registry-level notifications from the Supervisor are prefixed
+`supervisor | `. Legacy single-project mode (no `projects:` in the config) is
+byte-identical: no prefix, same `/help` text, same `Status()` output.
 
 ## Validation Rules
 
@@ -147,6 +189,7 @@ project id / key.
 |------|-------|
 | `version` present and ≠ 1 | `unsupported schema version N: only 1 is supported` |
 | Duplicate `projects[].id` (case-sensitive) | `duplicate project id %q` |
+| Reserved project id (`all`, `projects` — Telegram command-scope keywords, issue #22) | `project id %q is reserved (it collides with a Telegram command-scope keyword)` |
 | Duplicate repo across projects (case-insensitive) | `duplicate repository target owner/name (projects %q and %q)` |
 | Duplicate per-project `state_dir` after `filepath.Abs(Clean)` | `duplicate work directory ...` |
 | One project's `state_dir` is a parent/child of another's | `work directories must not nest` |
