@@ -27,7 +27,7 @@ jobs:
 
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build image for ${{ matrix.platform }}
         # Build from PR head (no registry push). --load so the image is
