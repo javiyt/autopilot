@@ -509,13 +509,18 @@ jobs:
       - name: Download release notes
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          # A single name: download extracts directly into path (no named
+          # subdir), so the subdirectory is part of path: downstream steps
+          # expect artifacts/release-notes/*.md.
+          path: artifacts/release-notes
           name: release-notes
 
       - name: Download image metadata
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          # Same layout rule as release notes: downstream steps expect
+          # artifacts/image-info/image-info.txt.
+          path: artifacts/image-info
           name: image-info
 
       - name: Verify checksums of every downloaded asset
@@ -616,7 +621,7 @@ jobs:
               echo ""
               echo '```'
               echo "cosign verify ${REF} \\"
-              echo '  --certificate-identity "<github actor>@users.noreply.github.com" \'
+              echo "  --certificate-identity \"https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main\" \\"
               echo '  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"'
               echo '```'
             } >> "$NOTES_PATH"
