@@ -100,7 +100,7 @@ func GetPreviousVersion(gitDir string) (SemVer, error) {
 		if err != nil {
 			continue
 		}
-		if v.Less(best) {
+		if best.Less(v) {
 			best = v
 		}
 	}

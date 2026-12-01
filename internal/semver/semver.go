@@ -38,9 +38,8 @@ func New(gitDir string) (*SemanticVersionManager, error) {
 
 	vm.current = SemVer{0, 0, 0}
 	for _, v := range vm.tags {
-		if !v.Equal(SemVer{0, 0, 0}) {
+		if !v.Equal(SemVer{0, 0, 0}) && (vm.current.Equal(SemVer{0, 0, 0}) || vm.current.Less(v)) {
 			vm.current = v
-			break
 		}
 	}
 
@@ -98,7 +97,8 @@ func (vm *SemanticVersionManager) GetPreviousVersion() SemVer {
 	if len(tags) == 0 {
 		return SemVer{0, 0, 0}
 	}
-	return vm.tags[tags[0]]
+	// sortTags() orders ascending by version: the highest tag is last.
+	return vm.tags[tags[len(tags)-1]]
 }
 
 func (vm *SemanticVersionManager) sortTags() []string {
