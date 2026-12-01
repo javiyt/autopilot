@@ -216,8 +216,8 @@ jobs:
           cosign version
           cd dist
           cosign sign-blob --yes \
-            --output-sig-filename "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig" \
-            --output-bundle-filename "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig.json" \
+            --output-signature "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig" \
+            --output-bundle "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig.json" \
             "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz"
           echo "Signature + bundle written"
 
@@ -374,8 +374,11 @@ jobs:
           chmod +x /usr/local/bin/cosign
           cosign version
           cosign sign --yes "${IMAGE}@${DIGEST}"
+          # Keyless GHA runs sign with the WORKFLOW ref identity
+          # (https://github.com/<owner>/<repo>/.github/workflows/release.yml@refs/heads/main),
+          # never with a user email: verify against that identity, not the actor.
           cosign verify "${IMAGE}@${DIGEST}" \
-            --certificate-identity "${GITHUB_ACTOR}@users.noreply.github.com" \
+            --certificate-identity-regexp '^https://github.com/'"${GITHUB_REPOSITORY}"'/.github/workflows/release\.yml(@refs/heads/main|@pull/[0-9]+)$' \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 
       - name: "Idempotency gate + tag version (fail-closed, never overwrite)"
@@ -454,7 +457,7 @@ jobs:
           docker buildx imagetools inspect "${IMAGE}:${VERSION}"
           if [ "${{ github.repository_visibility }}" = "public" ]; then
             cosign verify "${IMAGE}:${VERSION}" \
-              --certificate-identity "${GITHUB_ACTOR}@users.noreply.github.com" \
+              --certificate-identity-regexp '^https://github.com/'"${GITHUB_REPOSITORY}"'/.github/workflows/release\.yml(@refs/heads/main|@pull/[0-9]+)$' \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
           fi
 
