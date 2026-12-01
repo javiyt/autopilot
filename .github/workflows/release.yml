@@ -182,11 +182,18 @@ jobs:
           ls -la dist/
 
       - name: Compute SHA256 for this tarball
+        id: compute-sha256
         run: |
           set -euo pipefail
-          ( cd dist && sha256sum "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" \
-              > "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.sha256" )
-          cat "dist/pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.sha256"
+          TARBALL="pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz"
+          ( cd dist && sha256sum "$TARBALL" > "$TARBALL.sha256" )
+          cat "dist/$TARBALL.sha256"
+          # Step outputs feed the attest step with the exact digest (no
+          # hashFiles glob) and the exact artifact name (a with: block does
+          # not expand shell ${VERSION}).
+          DIGEST=$(awk '{print $1}' "dist/$TARBALL.sha256")
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "tarball_sha256=sha256:${DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Generate SBOM (syft)
         if: github.repository_visibility == 'public'
@@ -230,8 +237,8 @@ jobs:
         if: github.repository_visibility == 'public'
         uses: actions/attest-build-provenance@v4
         with:
-          subject-name: "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz"
-          subject-digest: sha256=${{ hashFiles('dist/pi-autopilot-v*-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz') }}
+          subject-name: ${{ steps.compute-sha256.outputs.tarball }}
+          subject-digest: ${{ steps.compute-sha256.outputs.tarball_sha256 }}
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
