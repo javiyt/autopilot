@@ -10,6 +10,10 @@ on:
       - 'go.sum'
       - 'internal/semver/**'
       - 'cmd/bump-version/**'
+  workflow_dispatch:
+    # Manual release re-trigger: pushes that only touch non-Go files
+    # (Containerfile, workflows) skip the paths filter, and a rerun of an
+    # already-tagged commit is a no-op (no commits since its tag).
 
 jobs:
   release:
