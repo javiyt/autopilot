@@ -189,8 +189,14 @@ jobs:
         run: |
           set -euo pipefail
           SYFT_VERSION=1.25.0
-          curl -sSL "https://raw.githubusercontent.com/anchore/syft/main/install.sh" | bash -s -- "${SYFT_VERSION}"
-          syft "dist/pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" \
+          # Direct pinned download: the moving main-branch install.sh
+          # mis-resolves plain version args (404 on releases/1.25.0, run
+          # 46626622081). Same pinned-download convention as the Trivy +
+          # cosign steps; the asset is v-tagged but unv-prefixed in name.
+          mkdir -p /tmp/syft-bin
+          curl -fsSL "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz" -o /tmp/syft.tar.gz
+          tar -xzf /tmp/syft.tar.gz -C /tmp/syft-bin && /tmp/syft-bin/syft version
+          /tmp/syft-bin/syft "dist/pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" \
             -o cyclonedx-json="dist/pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sbom.json" \
             -q
           echo "SBOM written"

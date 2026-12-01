@@ -156,13 +156,15 @@ jobs:
           # Read the exact pinned Pi version straight from the Containerfile.
           PI_VERSION=$(grep -oE 'ARG PI_VERSION=[0-9]+\.[0-9]+\.[0-9]+' Containerfile | head -n1 | cut -d= -f2)
           [ -n "$PI_VERSION" ] || { echo "could not read PI_VERSION from Containerfile"; exit 1; }
-          # Build a scratch package pinning that exact version and audit its
+          # Build a scratch package pinning that exact version plus the same
+          # cross-spawn override the Containerfile ships (GHSA-ghv9-86vm-4v8m,
+          # issue #82), so the audited tree mirrors the image tree. Audit the
           # production tree (omit dev).
           mkdir -p /tmp/pi-audit && cd /tmp/pi-audit
-          cat > package.json <<'EOF'
-          { "name": "pi-audit", "version": "0.0.0", "private": true }
+          cat > package.json <<EOF
+          { "name": "pi-audit", "version": "0.0.0", "private": true, "dependencies": { "@earendil-works/pi-coding-agent": "${PI_VERSION}" }, "overrides": { "cross-spawn": "^7.0.7" } }
           EOF
-          npm install --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}" 2>/dev/null
+          npm install --no-audit --no-fund 2>/dev/null
           npm audit --omit=dev || { echo "npm audit: critical findings"; exit 1; }
 
       - name: Image scan (Trivy, fail-on-critical, AC-9)

@@ -114,12 +114,23 @@ RUN set -eu && \
     /usr/local/go/bin/go version
 
 # --- Pi CLI (exact npm pin) --------------------------------------------------
-# Install the exact pinned Pi version globally; --no-audit --no-fund keeps the
-# build quiet and network-light. Clean the npm cache afterwards so no registry
-# metadata (or credentials) is baked into a layer (AC-4).
+# Install the exact pinned Pi version into a local project (NOT `npm install
+# -g`): the project carries an npm `overrides` entry pinning cross-spawn to
+# ^7.0.7. pi-coding-agent@1.7.0 depends (via pi-mcp) on cross-spawn <7.0.7,
+# which carries GHSA-ghv9-86vm-4v8m (command injection on Windows) — no fixed
+# pi-coding-agent exists, so the override is the only way to ship a
+# fail-on-critical-Trivy-clean image (AC-9, issue #82). The `pi` bin is
+# symlinked onto /usr/local/bin so PATH and container/smoke.sh keep working.
+# --no-audit --no-fund keeps the build quiet and network-light; the npm cache
+# is cleaned afterwards so no registry metadata (or credentials) is baked
+# into a layer (AC-4).
 RUN set -eu && \
-    npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" --no-audit --no-fund && \
+    mkdir -p /opt/pi && cd /opt/pi && \
+    printf '{"name":"pi-pinned","version":"1.0.0","private":true,"dependencies":{"@earendil-works/pi-coding-agent":"%s"},"overrides":{"cross-spawn":"^7.0.7"}}\n' "${PI_VERSION}" > package.json && \
+    npm install --omit=dev --no-audit --no-fund && \
+    ln -sf /opt/pi/node_modules/.bin/pi /usr/local/bin/pi && \
     npm cache clean --force && \
+    cd / && \
     pi --version
 
 # --- Autopilot binary (from go-build) + entrypoint/smoke scripts -------------
