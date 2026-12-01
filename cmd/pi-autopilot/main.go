@@ -58,6 +58,19 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  container <install|uninstall|start|stop|restart|status|update|rollback>: manage the rootless Podman Quadlet container deployment (Linux only); -dry-run renders without applying; -image sets the container image ref (install/update)")
 	fmt.Fprintln(os.Stderr, "  bump: bump SemVer version for new main commit")
 	fmt.Fprintln(os.Stderr, "  version: print the version, source commit, and GOOS/GOARCH (zero dependencies, no config)")
+	fmt.Fprintln(os.Stderr, "  -project <id>: select a project from a multi-project config (issue #18)")
+}
+
+// runMode decides how `run` executes a config (issue #19): a multi-project
+// config without a -project selection runs the whole registry under one
+// Supervisor ("supervisor"); legacy configs and multi configs narrowed by
+// -project run a single App ("single"). Pure so the routing decision is
+// unit-testable without a Telegram token or git/gh/pi on PATH.
+func runMode(cfg autopilot.Config, project string) string {
+	if len(cfg.Projects) > 0 && project == "" {
+		return "supervisor"
+	}
+	return "single"
 }
 
 func main() {
@@ -69,6 +82,7 @@ func main() {
 	action := os.Args[1]
 	flags := flag.NewFlagSet(action, flag.ExitOnError)
 	configPath := flags.String("config", "config.yaml", "YAML configuration")
+	project := flags.String("project", "", "Select a project from a multi-project config (issue #18)")
 	once := flags.Bool("once", false, "Stop after the active issue is merged (run only)")
 	brief := flags.Bool("brief", false, "PATH-only diagnosis (doctor): platform + git/gh/pi presence; no auth, endpoints or model")
 	dryRun := flags.Bool("dry-run", false, "service/container install/uninstall: render and print all changes without applying them")
@@ -275,6 +289,37 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// run: multi-project without a selection runs the whole registry under one
+	// Supervisor (issue #19). This must happen BEFORE SelectProject, because
+	// SelectProject fails closed when >1 projects are enabled and no id is
+	// given (the #18 "cannot auto-select" rule) — run widens that rule only for
+	// itself (plan §3). Legacy configs and multi configs narrowed by -project
+	// keep the single-App path below.
+	if action == "run" {
+		if token == "" {
+			log.Fatal("PI_AUTOPILOT_TELEGRAM_TOKEN is required for supervised unattended mode")
+		}
+		if runMode(cfg, *project) == "supervisor" {
+			sup, err := autopilot.NewSupervisor(cfg, token)
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer sup.Close()
+			if err := sup.Work(ctx, false); err != nil && err != context.Canceled {
+				log.Fatal(err)
+			}
+			return
+		}
+	}
+
+	// Multi-project selection (issue #18): SelectProject handles both legacy
+	// (no projects: identity) and multi mode (materialize one project).
+	eff, err := cfg.SelectProject(*project)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg = eff
+
 	switch action {
 	case "triage":
 		app, err := autopilot.NewApp(cfg, token)
@@ -292,8 +337,12 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("Repository: %s\nIssue: #%d %s\nStage: %s\nPaused: %t\nError: %s\nUpdated: %s\n",
-			cfg.Repo, state.Issue.Number, state.Issue.Title, state.Phase, state.Paused, state.LastError, state.UpdatedAt.Format(time.RFC3339))
+		projectID := cfg.SelectedProjectID
+		if projectID == "" {
+			projectID = "default"
+		}
+		fmt.Printf("Project: %s\nRepository: %s\nIssue: #%d %s\nStage: %s\nPaused: %t\nError: %s\nUpdated: %s\n",
+			projectID, cfg.Repo, state.Issue.Number, state.Issue.Title, state.Phase, state.Paused, state.LastError, state.UpdatedAt.Format(time.RFC3339))
 	case "doctor":
 		if token == "" {
 			fmt.Println("WARNING: Telegram token is not set; interactive Telegram control is disabled.")

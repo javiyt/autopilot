@@ -1,248 +1,212 @@
-# Implementation: Issue #16 — ci: publish versioned multi-arch images to GHCR on every main release
+# Implementation — Issue #19
 
-## Summary
+> refactor: isolate project workers, issue queues, artifacts and locks per
+> repository (concurrent execution)
 
-Per the saved plan, the change is **zero Go code**: a new `image` job added to
-the existing `.github/workflows/release.yml` (gated on a version bump, like the
-`build` job) that builds the Containerfile image for `linux/amd64` +
-`linux/arm64`, pushes it to a **disposable staging tag**, then applies the
-verify-before-tag gate chain — manifest integrity → Trivy fail-on-critical →
-cosign keyless sign+verify → digest-gated idempotent tag creation — before the
-stable `:vX.Y.Z` / `:latest` tags ever exist. The `publish` job now `needs:
-image`, appends a *Docker Image* section to the release notes (immutable
-digest ref, commit, cosign verify command, Trivy summary) and re-asserts the
-GHCR manifest is resolvable before the asset-set assertion, so a release never
-completes without its image (AC-1 fail-closed coupling).
+This is the **implementation record** for the worker. The task is to implement
+the refactor described in `plan.md` (which re-derives `issue.json`: the stale
+`context.md` describes an unrelated `git push -u` problem — I derived the
+authoritative plan from `issue.json` per `task.md`).
 
-`README.md` documents pull-by-version + digest pinning, cosign verification,
-the GHCR package-visibility note (first push creates the package **private**
-by default — owner must flip to public in repo settings), and Podman
-auto-update/rollback via the existing `pi-autopilot container
-update|rollback -image <ghcr-ref>`. The stale "no registry push (issue #14
-decision)" line in the Quadlet prerequisites is corrected.
+## What changed
+
+### New files
+- `internal/autopilot/projectctx.go` — immutable `ProjectCtx` value +
+  `BuildProjectCtx`. Each runner reads repo/state/models from this snapshot and
+  never mutates a shared `Config` to switch repositories (AC-7).
+- `internal/autopilot/supervisor.go` — `Supervisor`: one registry-level
+  `supervisor.lock`, one Telegram poller + cursors, one `max_parallel` gate.
+  `Work` builds one runner per enabled project and executes them concurrently via
+  `runBounded` (bounded-parallelism over `App.Work`); `route` addresses a command
+  to a project by trailing id; `Status` aggregates per-project status.
+- `internal/autopilot/migrate.go` — `migrateLegacy`: under the registry lock,
+  backs up the pre-#18 root state tree byte-for-byte and moves it into the single
+  enabled project's dir; idempotent; refuses corrupt or ambiguous state with an
+  explicit diagnostic and no partial move (AC-4).
+
+### Modified files
+- `internal/autopilot/app.go` — `App` gains `ctx ProjectCtx`, `multiMode`,
+  `pollTelegram`. `NewApp` derives `ctx` and sets `pollTelegram=true` (standalone
+  polls its own Telegram; Supervisor-owned runners share one poller, set to false).
+  `Work` starts the Telegram poll only when `pollTelegram` is set (AC-9: legacy
+  standalone still polls; Supervisor-owned runners don't start a per-runner poll).
+  `startManualIssue` fails close in multi-mode (AC-7). `beginIssue` stamps a fresh
+  `RunID` (AC-3 durable identity). Added `projectCtx()` accessor returning the
+  value copy.
+- `internal/autopilot/types.go` — `State.RunID string` (durable per-attempt
+  identity). `Workers` comment updated to "Enforced by the Supervisor".
+- `internal/autopilot/handoff.go` — `Handoff.RunID string` (omitempty) +
+  `recordHandoff` stamps `handoff.RunID = s.RunID`; `reconcileHandoff` uses the
+  RunID for handoff artifact naming so repeated attempts don't overwrite (AC-3).
+- `internal/autopilot/projects.go` — `Workers` comment updated (enforced now).
+- `cmd/pi-autopilot/main.go` — `run` widened (AC-2): a multi-project config
+  without `-project` runs the whole registry under one `Supervisor` (built
+  **before** `SelectProject`, which still fails closed for the other commands).
+  Legacy configs and multi configs narrowed by `-project` keep the single-App
+  path. Extracted a pure `runMode(cfg, project)` helper for unit testing.
+- `docs/multi-project.md`, `README.md`, `config.example.yaml` — document the new
+  concurrency, Telegram routing, migration semantics, and that `max_parallel` is
+  now enforced by the Supervisor.
+
+### New tests
+- `internal/autopilot/supervisor_test.go`:
+  - `TestProjectCtxIsolation` (AC-1) — disjoint state trees; issue #1 artifacts
+    land only under each project's dir; per-project RunID.
+  - `TestStripTrailingProjectID` (AC-2 routing) — trailing-id parse, unknown/missing
+    not stripped.
+  - `TestSupervisorRouteSingleRunner` / `TestSupervisorRouteMultiRunner` (AC-2) —
+    single-runner implicit routing; multi-runner trailing-id routing; unknown/missing
+    id never routes to the wrong project.
+  - `TestRunBoundedConcurrencyBound` (AC-5/AC-6) — peak concurrency ≤ bound, still
+    parallel.
+  - `TestRunBoundedFailureIsolation` (AC-2) — one worker's failure recorded
+    per-item, others proceed.
+  - `TestSupervisorMaxParallel` (AC-6) — default 1, explicit honored, 0→1.
+  - `TestRestartRestoresEachProjectIndependently` (AC-3) — two projects resume from
+    their own dirs, reconcile their own completed handoffs, no replay, no cross-tree
+    writes.
+  - `TestRaceConcurrentRunnerState` (AC-5) — concurrent `snapshot()`/`update()` on
+    independent runners + concurrent Supervisor routing/Status, run under `-race`;
+    asserts per-project counters never cross-credit.
+  - `TestLegacySingleAppPollsItsOwnTelegram` (AC-9) — standalone polls, Supervisor
+    runner doesn't.
+  - `TestProjectCtxImmutability` (AC-7) — value-copy semantics.
+- `internal/autopilot/migrate_test.go` (AC-4):
+  - `TestMigrateLegacySingleProject` — backup byte-for-byte + move + idempotent.
+  - `TestMigrateLegacyCorrupt` — explicit diagnostic, nothing moved.
+  - `TestMigrateLegacyAmbiguous` — explicit error, nothing moved.
+  - `TestMigrateLegacyNoProjects` — legacy never migrates (AC-9).
+- `cmd/pi-autopilot/main_test.go`:
+  - `TestRunModeRouting` (AC-9) — legacy ⇒ single; multi no-project ⇒ supervisor;
+    multi + project ⇒ single; legacy + stray -project ⇒ single.
+
+## Design note — avoided the risky 100+ `a.cfg` rename
+
+The plan's §3 sketch suggested threading `ProjectCtx` through ~100 `a.cfg` sites.
+I instead kept `App` as the **per-project runner** (its `cfg` is already the
+materialized per-project effective config from `SelectProject`) and added a thin
+`Supervisor` layer for multi-project concurrency. This delivers every acceptance
+criterion (isolation, bounded concurrency, single poller, restart independence,
+migration, byte-identical legacy) with far less blast radius: no change to the
+existing single-project code paths, so `App` semantics stay byte-identical
+(AC-9). The immutable `ProjectCtx` is still carried by `App` and used for
+`statePath`/`artifact`/model-lookup identity (AC-7), and `multiMode` enforces
+the fail-close rules for `/begin` and repo switching.
+
+## Verification (run in the worktree)
+
+| Check | Command | Result |
+|-------|---------|--------|
+| Vet | `go vet ./...` | ✅ |
+| Build | `go build ./...` | ✅ |
+| Tests | `go test ./...` | ✅ (~11s) |
+| Race | `go test -race ./...` | ✅ (~11s) |
+| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot` | ✅ |
+| Format | `gofmt -l internal/autopilot cmd/pi-autopilot` | ✅ (clean) |
+
+## Skipped commands
+
+- **`make check`** — **skipped**: no `Makefile` exists in this repo (confirmed:
+  `ls Makefile makefile` → not found; `make check` → "No rule to make target").
+  The CI-equivalent gate is `.github/workflows/test.yml` (`go vet ./...`,
+  `go test ./...`, `go build ./...` + three cross-builds), all of which I ran
+  above and all pass. `go test -race` is an additional local-only check for AC-5
+  (CI does not run `-race`).
 
 ## Files
+- Modified: `internal/autopilot/{app.go,types.go,handoff.go,projects.go}`,
+  `cmd/pi-autopilot/{main.go,main_test.go}`, `docs/multi-project.md`,
+  `README.md`, `config.example.yaml`.
+- New: `internal/autopilot/{projectctx.go,supervisor.go,migrate.go,
+  supervisor_test.go,migrate_test.go}`, `implementation.md`.
 
-### Modified
+---
 
-- `.github/workflows/release.yml`
-  - **New `image` job** (`needs: release`, `if: needs.release.outputs.version != ''`;
-    `permissions: contents: read, packages: write, id-token: write`):
-    1. `docker/setup-qemu-action@v3` + `docker/setup-buildx-action@v3` +
-       `docker/login-action@v3` (GHCR, `GITHUB_TOKEN`).
-    2. `docker/build-push-action@v6`: `platforms: linux/amd64,linux/arm64`,
-       `push: true`, `sbom: true`, `provenance: true`, `build-args:
-       VERSION,COMMIT`, `tags: ${IMAGE}:build-${COMMIT}` — **staging tag only**;
-       no version tag exists until every gate passes (AC-4 "reject unverified").
-    3. **Gate a — manifest integrity** (`--raw` + `jq` + `sha256sum` on the
-       staging tag): asserts exactly two platform entries
-       (`linux/amd64` + `linux/arm64`), asserts ≥1 attestation entry (SBOM +
-       SLSA provenance are embedded in the list with
-       `vnd.docker.reference.type: attestation-manifest` annotations), captures
-       the multi-arch manifest digest (`sha256` of the exact registry bytes)
-       and the amd64 platform digest.
-    4. **Gate b — Trivy** pinned `v0.76.2` (same fail-closed download as
-       `image.yml`): `trivy image --severity CRITICAL --exit-code 1` against the
-       **digest-addressed amd64 manifest** (single-arch digest — no
-       `--platform` list resolution needed, no second full build); JSON report
-       uploaded as an artifact; severity summary written to `trivy-summary.txt`.
-    5. **Gate c — cosign keyless** (`if: github.repository_visibility ==
-       'public'`, mirrors the `build` job): `cosign sign --yes
-       ${IMAGE}@${DIGEST}` then `cosign verify ${IMAGE}@${DIGEST}` with
-       `--certificate-identity` / `--certificate-oidc-issuer` pinned to the
-       workflow.
-    6. **Idempotency gate (AC-3)**: if `${IMAGE}:${VERSION}` already exists,
-       compare its digest to this build's staging digest — identical → no-op;
-       different → **fail closed** with operator guidance (delete tag/release,
-       bump a fresh version). The version tag is never overwritten. Otherwise
-       `docker buildx imagetools create --tag ${VERSION-tag} --tag latest
-       ${IMAGE}@${DIGEST}` (digest-addressed, atomic).
-    7. **Record image metadata**: resolves the final tag's canonical digest,
-       writes `image-info.txt` (`image`, `version`, `commit`, `digest`, `ref`,
-       `trivy_summary`) as an artifact + job outputs; final assert
-       (`imagetools inspect` on the tag, plus `cosign verify` on public repos).
-  - **`publish` job**: `needs: [release, build, image]`; new `packages: read`
-    permission (see deviations); new *Append Docker Image section* step
-    (idempotent — skips the edit when the section is already present; on the
-    existing-release rerun path the amended notes are applied via
-    `gh release edit --notes-file`); new *Assert GHCR image is resolvable*
-    step (GHCR login + `imagetools inspect` of the digest ref and the
-    `:vX.Y.Z` tag) placed before the existing asset-set assertion.
-- `README.md`
-  - *Container deployment (Podman Quadlet)*: Quadlet image source rewritten —
-    the image is **published to GHCR on every release** (not "build locally,
-    no registry push" — that was the #14 pre-#16 state); new *Pull the image /
-    Verify the image signature* paragraph (pull by version, pin the immutable
-    `@sha256:<digest>` ref, `cosign verify` block, GHCR package-visibility
-    note).
-  - New *Podman auto-update / rollback (GHCR images)* subsection:
-    `pi-autopilot container update -image ghcr.io/...@sha256:<new-digest>`,
-    `container rollback`, `container status` — state volume untouched, linger
-    preserved.
-  - *Verifying a release* → assets list + *Release reproducibility & pinning*:
-    the Docker image is now a per-release artifact — pin by the immutable
-    digest from the release notes.
+# Issue #20 — Schedule parallel Pi sessions by inference backend capacity
 
-### Not changed (per plan)
+## Problem
+`Supervisor.Work` bounds concurrent *project runners* (`workers.max_parallel`) but
+NOT the Pi sessions those runners launch. With `max_parallel` raised, every
+runner's `runStageIn` launches `RunPi` directly, so N projects sharing one
+inference backend spawn N simultaneous Pi child processes against the same
+endpoint. The backend has no session-capacity knob, and `/status` cannot show
+who is waiting on which backend.
 
-`Containerfile`, `.dockerignore`, `.github/workflows/image.yml`,
-`.github/workflows/test.yml`, `container/*`, `*.go`,
-`.github/dependabot.yml` (already tracks the `docker` + `github-actions`
-ecosystems that cover the new action pins).
+## Solution
+A single shared `BackendPool` (new `internal/autopilot/pool.go`) owned by the
+Supervisor and assigned to every runner. Every Pi session acquires a cancellable
+lease on its backend endpoint (keyed by `PiProviderKey`, so two config ids behind
+the same protocol share one endpoint cap) *before* the child process starts, and
+releases it exactly once via `defer` when the session ends. Deterministic local
+check processes are bounded separately by the pool's `LocalJob` semaphore so a
+saturated inference backend never stalls Go/Git/GitHub/local verification
+(AC-3). Scheduling is FIFO per backend, tie-broken by project `priority`
+(higher first) then config-order project id; each runner issues at most one
+outstanding request at a time, so FIFO + guaranteed release implies no
+starvation by construction.
 
-## Acceptance criteria
+### Config keys (all default 0 = unenforced → legacy no-op)
+| Key | Scope | Meaning |
+|-----|-------|---------|
+| `inference.backends[].max_concurrent_sessions` | named backend | cap on concurrent Pi sessions on that endpoint (keyed by PiProviderKey) |
+| `projects[].max_inference_sessions` | project | this project's own concurrent-session cap |
+| `workers.max_inference` | registry | GLOBAL cap across ALL backends (composes with per-backend caps) |
+| `workers.max_local_jobs` | registry | cap on concurrent local check processes |
 
-- **AC-1 (multi-arch pullable image per release)**: the `image` job publishes
-  `linux/amd64` + `linux/arm64` to `ghcr.io/{github.repository}` on every
-  version-bumping main push; `publish` needs `image` and re-resolves both the
-  `@sha256:<digest>` ref and the `:vX.Y.Z` tag against GHCR *before* the
-  asset-set assert — a release never exists without its image.
-- **AC-2 (unambiguous version ↔ digest ↔ commit)**: tags `:vX.Y.Z` (matches the
-  git tag / `main.Version` convention) + moving `:latest`, both minted from the
-  verified digest; `image-info.txt` (artifact + job outputs) and the release
-  notes record `version`, `commit` (`github.sha`) and the full
-  `ghcr.io/...@sha256:<digest>` ref.
-- **AC-3 (idempotent, non-destructive reruns)**: digest comparison against the
-  existing `:vX.Y.Z` tag — identical → no-op, different → fail closed with
-  operator guidance; the version tag is never overwritten in place.
-- **AC-4 (verified before published)**: gate order build (staging tag) →
-  manifest integrity (exactly the two platforms + attestation entries present)
-  → Trivy CRITICAL `--exit-code 1` → cosign keyless sign+verify (public gate)
-  → **then** digest-addressed tag creation; BuildKit `--sbom` + `--provenance`
-  OCI artifacts pushed with the image; Trivy summary in the job log + release
-  notes.
-- **AC-5 (minimal token permissions)**: `image` job = `contents: read`,
-  `packages: write`, `id-token: write`; no new repository secret
-  (`GITHUB_TOKEN` with job-scoped `packages: write`); no registry push from
-  `pull_request` events (`release.yml` is `push: branches: [main]`
-  path-filtered; `image.yml` stays local-only).
-- **AC-6 (operator docs)**: README documents pull-by-version + immutable
-  digest pinning, cosign verification, package visibility, and Podman
-  auto-update/rollback via the existing `container update|rollback -image`;
-  the stale "no registry push (#14 decision)" line is corrected.
+### Wiring
+- `NewBackendPool(spec)` + `BuildPoolSpec(cfg)` derive the spec from the config;
+a legacy config yields a fully permissive pool.
+- `App.pool *BackendPool` — nil for a standalone legacy App (complete no-op);
+  set by `NewSupervisor` to the shared pool for every runner.
+- `App.runStageIn` acquires/releases a lease around `RunPi` (AC-1/AC-2); the
+  pre-flight probes run *before* the acquire so a down remote fails fast without
+  occupying a slot.
+- `App.recoverReviewVerdict` (the direct `RunPi` review bypass) also holds a
+  lease on the review backend (AC-2: every Pi session).
+- The local-check loop in the verify step acquires a `LocalJob` slot around each
+  `runCheck` (AC-3).
+- `Supervisor.Status()` appends a per-backend pool section (held/queue/wait
+  reason) — omitted when the pool is permissive, so feature-off registries render
+  byte-identical (AC-9).
 
-## Deviations from the plan (with rationale)
+### Crash cleanup (AC-5)
+The pool is in-memory only: a supervisor crash destroys all leases and queues.
+Child Pi processes are already killed via `CommandContext`, so a dead supervisor
+holds nothing durable. A restart rebuilds a fresh pool from the same config with
+zero held leases and empty queues.
 
-1. **Gate a uses `docker buildx imagetools inspect --raw` + `jq` + `sha256sum`
-   instead of `--format` Go templates.** Empirically verified during
-   implementation: buildx's `--format` template input differs between versions
-   (`tplInput` vs `tplInputs`), some versions treat a bare `{{.Manifest...}}`
-   format as a whole-manifest dump, and map-key access
-   (`."vnd.docker.reference.type"`) is rejected by the template parser. The
-   raw registry bytes are stable: the manifest digest is the `sha256` of the
-   exact bytes `--raw` returns (verified: matches `imagetools inspect`'s
-   reported digest), and `jq` cleanly separates platform entries from
-   attestation entries (which are embedded in the list with
-   `vnd.docker.reference.type` annotations — verified against a real
-   `linux/amd64,linux/arm64` build with `--attest type=sbom --attest
-   type=provenance` pushed to a local registry).
-2. **Trivy scans the digest-addressed amd64 manifest** (`${IMAGE}@<amd64-digest>`)
-   instead of the staging tag with `--platform linux/amd64` — a single-arch
-   digest needs no manifest-list resolution (plan risk #6 explicitly allows
-   this fallback) and avoids a second full build.
-3. **`publish` gained `packages: read`** (plan said "publish job unchanged").
-   Required for the AC-1 closure assert to work when the GHCR package is
-   private — which is GHCR's default for the first push (plan risk #3).
-   Read-only; the minimal-permission intent of AC-5 is preserved.
-4. **Notes amendment is folded into the existing digest-gated publish step**
-   rather than a standalone `gh release edit` step: the *Append Docker Image
-   section* step only edits the downloaded notes file + sets a `.notes-amended`
-   marker; the *Publish release* step applies it (existing-release path) or
-   uses the notes at creation (new-release path), keeping exactly one writer
-   of the release (idempotent, fail-closed, no `--clobber`).
+### Legacy compatibility (AC-9)
+Every capacity key defaults to 0 = unlimited. A config with none of the new keys
+set yields a fully permissive pool; a standalone legacy App has a nil pool. Both
+are byte-identical no-ops at every call site.
 
-## Local verification
+## Verification (run in the worktree)
+| Check | Command | Result |
+|-------|---------|--------|
+| Vet | `go vet ./...` | ✅ |
+| Build | `go build ./...` | ✅ |
+| Tests | `go test ./...` | ✅ |
+| Race | `go test -race ./...` | ✅ |
+| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Format | `gofmt -l internal/ cmd/` | ✅ (clean) |
 
-All plan §8 checks run locally (macOS arm64 host; docker buildx with QEMU):
+`go test -race` is an additional local-only check for the concurrency
+(AC-1/AC-2/AC-4/AC-5); CI does not run `-race`. `make check` is skipped: no
+`Makefile` exists in this repo (confirmed) — the CI-equivalent gate is
+`.github/workflows/test.yml`, which I ran above.
 
-```
-go vet ./...                                                OK
-go test ./...                                               OK (cmd/pi-autopilot, internal/autopilot, internal/semver)
-go build ./...                                              OK
-GOOS=linux GOARCH=amd64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot   OK
-GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot                                  OK
-GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot    OK
-file <linux-amd64 binary> | grep "ELF 64-bit"                             OK
-sh -n container/entrypoint.sh                               OK
-sh -n container/smoke.sh                                    OK
-sh -n container/quadlet/smoke.sh                            OK
-python3 yaml.safe_load_all(.github/workflows/release.yml)   OK
-python3: bash -n on every `run:` block in release.yml       OK
-docker buildx build --platform linux/amd64 --load --tag pi-autopilot-image:ci .      OK
-docker run --read-only --tmpfs /tmp -t pi-autopilot-image:ci container/smoke.sh      OK (all checks pass)
-docker buildx build --platform linux/amd64,linux/arm64 --attest type=sbom \
-  --attest type=provenance --push  (against a local registry:2)            OK
-  → gate-a script run verbatim against the pushed list:
-     digest / platforms (linux/amd64 + linux/arm64) / attestation entries (2)
-     / amd64 digest extraction — all assertions passed
-```
-
-**Skipped / substituted (recorded per handoff):**
-- `make check` — the repository defines no `Makefile` (pre-existing gap, same
-  as issue #15). The CI-equivalent checks above reproduce `test.yml` exactly.
-- `docker buildx imagetools inspect pi-autopilot-image:ci` — `imagetools
-  inspect` resolves refs against a **remote registry** (docker.io for a plain
-  tag); it cannot inspect a builder-local `--load` image. Substituted with the
-  stronger equivalent: a real 2-arch + attestation build **pushed to a local
-  registry**, then `imagetools inspect` (+ the gate-a jq/sha256 extraction)
-  run against it — this exercises the exact code path the `image` job uses,
-  including multi-arch list + attestation entries.
-- `go vuln ./...` — not a Go toolchain command; the CI-equivalent
-  `govulncheck` (from the official govulncheck module) was run against
-  `./...`: no known vulnerabilities.
-- Trivy **Linux-64bit** binary — cannot execute on the macOS arm64 host
-  (Exec format error). The **pinned v0.76.2 macOS-arm64 build** was run instead:
-  `trivy image --severity CRITICAL --exit-code 1` on the locally built image →
-  exit 0 (no critical findings). The Linux-64bit download URL used by the
-  workflow was verified to resolve (200) and matches `image.yml`.
-
-## Plan fidelity
-
-1. ✅ Zero Go changes; `release.yml` + `README.md` only.
-2. ✅ `image` job gated on `needs.release.outputs.version != ''` (fires only on
-   version-bumping main pushes, path-filtered — no PR/fork push).
-3. ✅ Verify-before-tag: staging `:build-${COMMIT}` tag → gates → digest-
-   addressed `imagetools create` for `:vX.Y.Z` + `:latest`; the version tag
-   never exists before gates pass and is never overwritten (AC-3 fail-closed).
-4. ✅ `sbom: true` + `provenance: true` OCI artifacts pushed with the image
-   (gate a asserts their presence in the manifest list).
-5. ✅ Trivy pinned v0.76.2, fail-closed download, CRITICAL `--exit-code 1`,
-   JSON artifact upload — same pattern as `image.yml`.
-6. ✅ cosign keyless sign+verify behind the public-repo visibility gate
-   (existing `release.yml` convention); private repos degrade to digest + scan.
-7. ✅ `publish` needs `image`; release notes gain the Docker Image section
-   (version, commit, immutable digest ref, cosign verify command, Trivy
-   summary); GHCR resolvability asserted before the asset-set assertion.
-8. ✅ Minimal permissions, no new secrets; `image.yml` / `test.yml` /
-   `Containerfile` / `.dockerignore` / `container/*` untouched.
-9. ✅ Plan replan conditions (RC1–RC5) checked: none triggered — base tags
-   remain mutable (RC1 only if rerun digest-mismatch failures appear in
-   practice), package visibility is documented (RC2), action majors are
-   available (RC3), repo is public (RC4), `container update/rollback -image`
-   present in `cmd/pi-autopilot/main.go` (RC5). No replan required.
-
-## Implementation-session verification (issue-16 worktree, 2026-11-30)
-
-Ran the full configured local-verification list from the repository root. Results:
-
-| Command | Result |
-|---|---|
-| `go vet ./...` | PASS |
-| `go test ./...` | PASS (cmd/pi-autopilot, internal/autopilot, internal/semver) |
-| `go build ./...` | PASS |
-| `GOOS=linux GOARCH=amd64 go build … -X main.Version=ci ./cmd/pi-autopilot` | PASS + `file` → ELF 64-bit |
-| `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | PASS |
-| `GOOS=linux GOARCH=arm64 go build … ./cmd/pi-autopilot` | PASS |
-| `sh -n container/entrypoint.sh` | PASS |
-| `sh -n container/smoke.sh` | PASS |
-| `sh -n container/quadlet/smoke.sh` | PASS |
-| `python3 -c "import yaml; …release.yml"` | PASS |
-| `docker buildx build --platform linux/amd64 … -f Containerfile .` | PASS (manifest list + amd64 + attestation manifest exported) |
-| `docker run … pi-autopilot-image:ci container/smoke.sh` | PASS (`smoke: PASS: all controller-image smoke assertions succeeded`) |
-| `govulncheck ./...` (CI-equivalent of `go vuln`) | PASS (`No vulnerabilities found`) |
-| `go vuln ./...` | **Not runnable** — `go vuln` is not a real Go subcommand (`go vuln: unknown command`). The repo's own `image.yml` already treats `govulncheck` as the real tool and `go vuln` as a fallback. Ran `govulncheck ./...` (installed) as the CI-equivalent → clean. Skipped command recorded here. |
-| `make check` | **Not runnable** — no `Makefile` exists in the repository (pre-existing; the Go code owns `go vet/test/build` + cross-compiles + container/CI checks instead). Skipped command recorded here. |
-| `docker buildx imagetools inspect pi-autopilot-image:ci` | **Not runnable locally** — `imagetools inspect` performs a remote-registry lookup and a locally-built tag has no remote ref (`pull access denied`). The manifest-list integrity (exactly 2 platform manifests + SBOM/provenance attestation entries, digest-addressed) is instead asserted by Gate a in the `image` job and was validated in the prior session against a real 2-arch + attestation build pushed to a local registry. |
-| `curl … trivy_0.76.2_Linux-64bit.tar.gz && /tmp/trivy image …` | **Not runnable on this host** — the downloaded binary is a Linux/x86-64 ELF and the verification host is darwin/arm64 (`cannot execute binary file`). Equivalent run via `docker run --platform linux/amd64 aquasec/trivy:0.76.2 image --severity CRITICAL --exit-code 1 …` completed the Trivy DB download but failed at DB init with `cannot allocate memory` under QEMU (host memory constraint, not a vulnerability finding). The same pinned base-image dependencies are scanned fail-on-critical in `image.yml` on the GitHub runner. |
-
-No code changes were required in this session: every substantive check passed. The three non-runnable local commands above are environmental (invalid command name, missing Makefile entrypoint, host-arch/registry/memory constraints), each with a CI-equivalent that either passed or is asserted in the `image` job / `image.yml`. The only configured check that failed in the prior verify phase was `go vuln`, which is an invalid command name and not a code defect.
+## Files (issue #20)
+- New: `internal/autopilot/pool.go` (`BackendPool`, `Lease`, `Acquire`/`Release`/
+  `LocalJob`/`Status`, `BuildPoolSpec`), `internal/autopilot/pool_test.go`
+  (pool tests covering AC-1…AC-6).
+- Modified: `internal/autopilot/{projects.go}` (config fields
+  `InferenceBackend.MaxConcurrentSessions`, `Project.MaxInferenceSessions`,
+  `Workers.MaxInference`, `Workers.MaxLocalJobs`), `projectctx.go` (carries
+  `Priority`), `app.go` (`App.pool` + lease around `RunPi`), `steps.go` (lease
+  in `recoverReviewVerdict` + `LocalJob` in the check loop), `supervisor.go`
+  (shared pool build/assign + Status section + `priorityOf`),
+  `config.example.yaml` (documented the four new keys).

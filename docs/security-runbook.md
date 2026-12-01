@@ -1,0 +1,266 @@
+# Security & Recovery Runbook
+
+Operational procedures for hardening, secret management, credential rotation,
+backup/restore, outage recovery, and incident response. Behavioral contracts
+are defined in the README (*System service*, *Container*, *Remote inference*,
+*Outage behavior*); this runbook proceduralizes them.
+
+## 1. File modes and secret handling
+
+### Owner-only files
+
+| File | Mode | Written by |
+|---|---|---|
+| `<state_dir>/service-secrets.env` | `0600` | `service install` |
+| `<state_dir>/service-run.sh` (macOS only) | `0700` | `service install` |
+| `~/.config/systemd/user/pi-autopilot.service` | `0600` | `service install` |
+| `~/.config/containers/systemd/autopilot.container` | `0600` | `container install` |
+| `config.yaml` | `0600` | operator (`chmod 600 config.yaml`) |
+
+### Secret invariants
+
+- The Telegram token is **never** inlined in a unit, plist, argv, `models.json`,
+  or log. It lives only in `service-secrets.env` (Linux: `EnvironmentFile=`;
+  macOS: sourcing wrapper `service-run.sh`).
+- `api_key` in `config.yaml` must be an environment reference (`"${VAR}"`).
+  The literal value travels only in the Pi child process environment as
+  `PI_AUTOPILOT_KEY_<PROVIDER>` and never appears on disk, in argv, or in logs.
+- `doctor`/`setup` print key **sources** only (env var name or "literal in
+  child env"), never key values.
+- The Quadlet unit carries **no** `EnvironmentFile=` and **no** secret values.
+  The container entrypoint sources the same `service-secrets.env` from the
+  state volume.
+- Re-running `service install` preserves operator-added `KEY=VALUE` lines in
+  `service-secrets.env`, rewriting only the `PI_AUTOPILOT_TELEGRAM_TOKEN=` line.
+
+### GHCR package visibility
+
+The first push creates the GHCR package **private** by default. To allow
+anonymous pulls, the repository owner must set the package to public in
+*Settings → Packages → public* (no workflow token can do this). Until then,
+pull with `podman login ghcr.io` (any user with access to the repository).
+
+## 2. Credential rotation
+
+### Telegram bot token
+
+1. Rotate via @BotFather: `/revoke` → new token.
+2. Update the environment:
+   ```bash
+   export PI_AUTOPILOT_TELEGRAM_TOKEN='new-token'
+   ```
+3. Re-run the install (rewrites the token line in `service-secrets.env`,
+   preserves other lines, restarts the service):
+   ```bash
+   ./pi-autopilot service install -config config.yaml    # native
+   # or:
+   ./pi-autopilot container install -config config.yaml -image <ref>  # container
+   ```
+
+### Provider API keys (oMLX, OpenAI, etc.)
+
+1. Rotate the key at the provider.
+2. Update the environment variable (e.g. `OMLX_API_KEY`).
+3. No re-install needed for container deployments (the entrypoint reads the env
+   at start); for native, restart the service to pick up the new env:
+   ```bash
+   ./pi-autopilot service restart
+   ```
+4. Verify: `./pi-autopilot doctor -config config.yaml` — the endpoint probe
+   uses the new key.
+
+### Legacy inlined-token compromise
+
+If an earlier build inlined `PI_AUTOPILOT_TELEGRAM_TOKEN=` in the unit file:
+
+1. **Treat the token as compromised.** Rotate it with BotFather immediately.
+2. Re-run `service install` with the new token — the token moves to the
+   owner-only `service-secrets.env` and the unit is rewritten without it.
+3. Verify the unit no longer contains the token:
+   ```bash
+   grep -c 'PI_AUTOPILOT_TELEGRAM_TOKEN' ~/.config/systemd/user/pi-autopilot.service
+   # Expected: 0
+   ```
+
+## 3. Quadlet security posture (checklist)
+
+The rendered Quadlet unit enforces a default-deny posture. Verify after install:
+
+- [ ] **No `Privileged=`** — unprivileged, `ContainerUser=1000:1000`
+- [ ] **No `Network=host`** — default per-container bridge network, outbound-only
+  (GitHub API, remote inference endpoint, Telegram Bot API polling); no port
+  bindings
+- [ ] **`RootFileSystem=ro`** — read-only rootfs; only `/tmp`
+  (`ContainerReadWritePaths=/tmp`) and the three declared volumes are writable
+- [ ] **`ContainerCapDrop=ALL`** — no capabilities
+- [ ] Three mounts: config `:ro`, state rw, home rw
+- [ ] `Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state` (state-dir override)
+- [ ] `StartLimitIntervalSec=60` / `StartLimitBurst=5` (bounded restarts)
+- [ ] `Restart=always`, `RestartSec=10`, `TimeoutStopSec=60`
+- [ ] No `EnvironmentFile=` in the unit
+
+Inspect the rendered unit:
+```bash
+cat ~/.config/containers/systemd/autopilot.container
+```
+
+## 4. Backup strategy
+
+### What to back up
+
+The state dir (`state_dir`) is the single source of durable state:
+
+| Path (under `state_dir`) | Contents | Sensitive |
+|---|---|---|
+| `state.json` | issue, phase, retries, merge policy, reviewed fingerprint, published head, CI counters | Yes (mode 0600) |
+| `worktrees/` | git worktrees for active issues | No |
+| `artifacts/` | stage reports, handoffs (`N/attempts/<stage>/`) | No |
+| `sessions/` | Pi JSONL streams | No |
+| `service-secrets.env` | Telegram token + any operator-added keys | **Yes** (mode 0600) |
+| `models.json` + `models.json.bak` | managed Pi registry + backup | No |
+| `container-image.json` | current/previous container image refs | No |
+| `supervisor.lock` | flock file (transient) | No |
+| `pi/agent/`, `pi/sessions/` | managed Pi agent dir | No |
+
+Plus:
+- `config.yaml` (mode 0600) — operator configuration
+- The binary itself (re-downloadable from releases; not state)
+
+### Backup procedure
+
+```bash
+# Stop the supervisor first (avoids mid-write state)
+./pi-autopilot service stop          # native
+# or:
+./pi-autopilot container stop        # container
+
+# Back up the state dir + config
+STATE_DIR="$(./pi-autopilot status -config config.yaml | grep -oP 'state: \K.*')"  # or use the configured path
+tar -czf backup-$(date +%Y%m%d).tar.gz -C "$(dirname "$STATE_DIR")" "$(basename "$STATE_DIR")" config.yaml
+
+# Verify the backup is not world-readable
+chmod 600 backup-$(date +%Y%m%d).tar.gz
+```
+
+> **Warning**: `service-secrets.env` and `state.json` are sensitive. A backup
+> containing the secret file is a **rotation risk if leaked**. Store backups in
+> an access-controlled location (encrypted at rest, no world-readable targets).
+
+### Restore procedure
+
+```bash
+# Stop the supervisor
+./pi-autopilot service stop
+
+# Restore the state dir
+tar -xzf backup-YYYYMMDD.tar.gz -C <target-dir>/
+
+# Verify modes
+chmod 600 <target-dir>/service-secrets.env
+chmod 600 <target-dir>/state.json
+
+# Restart the supervisor
+./pi-autopilot service install -config config.yaml
+# or:
+./pi-autopilot container install -config config.yaml -image <ref>
+```
+
+## 5. Outage recovery
+
+### Remote endpoint down (Mac off / network failure)
+
+The supervisor **waits** — it does not burn the stage's code-fix retry counter:
+
+1. The outage state is persisted in `state.json`: `remote_outage_since`,
+   `remote_host` (host:port only, never a key), `remote_probe_count`,
+   `remote_backoff_until`, `remote_notified`, `remote_reminder_at`.
+2. The supervisor probes with bounded exponential backoff: 30 s → 1 m → 2 m →
+   … capped at 60 min.
+3. Telegram is notified exactly once on the offline transition, once on the
+   online transition, and at most once per hour while the outage continues.
+4. `/status` shows the waiting phase, the endpoint host, and the elapsed outage.
+5. When the endpoint returns, the interrupted stage resumes **automatically in
+   a fresh Pi session**.
+6. A supervisor restart mid-outage resumes the episode without resetting the
+   backoff schedule or re-notifying.
+
+**Operator action**: restart the Mac inference process, verify network
+reachability, and wait. No supervisor intervention is needed.
+
+### OOM / context-limit failures
+
+Provider out-of-memory / context-limit failures are bounded in a **separate**
+counter (`oom_count`, max 5) with their own backoff (2 m → 30 m) and a distinct
+block message. They never consume the stage retry counter.
+
+**Operator action**:
+- Lower the model's memory load (smaller model, lower concurrency) or change
+  the model.
+- If `oom_count` reaches 5, the phase blocks with an OOM-specific message.
+  Unblock with `/retry` (resets the counter) or `/fix <prompt>` (new Pi session
+  with operator guidance).
+
+### Start-limit hammering (container)
+
+If the container repeatedly crashes at start (e.g. lock conflict, missing
+image), systemd applies `StartLimitIntervalSec=60` / `StartLimitBurst=5`:
+after 5 failed starts within 60 s, the unit enters `failed` state and stops
+retrying.
+
+**Operator action**:
+1. `journalctl --user -u autopilot.service` — read the failure cause.
+2. Fix the cause (e.g. `podman image load -i …` for a missing image,
+   `systemctl --user reset-failed` to clear the start-limit counter).
+3. `systemctl --user start autopilot.service`.
+
+### Lock conflicts (flock)
+
+The supervisor holds a `flock` on `<state_dir>/supervisor.lock`. A second
+supervisor (native or container) targeting the same state dir fails at start.
+
+**Operator action**:
+1. Identify the lock holder: `./pi-autopilot container status -config config.yaml`
+   reports `lock: held` or `lock: free`.
+2. Stop the holder: `./pi-autopilot service stop` or `./pi-autopilot container stop`.
+3. Start the intended supervisor.
+
+## 6. Incident response
+
+### Token leaked in a unit file (legacy builds)
+
+1. Rotate the token via BotFather immediately.
+2. Re-run `service install` with the new token.
+3. Verify the unit no longer contains the token.
+4. Review service logs (`state_dir/service-logs/`) for any token exposure.
+
+### State dir corrupted
+
+1. Stop the supervisor.
+2. Restore from the most recent backup (section 4).
+3. If no backup exists: the supervisor can re-clone the repository and
+   re-triage, but active worktrees and in-flight issue state are lost. The
+   `artifacts/` directory preserves prior stage reports for reconciliation.
+
+### Remote endpoint compromised
+
+1. Stop the supervisor (`service stop` / `container stop`).
+2. Rotate the inference API key on the Mac.
+3. Update `OMLX_API_KEY` in the Pi's environment.
+4. Restart the supervisor.
+5. Verify with `doctor`.
+
+## 7. Interruption resume
+
+If the supervisor is interrupted during a Pi phase (crash, reboot, manual stop):
+
+1. Startup launches a **completely new session** — no prior transcript is loaded.
+2. If a final `handoff.json` for the phase already persisted in
+   `state_dir/artifacts/N/attempts/<stage>/`, it reconciles the transition
+   without repeating it.
+3. The flock is re-acquired at start; a second supervisor cannot run over the
+   same state dir simultaneously.
+4. No coordinating Pi conversation is retained between stages.
+
+The merge policy (manual/auto) saved at issue start is immutable and survives
+interruption. The triage queue, reviewed fingerprint, and published head are
+all persisted in `state.json`.
