@@ -217,7 +217,7 @@ jobs:
           cd dist
           cosign sign-blob --yes \
             --output-signature "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig" \
-            --output-bundle "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig.json" \
+            --bundle "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sig.json" \
             "pi-autopilot-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz"
           echo "Signature + bundle written"
 
