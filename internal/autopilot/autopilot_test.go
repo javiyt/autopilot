@@ -2,6 +2,7 @@ package autopilot
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -523,5 +524,43 @@ printf '%s\n' '{"type":"agent_settled","aborted":false}' '{"type":"message_end",
 	// The fake pi must never have been invoked.
 	if _, err := os.Stat(filepath.Join(dumpDir, "invoked")); !os.IsNotExist(err) {
 		t.Fatal("Pi must not be launched when the remote endpoint is down")
+	}
+}
+
+func TestStaleStepFailureDoesNotTouchReplacementState(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	a := &App{cfg: cfg, statePath: filepath.Join(dir, "state.json"), state: DefaultState(cfg)}
+	a.state.Issue = Issue{Number: 7, Title: "old run"}
+	a.state.RunID = "run-1"
+	a.state.Phase = "investigate"
+	old := a.snapshot()
+	// /begin resets the state while the old step is still in flight:
+	a.state = DefaultState(cfg)
+	a.state.Phase = "triage"
+	if err := a.handleStepFailure(context.Background(), old, "investigate", errors.New("boom")); err != nil {
+		t.Fatalf("handleStepFailure = %v, want nil for a stale step", err)
+	}
+	s := a.snapshot()
+	if s.Issue.Number != 0 || s.Phase != "triage" || len(s.Attempts) != 0 || s.LastError != "" {
+		t.Fatalf("replacement state was touched by a stale step failure: %+v", s)
+	}
+}
+
+func TestFailUsesPreUpdateSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	a := &App{cfg: cfg, statePath: filepath.Join(dir, "state.json"), state: DefaultState(cfg)}
+	a.state.Issue = Issue{Number: 7, Title: "t"}
+	a.state.RunID = "run-1"
+	a.state.Phase = "investigate"
+	a.state.Attempts = map[string]int{"investigate": 2}
+	a.fail("investigate", errors.New("boom"))
+	s := a.snapshot()
+	if s.Phase != "blocked" || s.BlockedPhase != "investigate" {
+		t.Fatalf("state = phase %q blocked %q, want blocked on investigate", s.Phase, s.BlockedPhase)
+	}
+	if s.Attempts["investigate"] != 3 || s.LastError != "boom" {
+		t.Fatalf("attempts=%d lastError=%q, want 3 / boom", s.Attempts["investigate"], s.LastError)
 	}
 }

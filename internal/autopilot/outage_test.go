@@ -301,7 +301,7 @@ func TestOutageProbeAndResume(t *testing.T) {
 	err := &stageError{err: errors.New("plan stage: remote endpoint unreachable — not falling back to a local provider"), preflight: preflight}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := a.handleStepFailure(ctx, "plan", err); err != nil {
+	if err := a.handleStepFailure(ctx, a.snapshot(), "plan", err); err != nil {
 		t.Fatalf("handleStepFailure must return nil once the endpoint recovers: %v", err)
 	}
 	<-flip
@@ -350,7 +350,7 @@ func TestWaitOutageEndpointAlreadyHealthy(t *testing.T) {
 	// Bounded ctx: the pre-fix hot loop would only exit on ctx expiry.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := a.handleStepFailure(ctx, "plan", errors.New("remote endpoint down (connection/transient)")); err != nil {
+	if err := a.handleStepFailure(ctx, a.snapshot(), "plan", errors.New("remote endpoint down (connection/transient)")); err != nil {
 		t.Fatalf("a first probe that already finds the endpoint healthy must return nil: %v", err)
 	}
 	s := a.snapshot()
@@ -393,7 +393,7 @@ func TestTransientFailureDoesNotBurnStageRetries(t *testing.T) {
 			set(true)
 			close(flip)
 		}()
-		if err := a.handleStepFailure(ctx, "plan", transient); err != nil {
+		if err := a.handleStepFailure(ctx, a.snapshot(), "plan", transient); err != nil {
 			t.Fatalf("transient failure %d must recover: %v", i+1, err)
 		}
 		<-flip
@@ -405,7 +405,7 @@ func TestTransientFailureDoesNotBurnStageRetries(t *testing.T) {
 	// Execution failures keep the existing retry→block behavior.
 	execution := errors.New("test assertions failed")
 	for i := 0; i < cfg.MaxStageRetries; i++ {
-		if err := a.handleStepFailure(ctx, "plan", execution); err != nil {
+		if err := a.handleStepFailure(ctx, a.snapshot(), "plan", execution); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -444,7 +444,7 @@ func TestOOMBoundedSeparateCounter(t *testing.T) {
 	ctx := context.Background()
 	oomErr := errors.New("Pi process failed: exit status 1 (memory/context): Metal allocation returned out of memory")
 	for i := 1; i < maxOOMRetries; i++ {
-		if err := a.handleStepFailure(ctx, "plan", oomErr); err != nil {
+		if err := a.handleStepFailure(ctx, a.snapshot(), "plan", oomErr); err != nil {
 			t.Fatal(err)
 		}
 		s := a.snapshot()
@@ -453,7 +453,7 @@ func TestOOMBoundedSeparateCounter(t *testing.T) {
 		}
 	}
 	// The maxOOMRetries-th OOM failure blocks with the OOM-specific state.
-	if err := a.handleStepFailure(ctx, "plan", oomErr); err != nil {
+	if err := a.handleStepFailure(ctx, a.snapshot(), "plan", oomErr); err != nil {
 		t.Fatal(err)
 	}
 	s := a.snapshot()
@@ -474,7 +474,7 @@ func TestOOMBoundedSeparateCounter(t *testing.T) {
 		set(true)
 		close(flip)
 	}()
-	if err := a.handleStepFailure(ctx, "plan", errors.New("remote endpoint down (connection/transient)")); err != nil {
+	if err := a.handleStepFailure(ctx, a.snapshot(), "plan", errors.New("remote endpoint down (connection/transient)")); err != nil {
 		t.Fatalf("post-retry transient outage must recover: %v", err)
 	}
 	<-flip
@@ -528,7 +528,7 @@ func TestRestartDuringOutageKeepsBackoffDeadline(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- second.handleStepFailure(ctx, "plan", errors.New("remote endpoint down (connection/transient)"))
+		done <- second.handleStepFailure(ctx, second.snapshot(), "plan", errors.New("remote endpoint down (connection/transient)"))
 	}()
 	// Before the persisted deadline no probe may have run (backoff kept,
 	// not reset by the restart).

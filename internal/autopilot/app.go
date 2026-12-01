@@ -425,7 +425,11 @@ func (a *App) Work(ctx context.Context, once bool) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			a.fail(s.Phase, err)
+			if a.staleStep(s, s.Phase) {
+				log.Printf("stale ensureCheckout failure ignored, state superseded mid-step: %v", err)
+			} else {
+				a.fail(s.Phase, err)
+			}
 			_ = wait(ctx, 10*time.Second)
 			continue
 		}
@@ -433,7 +437,7 @@ func (a *App) Work(ctx context.Context, once bool) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err := a.handleStepFailure(ctx, s.Phase, err); err != nil {
+			if err := a.handleStepFailure(ctx, s, s.Phase, err); err != nil {
 				return err
 			}
 			continue
@@ -488,7 +492,14 @@ func preflightOf(err error) *RemoteCheckResult {
 // A transient connection failure on a stage whose profile has no remote
 // endpoint (local provider hiccup, or a deterministic stage) keeps today's
 // plain retry: there is no remote endpoint to probe.
-func (a *App) handleStepFailure(ctx context.Context, phase string, err error) error {
+func (a *App) handleStepFailure(ctx context.Context, s State, phase string, err error) error {
+	// A stale in-flight step (a /begin or a new issue reset the state while
+	// the step was running) must not feed the replacement run: no outage
+	// wait, no OOM counter, no retry or block on the old phase.
+	if a.staleStep(s, phase) {
+		log.Printf("stale %s failure ignored, state superseded mid-step: %v", phase, err)
+		return nil
+	}
 	preflight := preflightOf(err)
 	class := ClassifyStageError(err, preflight)
 	switch class {
@@ -721,7 +732,24 @@ func (a *App) enterNoWork() {
 	})
 }
 
+// staleStep reports whether a step that started against snapshot s has been
+// superseded: a /begin or a new issue reset the state while the step was in
+// flight (issue number, run id or phase no longer match). A superseded
+// failure belongs to a run that no longer exists: it must not touch the
+// replacement state's counters, phase or notifications.
+func (a *App) staleStep(s State, phase string) bool {
+	n := a.snapshot()
+	return n.Issue.Number != s.Issue.Number || n.RunID != s.RunID || n.Phase != phase
+}
+
+// fail records one stage failure. The snapshot for the notification is taken
+// BEFORE the counter update so a concurrent /begin reset cannot swap the
+// issue identity under the message: it always names the issue and attempt
+// count of the run that actually failed.
 func (a *App) fail(phase string, err error) {
+	before := a.snapshot()
+	attempt := before.Attempts[phase] + 1
+	blocked := attempt >= a.cfg.MaxStageRetries
 	_ = a.update(func(s *State) {
 		s.Attempts[phase]++
 		s.LastError = truncate(err.Error(), 1800)
@@ -729,10 +757,9 @@ func (a *App) fail(phase string, err error) {
 			s.Phase, s.BlockedPhase = "blocked", phase
 		}
 	})
-	s := a.snapshot()
-	if s.Phase == "blocked" {
+	if blocked {
 		a.notify(fmt.Sprintf("⛔ Blocked on issue #%d, stage %s after %d attempts.\nError: %s\n\nSend /models, /use <role> <model>, /chat or /fix <prompt> to recover.",
-			s.Issue.Number, phase, s.Attempts[phase], truncate(err.Error(), 900)))
+			before.Issue.Number, phase, attempt, truncate(err.Error(), 900)))
 		return
 	}
 	retryKind := "Retrying the deterministic operation, preserving all evidence."
@@ -740,7 +767,7 @@ func (a *App) fail(phase string, err error) {
 		retryKind = "Relaunching Pi in a completely new session, preserving artifacts and worktree."
 	}
 	a.notify(fmt.Sprintf("⚠️ Issue #%d: %s failed (%d/%d). %s\n%s",
-		s.Issue.Number, phase, s.Attempts[phase], a.cfg.MaxStageRetries, retryKind, truncate(err.Error(), 450)))
+		before.Issue.Number, phase, attempt, a.cfg.MaxStageRetries, retryKind, truncate(err.Error(), 450)))
 }
 
 func (a *App) artifact(issueNumber int, name string) string {
