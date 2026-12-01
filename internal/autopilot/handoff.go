@@ -25,6 +25,12 @@ type Handoff struct {
 	ReportFile  string    `json:"report_file"`
 	StatusFile  string    `json:"status_file"`
 	CompletedAt time.Time `json:"completed_at"`
+	// Effective routing recorded at handoff time (issue #21, AC-5).
+	// All omitempty: legacy receipts without these fields load unchanged.
+	// Endpoint is host:port or "local" — never a full URL, never a credential.
+	Provider string `json:"provider,omitempty"`
+	Backend  string `json:"backend,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
 }
 
 func (a *App) latestHandoff(issueNumber int) (Handoff, error) {
@@ -71,12 +77,16 @@ func (a *App) recordHandoff(ctx context.Context, s State, from, next, report str
 		return err
 	}
 	model := ""
+	var routing RoleRouting
 	if _, ok := a.cfg.Models[from]; ok {
 		model = a.modelFor(s, from).ID
+		// Record the effective routing for the receipt (issue #21, AC-5).
+		routing = ResolveRole(a.cfg, s, from)
 	}
 	handoff := Handoff{
 		IssueNumber: s.Issue.Number, RunID: s.RunID, MergePolicy: s.MergePolicy, FromPhase: from, ToPhase: next, Model: model,
 		ReportFile: reportName, StatusFile: statusName, CompletedAt: time.Now().UTC(),
+		Provider: routing.Provider, Backend: routing.BackendName, Endpoint: routing.EndpointHost,
 	}
 	// Historical handoffs help diagnose past corrections; the latest handoff
 	// is read by the next session. The state transition happens only after it.
@@ -101,8 +111,19 @@ func (a *App) handoffContext(s State) string {
 	if strings.TrimSpace(report) == "" {
 		return ""
 	}
-	context := fmt.Sprintf("ARTIFACT-ONLY HANDOFF (NOT A PREVIOUS CONVERSATION)\nIssue #%d; completed phase: %s; next phase: %s; model: %s; merge policy: %s\nImmutable artifact paths:\n%s\n%s\nPrior stage evidence (%s):\n%s\nSaved git status:\n%s\n",
-		h.IssueNumber, h.FromPhase, h.ToPhase, h.Model, h.MergePolicy,
+	// Build the header line: include provider/endpoint only when the receipt
+	// carries them (new receipts after #21); legacy receipts omit these fields
+	// so the header is byte-identical to the pre-#21 format (AC-8).
+	header := fmt.Sprintf("ARTIFACT-ONLY HANDOFF (NOT A PREVIOUS CONVERSATION)\nIssue #%d; completed phase: %s; next phase: %s; model: %s", h.IssueNumber, h.FromPhase, h.ToPhase, h.Model)
+	if h.Provider != "" {
+		header += "; provider: " + h.Provider
+	}
+	if h.Endpoint != "" {
+		header += "; endpoint: " + h.Endpoint
+	}
+	header += "; merge policy: " + h.MergePolicy
+	context := fmt.Sprintf("%s\nImmutable artifact paths:\n%s\n%s\nPrior stage evidence (%s):\n%s\nSaved git status:\n%s\n",
+		header,
 		a.artifact(s.Issue.Number, h.ReportFile), a.artifact(s.Issue.Number, h.StatusFile),
 		h.ReportFile, truncate(report, 12000), truncate(status, 4000))
 	if s.Phase == "review" {

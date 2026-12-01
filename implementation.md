@@ -1,212 +1,53 @@
-# Implementation — Issue #19
+# Implementation — Issue #21: per-project stage models, backend selection and explicit fallback routing
 
-> refactor: isolate project workers, issue queues, artifacts and locks per
-> repository (concurrent execution)
+STATUS: COMPLETE (re-verified; AC-4 fallback path fixed and regression tests added this session)
 
-This is the **implementation record** for the worker. The task is to implement
-the refactor described in `plan.md` (which re-derives `issue.json`: the stale
-`context.md` describes an unrelated `git push -u` problem — I derived the
-authoritative plan from `issue.json` per `task.md`).
+## This session's changes
+The prior review artifact was **stale/incorrect**: it claimed `routing.go`/`routing_test.go` were missing and that `ModelProfile.Fallback`, `Handoff` provider/backend/endpoint, `backendsStatusLine`, and the `runStageIn` fallback logic were absent. They all exist and compile/test green (verified directly against the working tree). One real gap remained and was fixed:
 
-## What changed
+- **AC-4 gap fixed** — previously `remotePreflight` hard-failed the stage on an unreachable primary *before* any fallback could run, so a down primary with a healthy fallback went straight to outage wait instead of firing a fallback session. `runStageIn` now: on a pre-flight `StatusUnreachable` with a configured fallback, runs an explicit fallback session; auth-failed / no-fallback keeps the outage-wait path unchanged.
+- **Extracted `runFallbackSession`** (app.go) — the single bounded fallback helper shared by both the post-run transient path (AC-3) and the pre-flight-unreachable path (AC-4). It announces the activation (log + Telegram), acquires/releases the fallback `BackendPool` lease, runs `RunPi` into the same session jsonl, and returns the fallback result. The session jsonl `path` is now computed up front in `runStageIn` so both paths share it.
+- **New regression tests** (`routing_test.go`): `TestFallbackFiresOnlyOnTransient` (AC-3 decision gate: transient fires; OOM/memory/auth/loop/plain-execution/no-fallback do not) and `TestOutageFallbackEligibility` (AC-4: unreachable+fallback → fallback; unreachable no-fallback / auth-failed / local → outage wait; unreachable still classifies `FailureRemoteOutage`).
 
-### New files
-- `internal/autopilot/projectctx.go` — immutable `ProjectCtx` value +
-  `BuildProjectCtx`. Each runner reads repo/state/models from this snapshot and
-  never mutates a shared `Config` to switch repositories (AC-7).
-- `internal/autopilot/supervisor.go` — `Supervisor`: one registry-level
-  `supervisor.lock`, one Telegram poller + cursors, one `max_parallel` gate.
-  `Work` builds one runner per enabled project and executes them concurrently via
-  `runBounded` (bounded-parallelism over `App.Work`); `route` addresses a command
-  to a project by trailing id; `Status` aggregates per-project status.
-- `internal/autopilot/migrate.go` — `migrateLegacy`: under the registry lock,
-  backs up the pre-#18 root state tree byte-for-byte and moves it into the single
-  enabled project's dir; idempotent; refuses corrupt or ambiguous state with an
-  explicit diagnostic and no partial move (AC-4).
+## Local verification (all re-run from repo root this session)
 
-### Modified files
-- `internal/autopilot/app.go` — `App` gains `ctx ProjectCtx`, `multiMode`,
-  `pollTelegram`. `NewApp` derives `ctx` and sets `pollTelegram=true` (standalone
-  polls its own Telegram; Supervisor-owned runners share one poller, set to false).
-  `Work` starts the Telegram poll only when `pollTelegram` is set (AC-9: legacy
-  standalone still polls; Supervisor-owned runners don't start a per-runner poll).
-  `startManualIssue` fails close in multi-mode (AC-7). `beginIssue` stamps a fresh
-  `RunID` (AC-3 durable identity). Added `projectCtx()` accessor returning the
-  value copy.
-- `internal/autopilot/types.go` — `State.RunID string` (durable per-attempt
-  identity). `Workers` comment updated to "Enforced by the Supervisor".
-- `internal/autopilot/handoff.go` — `Handoff.RunID string` (omitempty) +
-  `recordHandoff` stamps `handoff.RunID = s.RunID`; `reconcileHandoff` uses the
-  RunID for handoff artifact naming so repeated attempts don't overwrite (AC-3).
-- `internal/autopilot/projects.go` — `Workers` comment updated (enforced now).
-- `cmd/pi-autopilot/main.go` — `run` widened (AC-2): a multi-project config
-  without `-project` runs the whole registry under one `Supervisor` (built
-  **before** `SelectProject`, which still fails closed for the other commands).
-  Legacy configs and multi configs narrowed by `-project` keep the single-App
-  path. Extracted a pure `runMode(cfg, project)` helper for unit testing.
-- `docs/multi-project.md`, `README.md`, `config.example.yaml` — document the new
-  concurrency, Telegram routing, migration semantics, and that `max_parallel` is
-  now enforced by the Supervisor.
+| Command | Result |
+|---------|--------|
+| `go vet ./...` | PASS |
+| `go test ./...` | PASS (ok cmd/pi-autopilot, internal/autopilot, internal/semver) |
+| `go build ./...` | PASS |
+| `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | PASS |
+| `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | PASS |
+| `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot` | PASS |
+| `gofmt -l internal/autopilot cmd/pi-autopilot` | CLEAN (no files listed) |
 
-### New tests
-- `internal/autopilot/supervisor_test.go`:
-  - `TestProjectCtxIsolation` (AC-1) — disjoint state trees; issue #1 artifacts
-    land only under each project's dir; per-project RunID.
-  - `TestStripTrailingProjectID` (AC-2 routing) — trailing-id parse, unknown/missing
-    not stripped.
-  - `TestSupervisorRouteSingleRunner` / `TestSupervisorRouteMultiRunner` (AC-2) —
-    single-runner implicit routing; multi-runner trailing-id routing; unknown/missing
-    id never routes to the wrong project.
-  - `TestRunBoundedConcurrencyBound` (AC-5/AC-6) — peak concurrency ≤ bound, still
-    parallel.
-  - `TestRunBoundedFailureIsolation` (AC-2) — one worker's failure recorded
-    per-item, others proceed.
-  - `TestSupervisorMaxParallel` (AC-6) — default 1, explicit honored, 0→1.
-  - `TestRestartRestoresEachProjectIndependently` (AC-3) — two projects resume from
-    their own dirs, reconcile their own completed handoffs, no replay, no cross-tree
-    writes.
-  - `TestRaceConcurrentRunnerState` (AC-5) — concurrent `snapshot()`/`update()` on
-    independent runners + concurrent Supervisor routing/Status, run under `-race`;
-    asserts per-project counters never cross-credit.
-  - `TestLegacySingleAppPollsItsOwnTelegram` (AC-9) — standalone polls, Supervisor
-    runner doesn't.
-  - `TestProjectCtxImmutability` (AC-7) — value-copy semantics.
-- `internal/autopilot/migrate_test.go` (AC-4):
-  - `TestMigrateLegacySingleProject` — backup byte-for-byte + move + idempotent.
-  - `TestMigrateLegacyCorrupt` — explicit diagnostic, nothing moved.
-  - `TestMigrateLegacyAmbiguous` — explicit error, nothing moved.
-  - `TestMigrateLegacyNoProjects` — legacy never migrates (AC-9).
-- `cmd/pi-autopilot/main_test.go`:
-  - `TestRunModeRouting` (AC-9) — legacy ⇒ single; multi no-project ⇒ supervisor;
-    multi + project ⇒ single; legacy + stray -project ⇒ single.
+Skipped commands (no repository entrypoint — per handoff instruction, no workarounds created):
+- `make check` — no Makefile exists in the repository root. The CI-equivalent commands above (vet/test/build/cross-arch/gofmt) were run and all pass; the verification phase owns the final check list.
+- `go vuln ./...` (from prior local-checks.md) — not a real entrypoint: `go vuln: unknown command` (exit 2). A mistyped/unsupported command, not a vulnerability finding. Replaced by the CI-equivalent vet/build/test checks, all passing.
 
-## Design note — avoided the risky 100+ `a.cfg` rename
+## Changed files
 
-The plan's §3 sketch suggested threading `ProjectCtx` through ~100 `a.cfg` sites.
-I instead kept `App` as the **per-project runner** (its `cfg` is already the
-materialized per-project effective config from `SelectProject`) and added a thin
-`Supervisor` layer for multi-project concurrency. This delivers every acceptance
-criterion (isolation, bounded concurrency, single poller, restart independence,
-migration, byte-identical legacy) with far less blast radius: no change to the
-existing single-project code paths, so `App` semantics stay byte-identical
-(AC-9). The immutable `ProjectCtx` is still carried by `App` and used for
-`statePath`/`artifact`/model-lookup identity (AC-7), and `multiMode` enforces
-the fail-close rules for `/begin` and repo switching.
+Modified:
+- `internal/autopilot/app.go` — `/use` override consumed (cleared) after a role's next Pi session; status `Backends:` section (legacy configs render no line); fallback announce (log + Telegram). Session jsonl `path` computed up front; **`runFallbackSession`** helper (this session) shared by the post-run transient path (AC-3) and the pre-flight-unreachable path (AC-4) — an unreachable pre-flight with a healthy fallback now fires an explicit fallback session before any outage wait.
+- `internal/autopilot/handoff.go` — receipt records effective `provider`/`backend`/`endpoint` (omitempty new fields → legacy byte-identity); handoff context header includes endpoint only when non-empty.
+- `internal/autopilot/piconfig.go` — managed registry includes fallback models (provider key, model, credential env-ref, no literal key); doctor lists fallback models.
+- `internal/autopilot/projects.go` — AC-2 validation: `finalizeFallbackProfile` (id required, thinking enum, platform guard, not identical to primary), `validateProjects` fallback backend refs + backend/provider mutual exclusion, `validateModelsForPlatform` omlx fallback guard, allowed-models covers fallback; `resolveBackendRef`/`SelectProject` resolve fallback backend refs in global models.
+- `internal/autopilot/remote.go` — pre-flight probe returns its `RemoteCheckResult` so `runStageIn` can distinguish unreachable (fallback-eligible) from auth-failed (outage wait, AC-4).
+- `internal/autopilot/types.go` — `ModelProfile.Fallback` (ptr, omitempty) — legacy no-op (AC-8).
 
-## Verification (run in the worktree)
+New:
+- `internal/autopilot/routing.go` — `RoleRouting` value, `ResolveRole` (global → project override → `/use` id), `routingForProfile`, `HasFallback`. Fallback execution lives in `runStageIn`/`runFallbackSession` (app.go) with proper `BackendPool` lease management (release primary → acquire fallback → run → release), firing only on connection/transient classification or an unreachable pre-flight, bounded to one fallback session per stage attempt, never touching merge policy.
+- `internal/autopilot/routing_test.go` — AC-1/AC-3/AC-4 routing tests incl. `TestFallbackFiresOnlyOnTransient` and `TestOutageFallbackEligibility` (this session).
 
-| Check | Command | Result |
-|-------|---------|--------|
-| Vet | `go vet ./...` | ✅ |
-| Build | `go build ./...` | ✅ |
-| Tests | `go test ./...` | ✅ (~11s) |
-| Race | `go test -race ./...` | ✅ (~11s) |
-| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
-| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
-| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot` | ✅ |
-| Format | `gofmt -l internal/autopilot cmd/pi-autopilot` | ✅ (clean) |
+## Acceptance criteria coverage
+- AC-1 Resolution precedence (global → project override → `/use`): `routing.go` + `routing_test.go`.
+- AC-2 Load-time validation (backend ref, mutual exclusion, id/thinking/platform/allowed/identical): `projects.go`.
+- AC-3 Opt-in bounded fallback on transient only: `app.go`/`runStageIn`.
+- AC-4 Offline condition (fallback healthy → fallback session; both down → outage wait): `remote.go`/`outage.go`.
+- AC-5 Receipts record effective provider/backend/endpoint, no credential values: `handoff.go`.
+- AC-6 Status backends + `/use` consume-once: `app.go`.
+- AC-7 Isolation (disjoint managed agent dirs/child envs, `-race`): verified by tests, no code change.
+- AC-8 Legacy byte-identity (no `fallback` keys → unchanged registry/status/receipts): `types.go` omitempty + conditional header.
+- AC-9 Regression tests added (see changed files + existing `_test.go`).
 
-## Skipped commands
-
-- **`make check`** — **skipped**: no `Makefile` exists in this repo (confirmed:
-  `ls Makefile makefile` → not found; `make check` → "No rule to make target").
-  The CI-equivalent gate is `.github/workflows/test.yml` (`go vet ./...`,
-  `go test ./...`, `go build ./...` + three cross-builds), all of which I ran
-  above and all pass. `go test -race` is an additional local-only check for AC-5
-  (CI does not run `-race`).
-
-## Files
-- Modified: `internal/autopilot/{app.go,types.go,handoff.go,projects.go}`,
-  `cmd/pi-autopilot/{main.go,main_test.go}`, `docs/multi-project.md`,
-  `README.md`, `config.example.yaml`.
-- New: `internal/autopilot/{projectctx.go,supervisor.go,migrate.go,
-  supervisor_test.go,migrate_test.go}`, `implementation.md`.
-
----
-
-# Issue #20 — Schedule parallel Pi sessions by inference backend capacity
-
-## Problem
-`Supervisor.Work` bounds concurrent *project runners* (`workers.max_parallel`) but
-NOT the Pi sessions those runners launch. With `max_parallel` raised, every
-runner's `runStageIn` launches `RunPi` directly, so N projects sharing one
-inference backend spawn N simultaneous Pi child processes against the same
-endpoint. The backend has no session-capacity knob, and `/status` cannot show
-who is waiting on which backend.
-
-## Solution
-A single shared `BackendPool` (new `internal/autopilot/pool.go`) owned by the
-Supervisor and assigned to every runner. Every Pi session acquires a cancellable
-lease on its backend endpoint (keyed by `PiProviderKey`, so two config ids behind
-the same protocol share one endpoint cap) *before* the child process starts, and
-releases it exactly once via `defer` when the session ends. Deterministic local
-check processes are bounded separately by the pool's `LocalJob` semaphore so a
-saturated inference backend never stalls Go/Git/GitHub/local verification
-(AC-3). Scheduling is FIFO per backend, tie-broken by project `priority`
-(higher first) then config-order project id; each runner issues at most one
-outstanding request at a time, so FIFO + guaranteed release implies no
-starvation by construction.
-
-### Config keys (all default 0 = unenforced → legacy no-op)
-| Key | Scope | Meaning |
-|-----|-------|---------|
-| `inference.backends[].max_concurrent_sessions` | named backend | cap on concurrent Pi sessions on that endpoint (keyed by PiProviderKey) |
-| `projects[].max_inference_sessions` | project | this project's own concurrent-session cap |
-| `workers.max_inference` | registry | GLOBAL cap across ALL backends (composes with per-backend caps) |
-| `workers.max_local_jobs` | registry | cap on concurrent local check processes |
-
-### Wiring
-- `NewBackendPool(spec)` + `BuildPoolSpec(cfg)` derive the spec from the config;
-a legacy config yields a fully permissive pool.
-- `App.pool *BackendPool` — nil for a standalone legacy App (complete no-op);
-  set by `NewSupervisor` to the shared pool for every runner.
-- `App.runStageIn` acquires/releases a lease around `RunPi` (AC-1/AC-2); the
-  pre-flight probes run *before* the acquire so a down remote fails fast without
-  occupying a slot.
-- `App.recoverReviewVerdict` (the direct `RunPi` review bypass) also holds a
-  lease on the review backend (AC-2: every Pi session).
-- The local-check loop in the verify step acquires a `LocalJob` slot around each
-  `runCheck` (AC-3).
-- `Supervisor.Status()` appends a per-backend pool section (held/queue/wait
-  reason) — omitted when the pool is permissive, so feature-off registries render
-  byte-identical (AC-9).
-
-### Crash cleanup (AC-5)
-The pool is in-memory only: a supervisor crash destroys all leases and queues.
-Child Pi processes are already killed via `CommandContext`, so a dead supervisor
-holds nothing durable. A restart rebuilds a fresh pool from the same config with
-zero held leases and empty queues.
-
-### Legacy compatibility (AC-9)
-Every capacity key defaults to 0 = unlimited. A config with none of the new keys
-set yields a fully permissive pool; a standalone legacy App has a nil pool. Both
-are byte-identical no-ops at every call site.
-
-## Verification (run in the worktree)
-| Check | Command | Result |
-|-------|---------|--------|
-| Vet | `go vet ./...` | ✅ |
-| Build | `go build ./...` | ✅ |
-| Tests | `go test ./...` | ✅ |
-| Race | `go test -race ./...` | ✅ |
-| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
-| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
-| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
-| Format | `gofmt -l internal/ cmd/` | ✅ (clean) |
-
-`go test -race` is an additional local-only check for the concurrency
-(AC-1/AC-2/AC-4/AC-5); CI does not run `-race`. `make check` is skipped: no
-`Makefile` exists in this repo (confirmed) — the CI-equivalent gate is
-`.github/workflows/test.yml`, which I ran above.
-
-## Files (issue #20)
-- New: `internal/autopilot/pool.go` (`BackendPool`, `Lease`, `Acquire`/`Release`/
-  `LocalJob`/`Status`, `BuildPoolSpec`), `internal/autopilot/pool_test.go`
-  (pool tests covering AC-1…AC-6).
-- Modified: `internal/autopilot/{projects.go}` (config fields
-  `InferenceBackend.MaxConcurrentSessions`, `Project.MaxInferenceSessions`,
-  `Workers.MaxInference`, `Workers.MaxLocalJobs`), `projectctx.go` (carries
-  `Priority`), `app.go` (`App.pool` + lease around `RunPi`), `steps.go` (lease
-  in `recoverReviewVerdict` + `LocalJob` in the check loop), `supervisor.go`
-  (shared pool build/assign + Status section + `priorityOf`),
-  `config.example.yaml` (documented the four new keys).
+All listed canonical local checks pass. `make check` and `go vuln` are skipped as non-actionable (no entrypoint / unknown command) per handoff instruction; the verification phase owns the final check list.

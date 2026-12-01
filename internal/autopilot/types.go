@@ -33,6 +33,12 @@ type ModelProfile struct {
 	// literal keys (moved to child env). Set by ReadConfig before expansion;
 	// no YAML/JSON tags on purpose.
 	rawAPIKey string
+	// Fallback is the optional explicit fallback profile (issue #21, AC-3).
+	// Its presence is the opt-in: a stage whose primary session fails with a
+	// connection/transient classification (or whose pre-flight probe is
+	// unreachable) runs exactly one bounded fallback session with this profile.
+	// Absent/nil = no fallback (byte-identical to today, AC-8).
+	Fallback *ModelProfile `yaml:"fallback"`
 }
 
 // WebSearch configures the optional pinned web-search extension (issue #7).
@@ -210,8 +216,12 @@ func ReadConfig(path string) (Config, error) {
 
 	// Preserve the pre-expansion api_key so the managed Pi registry can keep
 	// ${VAR} references as env references instead of inlined values.
+	// Fallback profiles get the same treatment (issue #21).
 	for role, profile := range cfg.Models {
 		profile.rawAPIKey = profile.APIKey
+		if profile.Fallback != nil {
+			profile.Fallback.rawAPIKey = profile.Fallback.APIKey
+		}
 		cfg.Models[role] = profile
 	}
 	cfg.WebSearch.rawAPIKey = cfg.WebSearch.APIKey
@@ -219,6 +229,9 @@ func ReadConfig(path string) (Config, error) {
 	for i, p := range cfg.Projects {
 		for role, profile := range p.Models {
 			profile.rawAPIKey = profile.APIKey
+			if profile.Fallback != nil {
+				profile.Fallback.rawAPIKey = profile.Fallback.APIKey
+			}
 			p.Models[role] = profile
 		}
 		cfg.Projects[i] = p
@@ -327,6 +340,12 @@ func ReadConfig(path string) (Config, error) {
 		default:
 			return cfg, fmt.Errorf("models.%s.thinking is invalid: %q", role, profile.Thinking)
 		}
+		// Fallback validation (issue #21, AC-2).
+		if profile.Fallback != nil {
+			if err := finalizeFallbackProfile(&profile, role, &cfg); err != nil {
+				return cfg, err
+			}
+		}
 		cfg.Models[role] = profile
 	}
 	// triage is optional: an absent entry inherits the plan profile so that
@@ -344,6 +363,11 @@ func ReadConfig(path string) (Config, error) {
 		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
 		default:
 			return cfg, fmt.Errorf("models.triage.thinking is invalid: %q", profile.Thinking)
+		}
+		if profile.Fallback != nil {
+			if err := finalizeFallbackProfile(&profile, "triage", &cfg); err != nil {
+				return cfg, err
+			}
 		}
 		cfg.Models["triage"] = profile
 	}
@@ -370,6 +394,13 @@ func ReadConfig(path string) (Config, error) {
 	for _, role := range []string{"investigate", "plan", "implement", "review", "chat", "triage"} {
 		if !cfg.ModelAllowed(cfg.Models[role].ID) {
 			return cfg, fmt.Errorf("model %q is not in allowed_models", cfg.Models[role].ID)
+		}
+		// Fallback model must also be in allowed_models (issue #21, AC-2).
+		if cfg.Models[role].Fallback != nil {
+			fb := *cfg.Models[role].Fallback
+			if !cfg.ModelAllowed(fb.ID) {
+				return cfg, fmt.Errorf("models.%s fallback model %q is not in allowed_models", role, fb.ID)
+			}
 		}
 	}
 	if cfg.TelegramChatID <= 0 {
@@ -439,6 +470,15 @@ func (c Config) ExpandEnvironmentVariables() Config {
 		newProfile.Thinking = expandEnv(profile.Thinking)
 		newProfile.BaseURL = expandEnv(profile.BaseURL)
 		newProfile.APIKey = expandEnv(profile.APIKey)
+		if profile.Fallback != nil {
+			fb := *profile.Fallback
+			fb.Provider = expandEnv(fb.Provider)
+			fb.ID = expandEnv(fb.ID)
+			fb.Thinking = expandEnv(fb.Thinking)
+			fb.BaseURL = expandEnv(fb.BaseURL)
+			fb.APIKey = expandEnv(fb.APIKey)
+			newProfile.Fallback = &fb
+		}
 		cfg.Models[role] = newProfile
 	}
 
@@ -467,6 +507,15 @@ func (c Config) ExpandEnvironmentVariables() Config {
 			profile.Backend = expandEnv(profile.Backend)
 			profile.BaseURL = expandEnv(profile.BaseURL)
 			profile.APIKey = expandEnv(profile.APIKey)
+			if profile.Fallback != nil {
+				fb := *profile.Fallback
+				fb.Provider = expandEnv(fb.Provider)
+				fb.ID = expandEnv(fb.ID)
+				fb.Thinking = expandEnv(fb.Thinking)
+				fb.BaseURL = expandEnv(fb.BaseURL)
+				fb.APIKey = expandEnv(fb.APIKey)
+				profile.Fallback = &fb
+			}
 			p.Models[role] = profile
 		}
 		cfg.Projects[i] = p
@@ -603,6 +652,13 @@ func validateModelsForPlatform(models map[string]ModelProfile, platform string) 
 		p := models[role]
 		if p.Provider == "omlx" && p.BaseURL == "" {
 			return fmt.Errorf("models.%s: provider omlx without base_url is macOS-only; on this host set base_url to your remote OpenAI-compatible endpoint (e.g. your Mac Studio) or choose another provider", role)
+		}
+		// Fallback platform guard (issue #21, AC-2).
+		if p.Fallback != nil {
+			fb := *p.Fallback
+			if fb.Provider == "omlx" && fb.BaseURL == "" {
+				return fmt.Errorf("models.%s.fallback: provider omlx without base_url is macOS-only; on this host set base_url to your remote OpenAI-compatible endpoint or choose another provider", role)
+			}
 		}
 	}
 	return nil
