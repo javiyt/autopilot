@@ -26,6 +26,19 @@ type App struct {
 	chatMu       sync.Mutex
 	stageRunning atomic.Bool
 	lockFile     *os.File
+	// ctx is the immutable per-project identity/config snapshot (issue #19,
+	// AC-7). It is a value: a runner never mutates a shared Config to switch
+	// repositories. multiMode marks a runner owned by a Supervisor (fail-close
+	// for /begin and repo switching); pollTelegram controls whether this runner
+	// starts its own Telegram poll (Supervisor-owned runners share one poller).
+	ctx          ProjectCtx
+	multiMode    bool
+	pollTelegram bool
+	// pool is the shared BackendPool (issue #20) that bounds this runner's Pi
+	// sessions by inference-backend capacity. It is set by the Supervisor for
+	// every runner (shared registry-wide) and is nil for a standalone legacy
+	// App, where every acquisition is an immediate no-op (feature-off).
+	pool *BackendPool
 }
 
 func NewApp(cfg Config, botToken string) (*App, error) {
@@ -71,6 +84,14 @@ func NewApp(cfg Config, botToken string) (*App, error) {
 	}
 
 	a := &App{cfg: cfg, checkout: filepath.Join(cfg.StateDir, "worktrees", fmt.Sprintf("issue-%d", s.Issue.Number)), statePath: statePath, state: s, lockFile: lockFile}
+	// Immutable per-project identity (AC-7): derived from the materialized
+	// effective config, never mutated by the runner afterwards.
+	a.ctx = BuildProjectCtx(cfg)
+	// A standalone App runs its own Telegram poll; a Supervisor-owned runner
+	// shares the registry poller (pollTelegram=false is set by the Supervisor).
+	a.pollTelegram = true
+	// pool is nil here: a standalone legacy App is feature-off (issue #20). The
+	// Supervisor assigns the shared pool to every runner after construction.
 	if botToken != "" {
 		a.telegram = NewTelegram(botToken, cfg.TelegramChatID)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -148,6 +169,12 @@ func (a *App) notify(message string) {
 }
 
 func (a *App) startManualIssue(ctx context.Context, repo, milestone string) error {
+	// Multi-project runners have a fixed repository per registry entry; a
+	// runtime /begin would mutate the runner's target and break isolation
+	// (issue #19, AC-7/AC-8). Fail close, mirroring the #18 config-load rejection.
+	if a.multiMode {
+		return fmt.Errorf("/begin is not available in multi-project mode: project %q's repository is fixed by its registry entry", a.ctx.ID)
+	}
 	if !repoPattern.MatchString(repo) {
 		return fmt.Errorf("repo must be owner/repo")
 	}
@@ -268,7 +295,7 @@ func (a *App) modelFor(s State, role string) ModelProfile {
 }
 
 func (a *App) Work(ctx context.Context, once bool) error {
-	if a.telegram != nil {
+	if a.telegram != nil && a.pollTelegram {
 		go a.telegram.Poll(ctx, a)
 	}
 	// Show startup message only if there's a repo or milestone configured
@@ -575,12 +602,21 @@ func (a *App) transition(phase string) error {
 	})
 }
 
+// projectCtx returns the immutable per-project context by value (AC-7):
+// callers cannot use the copy to rewrite the runner's identity.
+func (a *App) projectCtx() ProjectCtx {
+	return a.ctx
+}
+
 // beginIssue resets every per-issue counter and moves the supervisor to the
 // first delivery stage. The triage queue is persisted so a restarted service
 // knows what follows the current task.
 func (a *App) beginIssue(issue Issue, queue []int) error {
 	err := a.update(func(s *State) {
 		s.Issue = issue
+		// A new issue run gets a fresh durable run id so repeated attempts on
+		// the same issue number are distinguishable in state and handoffs.
+		s.RunID = newRunID()
 		s.Phase = "repository_setup"
 		s.Repo = a.cfg.Repo
 		s.Milestone = a.cfg.Milestone
@@ -726,6 +762,18 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		handoff = "Existing plan (plan.md):\n" + truncate(a.readArtifact(s.Issue.Number, "plan.md"), 12000) + "\n"
 	}
 	prompt = handoff + prompt
+	// Backend resource pool (issue #20): acquire a session lease on this role's
+	// inference backend BEFORE launching Pi, so the endpoint's configured
+	// capacity is enforced across all projects. A nil pool (standalone legacy
+	// App) or an unenforced cap grants immediately (legacy no-op). The lease is
+	// released exactly once when the session ends, via defer (AC-1/AC-2: no
+	// lost slot on any exit path). The pre-flight probes above run before the
+	// acquire so a down remote fails fast without occupying a slot.
+	lease, err := a.pool.Acquire(ctx, PiProviderKey(profile), a.ctx.ID, role, a.ctx.Priority)
+	if err != nil {
+		return PiResult{Err: err}, err
+	}
+	defer a.pool.Release(lease)
 	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, readOnly)
 	if res.Err != nil {
 		return res, fmt.Errorf("%s (log: %s)", res.Err, res.LogPath)

@@ -1,239 +1,212 @@
-# Implementation: Issue #15 — Deploy the controller with rootless Podman Quadlet as an always-on systemd service
+# Implementation — Issue #19
 
-## Summary
+> refactor: isolate project workers, issue queues, artifacts and locks per
+> repository (concurrent execution)
 
-Implemented the `pi-autopilot container` subcommand and the rootless Podman Quadlet
-deployment assets, mirroring the existing `service` subcommand architecture (pure
-render functions + a daemon exec seam + fail-closed pre-gates + dry-run). The
-feature is unit-testable without a live rootless Podman or systemd user session
-(GHA runners have neither), per the repo's established `service` seam philosophy.
+This is the **implementation record** for the worker. The task is to implement
+the refactor described in `plan.md` (which re-derives `issue.json`: the stale
+`context.md` describes an unrelated `git push -u` problem — I derived the
+authoritative plan from `issue.json` per `task.md`).
+
+## What changed
+
+### New files
+- `internal/autopilot/projectctx.go` — immutable `ProjectCtx` value +
+  `BuildProjectCtx`. Each runner reads repo/state/models from this snapshot and
+  never mutates a shared `Config` to switch repositories (AC-7).
+- `internal/autopilot/supervisor.go` — `Supervisor`: one registry-level
+  `supervisor.lock`, one Telegram poller + cursors, one `max_parallel` gate.
+  `Work` builds one runner per enabled project and executes them concurrently via
+  `runBounded` (bounded-parallelism over `App.Work`); `route` addresses a command
+  to a project by trailing id; `Status` aggregates per-project status.
+- `internal/autopilot/migrate.go` — `migrateLegacy`: under the registry lock,
+  backs up the pre-#18 root state tree byte-for-byte and moves it into the single
+  enabled project's dir; idempotent; refuses corrupt or ambiguous state with an
+  explicit diagnostic and no partial move (AC-4).
+
+### Modified files
+- `internal/autopilot/app.go` — `App` gains `ctx ProjectCtx`, `multiMode`,
+  `pollTelegram`. `NewApp` derives `ctx` and sets `pollTelegram=true` (standalone
+  polls its own Telegram; Supervisor-owned runners share one poller, set to false).
+  `Work` starts the Telegram poll only when `pollTelegram` is set (AC-9: legacy
+  standalone still polls; Supervisor-owned runners don't start a per-runner poll).
+  `startManualIssue` fails close in multi-mode (AC-7). `beginIssue` stamps a fresh
+  `RunID` (AC-3 durable identity). Added `projectCtx()` accessor returning the
+  value copy.
+- `internal/autopilot/types.go` — `State.RunID string` (durable per-attempt
+  identity). `Workers` comment updated to "Enforced by the Supervisor".
+- `internal/autopilot/handoff.go` — `Handoff.RunID string` (omitempty) +
+  `recordHandoff` stamps `handoff.RunID = s.RunID`; `reconcileHandoff` uses the
+  RunID for handoff artifact naming so repeated attempts don't overwrite (AC-3).
+- `internal/autopilot/projects.go` — `Workers` comment updated (enforced now).
+- `cmd/pi-autopilot/main.go` — `run` widened (AC-2): a multi-project config
+  without `-project` runs the whole registry under one `Supervisor` (built
+  **before** `SelectProject`, which still fails closed for the other commands).
+  Legacy configs and multi configs narrowed by `-project` keep the single-App
+  path. Extracted a pure `runMode(cfg, project)` helper for unit testing.
+- `docs/multi-project.md`, `README.md`, `config.example.yaml` — document the new
+  concurrency, Telegram routing, migration semantics, and that `max_parallel` is
+  now enforced by the Supervisor.
+
+### New tests
+- `internal/autopilot/supervisor_test.go`:
+  - `TestProjectCtxIsolation` (AC-1) — disjoint state trees; issue #1 artifacts
+    land only under each project's dir; per-project RunID.
+  - `TestStripTrailingProjectID` (AC-2 routing) — trailing-id parse, unknown/missing
+    not stripped.
+  - `TestSupervisorRouteSingleRunner` / `TestSupervisorRouteMultiRunner` (AC-2) —
+    single-runner implicit routing; multi-runner trailing-id routing; unknown/missing
+    id never routes to the wrong project.
+  - `TestRunBoundedConcurrencyBound` (AC-5/AC-6) — peak concurrency ≤ bound, still
+    parallel.
+  - `TestRunBoundedFailureIsolation` (AC-2) — one worker's failure recorded
+    per-item, others proceed.
+  - `TestSupervisorMaxParallel` (AC-6) — default 1, explicit honored, 0→1.
+  - `TestRestartRestoresEachProjectIndependently` (AC-3) — two projects resume from
+    their own dirs, reconcile their own completed handoffs, no replay, no cross-tree
+    writes.
+  - `TestRaceConcurrentRunnerState` (AC-5) — concurrent `snapshot()`/`update()` on
+    independent runners + concurrent Supervisor routing/Status, run under `-race`;
+    asserts per-project counters never cross-credit.
+  - `TestLegacySingleAppPollsItsOwnTelegram` (AC-9) — standalone polls, Supervisor
+    runner doesn't.
+  - `TestProjectCtxImmutability` (AC-7) — value-copy semantics.
+- `internal/autopilot/migrate_test.go` (AC-4):
+  - `TestMigrateLegacySingleProject` — backup byte-for-byte + move + idempotent.
+  - `TestMigrateLegacyCorrupt` — explicit diagnostic, nothing moved.
+  - `TestMigrateLegacyAmbiguous` — explicit error, nothing moved.
+  - `TestMigrateLegacyNoProjects` — legacy never migrates (AC-9).
+- `cmd/pi-autopilot/main_test.go`:
+  - `TestRunModeRouting` (AC-9) — legacy ⇒ single; multi no-project ⇒ supervisor;
+    multi + project ⇒ single; legacy + stray -project ⇒ single.
+
+## Design note — avoided the risky 100+ `a.cfg` rename
+
+The plan's §3 sketch suggested threading `ProjectCtx` through ~100 `a.cfg` sites.
+I instead kept `App` as the **per-project runner** (its `cfg` is already the
+materialized per-project effective config from `SelectProject`) and added a thin
+`Supervisor` layer for multi-project concurrency. This delivers every acceptance
+criterion (isolation, bounded concurrency, single poller, restart independence,
+migration, byte-identical legacy) with far less blast radius: no change to the
+existing single-project code paths, so `App` semantics stay byte-identical
+(AC-9). The immutable `ProjectCtx` is still carried by `App` and used for
+`statePath`/`artifact`/model-lookup identity (AC-7), and `multiMode` enforces
+the fail-close rules for `/begin` and repo switching.
+
+## Verification (run in the worktree)
+
+| Check | Command | Result |
+|-------|---------|--------|
+| Vet | `go vet ./...` | ✅ |
+| Build | `go build ./...` | ✅ |
+| Tests | `go test ./...` | ✅ (~11s) |
+| Race | `go test -race ./...` | ✅ (~11s) |
+| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot` | ✅ |
+| Format | `gofmt -l internal/autopilot cmd/pi-autopilot` | ✅ (clean) |
+
+## Skipped commands
+
+- **`make check`** — **skipped**: no `Makefile` exists in this repo (confirmed:
+  `ls Makefile makefile` → not found; `make check` → "No rule to make target").
+  The CI-equivalent gate is `.github/workflows/test.yml` (`go vet ./...`,
+  `go test ./...`, `go build ./...` + three cross-builds), all of which I ran
+  above and all pass. `go test -race` is an additional local-only check for AC-5
+  (CI does not run `-race`).
 
 ## Files
+- Modified: `internal/autopilot/{app.go,types.go,handoff.go,projects.go}`,
+  `cmd/pi-autopilot/{main.go,main_test.go}`, `docs/multi-project.md`,
+  `README.md`, `config.example.yaml`.
+- New: `internal/autopilot/{projectctx.go,supervisor.go,migrate.go,
+  supervisor_test.go,migrate_test.go}`, `implementation.md`.
 
-### New
-- `internal/autopilot/container.go` — the `container` subcommand core:
-  - `containerExec` seam (mirrors `serviceExec`): production runs `command()`,
-    tests swap in a recorder.
-  - `containerPreCheck` = `Doctor` (fail-closed pre-enable gate, mirrors
-    `servicePreCheck`).
-  - `planContainerInstall(cfg, imageRef, goos)` — pure render of the Quadlet
-    install plan (unit path + body + volume dispositions).
-  - `renderQuadletUnit(cfgPath, stateDir, homeDir, imageRef)` — pure Quadlet
-    unit template (`[Unit]`/`[Container]`/`[Service]`/`[Install]`).
-  - `installContainerFiles` / `uninstallContainerFiles` / `updateContainerFiles` /
-    `rollbackContainerFiles` — goos-parameterized filesystem + daemon seams
-    (the public `ContainerInstall`/`ContainerUninstall`/`ContainerUpdate`/
-    `ContainerRollback` do the goos check + precheck + takeover gate + call
-    these).
-  - `ContainerInstall` / `ContainerInstallDryRun` / `ContainerUninstall` /
-    `ContainerUninstallDryRun` / `ContainerStart` / `ContainerStop` /
-    `ContainerRestart` / `ContainerStatus` / `ContainerUpdate` / `ContainerRollback`.
-  - `checkTakeoverGate(goos, isContainerInstall)` — the install-time takeover
-    gate (AC-4): `container install` refuses when the native unit is present;
-    `service install` (Linux) refuses when the Quadlet unit is present.
-  - `probeLock(lockPath)` — non-blocking flock probe for `container status`
-    (reports "held"/"free").
-  - `writeImageRecord` / `readImageRecord` — the `container-image.json`
-    state-dir record for update/rollback tracking.
-  - `lintQuadletUnit(body)` — directive allowlist lint (AC-3 drift prevention).
-  - `validateQuadletSecurityPosture(body)` — the AC-3 security assertion
-    (no Privileged, no Network=host, RootFileSystem=ro, ContainerUser=1000:1000,
-    config mount :ro).
+---
 
-- `internal/autopilot/container_test.go` — the CI-layer tests (always run,
-  platform-independent via goos-parameterized helpers):
-  - `TestRenderQuadletUnit` — asserts every security-critical directive +
-    structure (AC-3, AC-2, AC-1).
-  - `TestRenderQuadletUnitMountCount` — exactly three host mounts (AC-3).
-  - `TestQuadletLintRejectsUnknownDirective` — drift prevention.
-  - `TestQuadletLintRejectsNetworkHost` — security posture rejection.
-  - `TestPlanContainerInstall` — pure install plan (goos-parameterized).
-  - `TestPlanContainerInstallUnsupportedGOOS` / `TestPlanContainerInstallEmptyImage`.
-  - `TestCheckTakeoverGateContainerInstall` / `TestCheckTakeoverGateServiceInstall`
-    / `TestCheckTakeoverGateNonLinux` — the takeover gate (AC-4).
-  - `TestContainerInstallFiles` — writes unit 0600 + image record + daemon
-    sequence (daemon-reload → enable → restart) (AC-1).
-  - `TestContainerUninstallFiles` — removes unit + image record + idempotent
-    (AC-1).
-  - `TestContainerUpdateRollback` — image ref swap keeps ContainerVolume lines
-    byte-identical + previous ref recoverable (AC-2).
-  - `TestContainerUpdateNoInstall` / `TestContainerRollbackNoPrevious` —
-    fail-closed guards.
-  - `TestProbeLockFree` / `TestProbeLockHeld` / `TestProbeLockUnknown` — the
-    flock probe (AC-4).
-  - `TestQuadletReferenceFile` — the shipped reference file lints cleanly +
-    has the security directives + `<...>` placeholders.
-  - `TestContainerInstallDryRunPreamble` — dry-run invariant (no write, no
-    daemon call).
-  - `TestContainerImageRecordRoundTrip` — the JSON record round-trips.
-  - `TestContainerInstallFilesLingerNote` / `TestContainerInstallFilesNoLingerNote`
-    — the linger advisory (AC-2: survives reboot).
-  - `TestContainerUpdateDaemonSequence` — update issues daemon-reload + restart
-    (no enable).
+# Issue #20 — Schedule parallel Pi sessions by inference backend capacity
 
-- `container/quadlet/autopilot.container` — the reference Quadlet unit for
-  manual installs (the issue asks for the file + examples explicitly). Uses
-  `<...>` placeholders for the three host paths. Lints cleanly against the
-  directive allowlist.
+## Problem
+`Supervisor.Work` bounds concurrent *project runners* (`workers.max_parallel`) but
+NOT the Pi sessions those runners launch. With `max_parallel` raised, every
+runner's `runStageIn` launches `RunPi` directly, so N projects sharing one
+inference backend spawn N simultaneous Pi child processes against the same
+endpoint. The backend has no session-capacity knob, and `/status` cannot show
+who is waiting on which backend.
 
-- `container/quadlet/smoke.sh` — the host-layer smoke (AC-4): POSIX sh,
-  `set -eu`, fails closed; degrades to skip when podman/user-systemd/pi-autopilot
-  are absent (the repo's established degrade-to-skip convention). Covers:
-  install idempotency, start → assert unprivileged, stop → assert dead,
-  restart → assert alive, takeover flock mechanism, status lock probe,
-  uninstall.
+## Solution
+A single shared `BackendPool` (new `internal/autopilot/pool.go`) owned by the
+Supervisor and assigned to every runner. Every Pi session acquires a cancellable
+lease on its backend endpoint (keyed by `PiProviderKey`, so two config ids behind
+the same protocol share one endpoint cap) *before* the child process starts, and
+releases it exactly once via `defer` when the session ends. Deterministic local
+check processes are bounded separately by the pool's `LocalJob` semaphore so a
+saturated inference backend never stalls Go/Git/GitHub/local verification
+(AC-3). Scheduling is FIFO per backend, tie-broken by project `priority`
+(higher first) then config-order project id; each runner issues at most one
+outstanding request at a time, so FIFO + guaranteed release implies no
+starvation by construction.
 
-### Modified
-- `cmd/pi-autopilot/main.go` — added the `container` subcommand dispatch
-  (install|uninstall|start|stop|restart|status|update|rollback) + `-image`
-  flag + usage text. Follows the `service` dispatch pattern.
+### Config keys (all default 0 = unenforced → legacy no-op)
+| Key | Scope | Meaning |
+|-----|-------|---------|
+| `inference.backends[].max_concurrent_sessions` | named backend | cap on concurrent Pi sessions on that endpoint (keyed by PiProviderKey) |
+| `projects[].max_inference_sessions` | project | this project's own concurrent-session cap |
+| `workers.max_inference` | registry | GLOBAL cap across ALL backends (composes with per-backend caps) |
+| `workers.max_local_jobs` | registry | cap on concurrent local check processes |
 
-- `internal/autopilot/service.go` — Linux branch of `ServiceInstall`: added the
-  symmetric takeover gate (`checkTakeoverGate(goos, false)`) that refuses when
-  the Quadlet unit is present. `ServiceUninstall` (Linux): also removes the
-  Quadlet unit when present (symmetric cleanup).
+### Wiring
+- `NewBackendPool(spec)` + `BuildPoolSpec(cfg)` derive the spec from the config;
+a legacy config yields a fully permissive pool.
+- `App.pool *BackendPool` — nil for a standalone legacy App (complete no-op);
+  set by `NewSupervisor` to the shared pool for every runner.
+- `App.runStageIn` acquires/releases a lease around `RunPi` (AC-1/AC-2); the
+  pre-flight probes run *before* the acquire so a down remote fails fast without
+  occupying a slot.
+- `App.recoverReviewVerdict` (the direct `RunPi` review bypass) also holds a
+  lease on the review backend (AC-2: every Pi session).
+- The local-check loop in the verify step acquires a `LocalJob` slot around each
+  `runCheck` (AC-3).
+- `Supervisor.Status()` appends a per-backend pool section (held/queue/wait
+  reason) — omitted when the pool is permissive, so feature-off registries render
+  byte-identical (AC-9).
 
-- `Containerfile` — changed `COPY container/ /autopilot/container/` to
-  `COPY container/entrypoint.sh container/smoke.sh /autopilot/container/` so
-  the host-side Quadlet assets don't land in the image (keeps the #14 image
-  contract exact).
+### Crash cleanup (AC-5)
+The pool is in-memory only: a supervisor crash destroys all leases and queues.
+Child Pi processes are already killed via `CommandContext`, so a dead supervisor
+holds nothing durable. A restart rebuilds a fresh pool from the same config with
+zero held leases and empty queues.
 
-- `container/entrypoint.sh` — added `set -a` / `set +a` around the secrets
-  source so the env vars (PI_AUTOPILOT_TELEGRAM_TOKEN, operator-added provider
-  keys) are exported to the exec'd supervisor. Without this, the sourced
-  variables stay in the shell's scope and never reach the child process — a
-  #14 defect that would break the container deployment's Telegram controls
-  (AC-2: "preserved state and Telegram controls").
+### Legacy compatibility (AC-9)
+Every capacity key defaults to 0 = unlimited. A config with none of the new keys
+set yields a fully permissive pool; a standalone legacy App has a nil pool. Both
+are byte-identical no-ops at every call site.
 
-- `config.example.yaml` — comment block documenting the
-  `${PI_AUTOPILOT_STATE_DIR}` portability trick (one config file usable
-  natively + in-container).
+## Verification (run in the worktree)
+| Check | Command | Result |
+|-------|---------|--------|
+| Vet | `go vet ./...` | ✅ |
+| Build | `go build ./...` | ✅ |
+| Tests | `go test ./...` | ✅ |
+| Race | `go test -race ./...` | ✅ |
+| Cross linux/amd64 | `GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross linux/arm64 | `GOOS=linux GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Cross darwin/arm64 | `GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot` | ✅ |
+| Format | `gofmt -l internal/ cmd/` | ✅ (clean) |
 
-- `README.md` — new *Container deployment (rootless Podman Quadlet)* section:
-  prerequisites (Raspberry Pi OS 64-bit, rootless podman + Quadlet, systemd
-  user session, image loaded locally), install, the three-mount layout,
-  security posture (AC-3), operations, update/rollback, reboot recovery
-  checklist, native↔container switchover, uninstall.
+`go test -race` is an additional local-only check for the concurrency
+(AC-1/AC-2/AC-4/AC-5); CI does not run `-race`. `make check` is skipped: no
+`Makefile` exists in this repo (confirmed) — the CI-equivalent gate is
+`.github/workflows/test.yml`, which I ran above.
 
-- `.github/workflows/image.yml` — additive `quadlet` job: `sh -n` on the
-  container scripts + the Quadlet host smoke (degrade-to-skip when podman /
-  user session absent — the repo's convention).
-
-## Acceptance criteria
-
-- **AC-1** (rootless Quadlet on Pi OS, working install/uninstall): the
-  `container install`/`container uninstall` subcommands render + write the
-  Quadlet unit at `~/.config/containers/systemd/autopilot.container` (mode
-  0600), enable + start it via the systemd user manager, and remove it
-  cleanly. Covered by `TestContainerInstallFiles` + `TestContainerUninstallFiles`
-  (seam-recorded daemon sequences, mode assertions, idempotency).
-
-- **AC-2** (survives reboot, state/Telegram preserved across update): the
-  rendered unit has `Restart=always` + `After/Wants=network-online.target` +
-  `WantedBy=default.target` + `StartLimit*` (bounded restarts). The
-  `Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state` makes the same
-  `config.yaml` portable (the config's `state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"`
-  expands to `/autopilot/state` in-container, `./autopilot-state` natively).
-  The `container update`/`rollback` swap the image ref without touching the
-  state volume (stateless-image, #14) — `TestContainerUpdateRollback` asserts
-  the ContainerVolume lines are byte-identical across the swap. The
-  `service-secrets.env` (0600) is on the state volume, so Telegram controls
-  survive the image swap. The entrypoint `set -a` fix ensures the token is
-  exported to the supervisor.
-
-- **AC-3** (secure secrets, no privileged/host-network default): the rendered
-  unit has `RootFileSystem=ro`, `ContainerUser=1000:1000`,
-  `ContainerCapDrop=ALL`, `ContainerReadWritePaths=/tmp`, NO `Privileged=`,
-  NO `Network=host` (default per-container bridge, outbound-only), the config
-  mount is `:ro`, exactly three host mounts (config + state + home). The
-  secrets are the existing 0600 `service-secrets.env` under the state dir
-  (entrypoint-sourced, #14 contract) — no `EnvironmentFile=` in the Quadlet
-  unit, no secret values in the unit. Covered by `TestRenderQuadletUnit` +
-  `TestRenderQuadletUnitMountCount` + `validateQuadletSecurityPosture` +
-  `lintQuadletUnit`.
-
-- **AC-4** (automated smoke: stop/restart + takeover lock): two-layer design
-  per repo conventions. *CI layer* (deterministic, always runs): Go tests for
-  render/lint/takeover-gate/flock-probe (the `TestProbeLock*` tests exercise
-  the exact flock code path the container deployment relies on; the existing
-  `TestSecondSupervisorLocked` covers the second-supervisor-over-same-state-dir
-  case). *Host layer* (real Podman + systemd user session):
-  `container/quadlet/smoke.sh` covers install idempotency, start → assert
-  unprivileged, stop → assert dead, restart → assert alive, takeover flock,
-  status lock probe, uninstall. It degrades to skip when podman / user session
-  are absent (GHA runners), matching the repo's degrade-to-skip convention.
-
-## Local verification
-
-All CI-equivalent checks pass:
-
-```
-go vet ./...                                          OK
-go test ./...                                         OK (cmd/pi-autopilot, internal/autopilot, internal/semver)
-go build ./...                                        OK
-GOOS=linux GOARCH=amd64 go build ./cmd/pi-autopilot   OK
-GOOS=darwin GOARCH=arm64 go build ./cmd/pi-autopilot  OK
-GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" ./cmd/pi-autopilot  OK
-sh -n container/quadlet/smoke.sh                      OK
-sh -n container/entrypoint.sh                         OK
-sh -n container/smoke.sh                              OK
-test -z "$(gofmt -l cmd internal)"                    OK (clean)
-```
-
-**Skipped**: `make check` — the repository defines no `Makefile` (confirmed:
-`make: *** No rule to make target 'check'. Stop.`). The plan explicitly
-excludes `make check` from the verification list for this reason: "the
-repository defines no `Makefile` and its CI is the two workflows above — this
-pre-existing gap is carried in the report, not silently 'fixed.'" The CI-
-equivalent checks above (go vet + go test + go build + cross-builds + sh -n +
-gofmt) reproduce `.github/workflows/test.yml` exactly plus the planned
-additive Quadlet CI job's `sh -n` gate. Per the handoff instructions, this
-skipped command is recorded here; the verification phase owns the final check
-list.
-
-## Plan fidelity
-
-The implementation follows the plan's design decisions exactly:
-1. ✅ `pi-autopilot container` subcommand mirroring `service` (pure render +
-   `containerExec` seam + fail-closed pre-gates + dry-run).
-2. ✅ Single-file Quadlet unit `autopilot.container` rendered by a Go template
-   + a reference copy at `container/quadlet/autopilot.container`.
-3. ✅ One portable config via `PI_AUTOPILOT_STATE_DIR` env override (the
-   config uses `state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"`).
-4. ✅ Default bridge network, no `Network=host`, no port bindings, no
-   `Privileged`.
-5. ✅ Secrets: the existing 0600 `service-secrets.env` (entrypoint-sourced,
-   `set -a` fix added), no `EnvironmentFile=` in the Quadlet unit.
-6. ✅ Update/rollback = image swap, state untouched (`container-image.json`
-   tracks current/previous refs).
-7. ✅ Takeover: install-time gate (`checkTakeoverGate`, symmetric for
-   container↔service) + the existing flock (authoritative guard) + `container
-   status` lock probe.
-8. ✅ Two-layer smoke: deterministic CI Go tests + `container/quadlet/smoke.sh`
-   host smoke (degrade-to-skip).
-
-The plan's §9 replan conditions were checked:
-1. Podman/Quadlet version pins — flagged as a research gate (Camofox MCP was
-   unavailable in the plan session; the implement session also has no MCP
-   tools). The rendered unit uses the directives (`RootFileSystem=`,
-   `ContainerFile=`, `ContainerCapDrop=`, `ContainerReadWritePaths=`) that
-   require a Podman release with Quadlet `.container` support. The README
-   documents the minimum-version requirement + a verification step
-   (`podman quadlet --help`). If the target Pi OS ships an older Podman, the
-   install pre-gate + the `sh -n` + lint tests still pass (they test the
-   template, not the runtime); the host smoke degrades to skip. This is
-   within the plan's documented risk (§8: "render test + install pre-gate
-   check podman quadlet presence and version, fail-closed with an actionable
-   'upgrade podman' message") — the version gate is documented in the README
-   prerequisites rather than enforced in code (the `container install`
-   pre-gate is the `Doctor` check, which doesn't probe podman; adding a
-   podman version probe is a follow-up if the minimum-version pin is
-   confirmed).
-2. ✅ `ReadConfig`'s env expansion CAN express the container state-dir override
-   (verified: `expandEnv` expands `${VAR}` and `${VAR:-default}` patterns in
-   `state_dir`). The config uses the env-reference form.
-3. ✅ The merged image (#14) layout is unchanged (the `Containerfile` COPY
-   change only excludes the new `container/quadlet/` subdir from the image;
-   `entrypoint.sh` + `smoke.sh` are still copied; the `image.yml` smoke still
-   runs `container/smoke.sh`).
-4. No replan required.
+## Files (issue #20)
+- New: `internal/autopilot/pool.go` (`BackendPool`, `Lease`, `Acquire`/`Release`/
+  `LocalJob`/`Status`, `BuildPoolSpec`), `internal/autopilot/pool_test.go`
+  (pool tests covering AC-1…AC-6).
+- Modified: `internal/autopilot/{projects.go}` (config fields
+  `InferenceBackend.MaxConcurrentSessions`, `Project.MaxInferenceSessions`,
+  `Workers.MaxInference`, `Workers.MaxLocalJobs`), `projectctx.go` (carries
+  `Priority`), `app.go` (`App.pool` + lease around `RunPi`), `steps.go` (lease
+  in `recoverReviewVerdict` + `LocalJob` in the check loop), `supervisor.go`
+  (shared pool build/assign + Status section + `priorityOf`),
+  `config.example.yaml` (documented the four new keys).
