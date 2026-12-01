@@ -111,6 +111,98 @@ jobs:
 		}
 	})
 
+	t.Run("go artifact builds, tool lines and shell fragments rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFixture(t, dir, ".github/workflows/release.yml", `name: Release
+on: push
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v7
+      - name: Build bump-version tool
+        run: |
+          go build -o bin/bump-version ./cmd/bump-version/
+      - name: Release binary
+        run: |
+          go build -trimpath \
+            -ldflags "-s -w" -o bin/pi-autopilot ./cmd/pi-autopilot
+      - name: Cross build
+        run: GOOS=linux GOARCH=amd64 go build -o /tmp/out ./cmd/pi-autopilot
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+`)
+		writeFixture(t, dir, ".github/workflows/image.yml", `name: Image
+on: push
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v7
+      - name: Go vulnerability scan
+        run: |
+          set -euo pipefail
+          if go run golang.org/x/vuln/cmd/govulncheck@latest ./... 2>/dev/null; then
+            echo "go vuln scan: clean"
+          else
+            go vuln ./... || { echo "critical Go vulnerabilities found"; exit 1; }
+          fi
+      - name: Build
+        run: go build ./...
+`)
+		got, ok := resolveDeterministicChecks(dir)
+		if !ok {
+			t.Fatal("expected resolver to find GitHub Actions Go jobs")
+		}
+		want := map[string]bool{"go vet ./...": true, "go test ./...": true, "go build ./...": true}
+		if len(got) != len(want) {
+			t.Fatalf("resolver = %v, want exactly %v", got, want)
+		}
+		for _, cmd := range got {
+			if !want[cmd] {
+				t.Fatalf("non-canonical command survived the Go filter: %q", cmd)
+			}
+		}
+		// The artifact build must be joined into one command, never truncated
+		// into "go build -trimpath \", and dropped as a non-check.
+		for _, cmd := range got {
+			if strings.Contains(cmd, " \\") || strings.Contains(cmd, "-ldflags") || strings.Contains(cmd, "-o ") {
+				t.Fatalf("artifact build fragment leaked into checks: %q", cmd)
+			}
+		}
+	})
+
+	t.Run("continuation joining is scoped per step", func(t *testing.T) {
+		doc := `name: X
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v7
+      - run: go vet ./...
+      - run: |
+          go build -trimpath \
+            -ldflags "-s" -o bin/x ./cmd/x
+          echo done
+`
+		runs, isGo, _ := extractRunSteps(doc)
+		if !isGo {
+			t.Fatal("expected Go job detection")
+		}
+		want := []string{"go vet ./...", `go build -trimpath -ldflags "-s" -o bin/x ./cmd/x`, "echo done"}
+		if len(runs) != len(want) {
+			t.Fatalf("extractRunSteps = %v, want %v", runs, want)
+		}
+		for i, w := range want {
+			if runs[i] != w {
+				t.Fatalf("runs[%d] = %q, want %q", i, runs[i], w)
+			}
+		}
+	})
+
 	t.Run("no discoverable entrypoint", func(t *testing.T) {
 		dir := t.TempDir()
 		writeFixture(t, dir, "README.md", "# nothing buildable\n")

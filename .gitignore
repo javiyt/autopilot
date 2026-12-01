@@ -2,4 +2,5 @@
 /autopilot-state*/
 /.env
 /pi-autopilot
+/bin/
 *.log

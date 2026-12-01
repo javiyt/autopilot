@@ -230,7 +230,6 @@ func workflowChecks(checkout string) ([]string, bool) {
 		return nil, false
 	}
 
-	goRoots := []string{"go "}
 	nodeRoots := []string{"npm ", "pnpm ", "yarn ", "bun ", "npx "}
 	var cmds []string
 	sawGo := false
@@ -244,7 +243,7 @@ func workflowChecks(checkout string) ([]string, bool) {
 		runs, isGo, isNode := extractRunSteps(string(data))
 		if isGo {
 			sawGo = true
-			cmds = append(cmds, filterByRoots(runs, goRoots)...)
+			cmds = append(cmds, filterGoChecks(runs)...)
 		}
 		if isNode {
 			sawNode = true
@@ -302,11 +301,24 @@ func extractRunSteps(doc string) (runs []string, isGo, isNode bool) {
 				}
 				block = append(block, strings.TrimLeft(nl, " "))
 			}
+			// Join shell line continuations within this block so a multi-line
+			// recipe (`go build -trimpath \` + `-ldflags …`) becomes one
+			// command instead of a truncated fragment plus an orphan flag
+			// line. Joining is scoped to the block: a backslash left at the
+			// end of a previous step never merges into this step's first line.
+			var blockCmds []string
 			for _, b := range block {
-				if b = strings.TrimSpace(b); b != "" && !strings.HasPrefix(b, "#") {
-					runs = append(runs, b)
+				b = strings.TrimSpace(b)
+				if b == "" || strings.HasPrefix(b, "#") {
+					continue
 				}
+				if n := len(blockCmds); n > 0 && strings.HasSuffix(blockCmds[n-1], "\\") {
+					blockCmds[n-1] = strings.TrimRight(strings.TrimSuffix(blockCmds[n-1], "\\"), " \t") + " " + b
+					continue
+				}
+				blockCmds = append(blockCmds, b)
 			}
+			runs = append(runs, blockCmds...)
 		} else if !strings.HasPrefix(val, "#") {
 			runs = append(runs, val)
 		}
@@ -315,6 +327,28 @@ func extractRunSteps(doc string) (runs []string, isGo, isNode bool) {
 }
 
 var runKeyRe = regexp.MustCompile(`^\s*-?\s*run:\s*(.*)$`)
+
+// filterGoChecks accepts only canonical Go verification commands from CI run
+// steps: `go vet …`, `go test …`, and a plain `go build ./...` package
+// compile with no output flag. Artifact builds (`go build -o …`, release
+// recipes), tool invocations (`go run …`, `go vuln …`) and shell fragments
+// (`set`, `if`, `echo`, `file`, `qemu-…`) are never gate checks: an artifact
+// build whose -o target is inside the checkout dirties the worktree and
+// fails the dirty-checkout guard, and a conditional-branch fallback line is
+// not a standalone CI gate.
+func filterGoChecks(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if strings.HasPrefix(l, "go vet ") || strings.HasPrefix(l, "go test ") || l == "go build ./..." {
+			out = append(out, l)
+		}
+	}
+	return out
+}
 
 // filterByRoots keeps only the lines that start with one of the given roots.
 func filterByRoots(lines []string, roots []string) []string {
