@@ -1,0 +1,442 @@
+package autopilot
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// Project is one entry in the multi-project configuration registry (issue #18).
+// The supervisor runs ONE project at a time: one process, one project.
+type Project struct {
+	ID        string `yaml:"id"`
+	Repo      string `yaml:"repo"`
+	Milestone string `yaml:"milestone"`
+	Label     string `yaml:"label"`
+	Priority  int    `yaml:"priority"`
+	// Enabled: nil => true (enabled). A paused project is skipped by selection.
+	Enabled *bool `yaml:"enabled"`
+	// StateDir: relative to the config dir; empty => <global state_dir>/<id>.
+	StateDir string `yaml:"state_dir"`
+	// CheckCommands: per-project check commands; empty => inherit global.
+	CheckCommands []string `yaml:"check_commands"`
+	// AutoMerge: nil => inherit global auto_merge.
+	AutoMerge *bool `yaml:"auto_merge"`
+	// Models: per-role overrides, merged over global models.
+	Models map[string]ModelProfile `yaml:"models"`
+	// MaxInferenceSessions is the project's own ceiling on concurrent Pi
+	// sessions (issue #20). It composes with workers.max_inference and the
+	// backend's max_concurrent_sessions: a runner is blocked only when ITS OWN
+	// sessions fill this cap. 0 (absent) = unlimited (legacy no-op).
+	MaxInferenceSessions int `yaml:"max_inference_sessions"`
+}
+
+// InferenceBackend is a named inference endpoint that project model profiles
+// can reference via their Backend field.
+type InferenceBackend struct {
+	Name      string `yaml:"name"`
+	Provider  string `yaml:"provider"`
+	BaseURL   string `yaml:"base_url"`
+	APIKey    string `yaml:"api_key"`
+	rawAPIKey string
+	// MaxConcurrentSessions is the backend's ceiling on concurrent Pi sessions
+	// (issue #20 AC-1). 0 (absent) = unlimited (legacy no-op). The capacity is
+	// keyed by the backend's PiProviderKey (provider+base_url), so two names
+	// behind the same protocol share one endpoint cap.
+	MaxConcurrentSessions int `yaml:"max_concurrent_sessions"`
+}
+
+// Inference holds the named backend registry.
+type Inference struct {
+	Backends []InferenceBackend `yaml:"backends"`
+}
+
+// Workers holds worker/resource policies. Enforced by the Supervisor
+// (issue #19): MaxParallel bounds concurrent project runners (default 1).
+// (issue #20) MaxInference and MaxLocalJobs bound the shared BackendPool:
+// the global Pi-session cap across all backends and the registry-wide local
+// check-process cap, respectively. Both default to 0 = unlimited (legacy
+// no-op), so an existing config is byte-identical at runtime.
+type Workers struct {
+	MaxParallel int `yaml:"max_parallel"`
+	// MaxInference is the GLOBAL ceiling on concurrent Pi sessions across ALL
+	// inference backends (issue #20). It composes with each backend's
+	// max_concurrent_sessions: a lease is granted only when BOTH the specific
+	// backend and this global cap have room. 0 (default) = unlimited.
+	MaxInference int `yaml:"max_inference"`
+	// MaxLocalJobs bounds the registry-wide concurrent deterministic (local)
+	// check processes (issue #20 AC-3). 0 (default) = unlimited, so local
+	// checks run exactly as today when the key is absent.
+	MaxLocalJobs int `yaml:"max_local_jobs"`
+}
+
+// validateProjects runs all load-time validation rules for the multi-project
+// configuration. It is called by ReadConfig after the existing checks.
+func validateProjects(cfg Config) error {
+	// Schema version
+	if cfg.SchemaVersion != 0 && cfg.SchemaVersion != 1 {
+		return fmt.Errorf("unsupported schema version %d: only 1 is supported", cfg.SchemaVersion)
+	}
+
+	// No projects: legacy mode, nothing to validate here.
+	if len(cfg.Projects) == 0 {
+		// Still validate inference backends and workers if present.
+		return validateInferenceAndWorkers(cfg)
+	}
+
+	// Multi mode: top-level repo must be empty.
+	if cfg.Repo != "" {
+		return fmt.Errorf("cannot set both repo and projects")
+	}
+
+	// Manual mode is not supported in multi-project configs.
+	if cfg.ManualRepo != "" || cfg.ManualMilestone != "" {
+		return fmt.Errorf("manual mode is not supported in multi-project configs")
+	}
+
+	// Validate project IDs and repos.
+	seenIDs := map[string]int{}       // id (case-sensitive) -> index
+	seenRepos := map[string]int{}     // lower(repo) -> index (GitHub URL semantics)
+	seenStateDirs := map[string]int{} // abs state dir -> index
+
+	for i, p := range cfg.Projects {
+		id := strings.TrimSpace(p.ID)
+		if id == "" {
+			return fmt.Errorf("projects[%d]: id is required", i)
+		}
+		// Pattern check: [A-Za-z0-9_-]+
+		for _, c := range id {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				return fmt.Errorf("project %q: id must match [A-Za-z0-9_-]+", id)
+			}
+		}
+		// Duplicate ID check (case-sensitive, trimmed)
+		if prev, ok := seenIDs[id]; ok {
+			return fmt.Errorf("duplicate project id %q (projects[%d] and projects[%d])", id, prev, i)
+		}
+		seenIDs[id] = i
+
+		// Repo validation
+		if p.Repo == "" {
+			return fmt.Errorf("project %q: repo is required", id)
+		}
+		if !repoPattern.MatchString(p.Repo) {
+			return fmt.Errorf("project %q: repo must be owner/repo", id)
+		}
+		// Duplicate repo check (case-insensitive)
+		lowerRepo := strings.ToLower(p.Repo)
+		if prev, ok := seenRepos[lowerRepo]; ok {
+			return fmt.Errorf("duplicate repository target %s (projects %q and %q)", p.Repo, cfg.Projects[prev].ID, id)
+		}
+		seenRepos[lowerRepo] = i
+
+		// Priority must be >= 0
+		if p.Priority < 0 {
+			return fmt.Errorf("project %q: priority must be >= 0", id)
+		}
+
+		// StateDir validation
+		if p.StateDir != "" {
+			// Reject .. segments before cleaning
+			parts := strings.Split(filepath.ToSlash(p.StateDir), "/")
+			for _, part := range parts {
+				if part == ".." {
+					return fmt.Errorf("unsafe state_dir %q for project %q", p.StateDir, id)
+				}
+			}
+			// Resolve to absolute path (relative to config dir)
+			var absDir string
+			if filepath.IsAbs(p.StateDir) {
+				absDir = filepath.Clean(p.StateDir)
+			} else {
+				absDir = filepath.Join(filepath.Dir(cfg.Path), p.StateDir)
+			}
+			absDir = filepath.Clean(absDir)
+			// Empty after clean is unsafe
+			if absDir == "" {
+				return fmt.Errorf("unsafe state_dir %q for project %q", p.StateDir, id)
+			}
+			// Duplicate state dir check
+			if prev, ok := seenStateDirs[absDir]; ok {
+				return fmt.Errorf("duplicate work directory %s (projects %q and %q)", absDir, cfg.Projects[prev].ID, id)
+			}
+			seenStateDirs[absDir] = i
+		}
+	}
+
+	// Check for nested state dirs (state corruption guard)
+	stateDirList := make([]string, 0, len(cfg.Projects))
+	for _, p := range cfg.Projects {
+		if p.StateDir == "" {
+			continue
+		}
+		var absDir string
+		if filepath.IsAbs(p.StateDir) {
+			absDir = filepath.Clean(p.StateDir)
+		} else {
+			absDir = filepath.Join(filepath.Dir(cfg.Path), p.StateDir)
+		}
+		stateDirList = append(stateDirList, absDir)
+	}
+	for i, a := range stateDirList {
+		for j, b := range stateDirList {
+			if i == j {
+				continue
+			}
+			// Check if a is a prefix of b or vice versa
+			if strings.HasPrefix(b, a+string(filepath.Separator)) || strings.HasPrefix(a, b+string(filepath.Separator)) {
+				return fmt.Errorf("work directories must not nest: %s and %s", a, b)
+			}
+		}
+	}
+
+	// Validate backend references in project models
+	backendNames := map[string]bool{}
+	for _, b := range cfg.Inference.Backends {
+		backendNames[b.Name] = true
+	}
+	for _, p := range cfg.Projects {
+		for role, profile := range p.Models {
+			if profile.Backend != "" && !backendNames[profile.Backend] {
+				return fmt.Errorf("project %q model %q references missing backend %q", p.ID, role, profile.Backend)
+			}
+			// A profile cannot mix backend with explicit provider or base_url
+			if profile.Backend != "" && (profile.Provider != "" || profile.BaseURL != "") {
+				return fmt.Errorf("project %q model %q: cannot mix backend with explicit provider or base_url", p.ID, role)
+			}
+		}
+	}
+
+	return validateInferenceAndWorkers(cfg)
+}
+
+// validateInferenceAndWorkers validates the inference backends and workers
+// sections regardless of whether projects are present.
+func validateInferenceAndWorkers(cfg Config) error {
+	// Validate inference backends
+	seenBackends := map[string]int{}
+	for i, b := range cfg.Inference.Backends {
+		if b.Name == "" {
+			return fmt.Errorf("inference.backends[%d]: name is required", i)
+		}
+		if prev, ok := seenBackends[b.Name]; ok {
+			return fmt.Errorf("duplicate backend %q (inference.backends[%d] and inference.backends[%d])", b.Name, prev, i)
+		}
+		seenBackends[b.Name] = i
+	}
+
+	// Validate workers: negative values are rejected; 0 means "not set".
+	if cfg.Workers.MaxParallel < 0 {
+		return fmt.Errorf("workers.max_parallel must be >= 0")
+	}
+
+	return nil
+}
+
+// implicitDefault returns a copy of cfg with the implicit single-project
+// semantics for legacy configs. This is the migration adapter: it synthesizes
+// one implicit project from the top-level scalars (in memory only).
+// For legacy configs, this is essentially identity — the top-level scalars
+// already define the project.
+func (c Config) implicitDefault() (Config, error) {
+	// Legacy mode: the top-level scalars ARE the project.
+	// Just return a copy with StateDir absolutized (already done by ReadConfig).
+	return c, nil
+}
+
+// SelectProject materializes one fully-resolved single-project Config.
+// If id is empty:
+//   - exactly one enabled project => that project
+//   - >1 enabled projects => error listing valid ids
+//
+// If id is non-empty:
+//   - unknown id => error
+//
+// In legacy mode (no projects), returns the config as-is.
+func (c Config) SelectProject(id string) (Config, error) {
+	if len(c.Projects) == 0 {
+		// Legacy mode: identity
+		return c, nil
+	}
+
+	// Find enabled projects
+	var enabled []Project
+	for _, p := range c.Projects {
+		if p.Enabled == nil || *p.Enabled {
+			enabled = append(enabled, p)
+		}
+	}
+
+	var selected *Project
+	if id == "" {
+		if len(enabled) == 1 {
+			selected = &enabled[0]
+		} else if len(enabled) == 0 {
+			return c, fmt.Errorf("no enabled projects in config")
+		} else {
+			ids := make([]string, 0, len(enabled))
+			for _, p := range enabled {
+				ids = append(ids, p.ID)
+			}
+			return c, fmt.Errorf("multiple enabled projects (%s); use -project to select one", strings.Join(ids, ", "))
+		}
+	} else {
+		for i, p := range c.Projects {
+			if p.ID == id {
+				selected = &c.Projects[i]
+				break
+			}
+		}
+		if selected == nil {
+			ids := make([]string, 0, len(c.Projects))
+			for _, p := range c.Projects {
+				ids = append(ids, p.ID)
+			}
+			return c, fmt.Errorf("unknown project %q (valid: %s)", id, strings.Join(ids, ", "))
+		}
+		if selected.Enabled != nil && !*selected.Enabled {
+			return c, fmt.Errorf("project %q is paused", id)
+		}
+	}
+
+	// Materialize the effective config
+	eff := c
+	eff.Projects = nil // Clear the registry in the effective config
+	eff.SelectedProjectID = selected.ID
+
+	// Apply project overrides
+	if selected.Repo != "" {
+		eff.Repo = selected.Repo
+	}
+	if selected.Milestone != "" {
+		eff.Milestone = selected.Milestone
+	}
+	if selected.Label != "" {
+		eff.Label = selected.Label
+	}
+	if selected.CheckCommands != nil && len(selected.CheckCommands) > 0 {
+		eff.CheckCommands = selected.CheckCommands
+	}
+	if selected.AutoMerge != nil {
+		eff.AutoMerge = *selected.AutoMerge
+	}
+
+	// StateDir: per-project or default <global state_dir>/<id>
+	if selected.StateDir != "" {
+		if filepath.IsAbs(selected.StateDir) {
+			eff.StateDir = filepath.Clean(selected.StateDir)
+		} else {
+			eff.StateDir = filepath.Join(filepath.Dir(c.Path), selected.StateDir)
+		}
+		eff.StateDir = filepath.Clean(eff.StateDir)
+	} else {
+		eff.StateDir = filepath.Join(c.StateDir, selected.ID)
+	}
+
+	// Model merge: per-role — project role entry wins wholesale per role;
+	// roles absent in the project inherit the global profile.
+	mergedModels := make(map[string]ModelProfile, len(c.Models))
+	for role, profile := range c.Models {
+		mergedModels[role] = profile
+	}
+	for role, profile := range selected.Models {
+		// Resolve backend reference before provider/base_url defaults
+		profile = resolveBackendRef(profile, c.Inference.Backends)
+		mergedModels[role] = profile
+	}
+	eff.Models = mergedModels
+
+	// Finalize merged models: triage inheritance, provider auto-detect,
+	// thinking validation, platform guard, allowed models check.
+	// Errors are prefixed with the project id so the offending project is
+	// named (plan §5: "existing message, prefixed with project id").
+	if err := finalizeModels(&eff); err != nil {
+		return c, fmt.Errorf("project %q: %v", selected.ID, err)
+	}
+
+	return eff, nil
+}
+
+// finalizeModels applies the same model finalization that ReadConfig does:
+// provider auto-detection, thinking default, triage inheritance,
+// platform guard, and allowed models check. Called on the effective
+// config after project model merge (issue #18).
+func finalizeModels(cfg *Config) error {
+	if cfg.Models == nil {
+		cfg.Models = map[string]ModelProfile{}
+	}
+	for _, role := range []string{"investigate", "plan", "implement", "review", "chat"} {
+		profile := cfg.Models[role]
+		if strings.TrimSpace(profile.ID) == "" {
+			return fmt.Errorf("models.%s.id is required", role)
+		}
+		if profile.Provider == "" {
+			profile.Provider, _, _ = cfg.DetectProvider(role)
+		}
+		if profile.Thinking == "" {
+			profile.Thinking = "off"
+		}
+		switch profile.Thinking {
+		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			return fmt.Errorf("models.%s.thinking is invalid: %q", role, profile.Thinking)
+		}
+		cfg.Models[role] = profile
+	}
+	// triage is optional: an absent entry inherits the plan profile
+	if profile, ok := cfg.Models["triage"]; !ok || strings.TrimSpace(profile.ID) == "" {
+		cfg.Models["triage"] = cfg.Models["plan"]
+	} else {
+		if profile.Provider == "" {
+			profile.Provider, _, _ = cfg.DetectProvider("triage")
+		}
+		if profile.Thinking == "" {
+			profile.Thinking = "off"
+		}
+		switch profile.Thinking {
+		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			return fmt.Errorf("models.triage.thinking is invalid: %q", profile.Thinking)
+		}
+		cfg.Models["triage"] = profile
+	}
+	// Platform guard
+	if err := validateModelsForPlatform(cfg.Models, detectPlatform()); err != nil {
+		return err
+	}
+	// Allowed models check
+	for _, role := range []string{"investigate", "plan", "implement", "review", "chat", "triage"} {
+		if !cfg.ModelAllowed(cfg.Models[role].ID) {
+			return fmt.Errorf("model %q is not in allowed_models", cfg.Models[role].ID)
+		}
+	}
+	return nil
+}
+
+// resolveBackendRef fills provider/base_url/api_key from the named backend
+// if profile.Backend is set. Returns the profile unchanged if Backend is empty.
+func resolveBackendRef(profile ModelProfile, backends []InferenceBackend) ModelProfile {
+	if profile.Backend == "" {
+		return profile
+	}
+	for _, b := range backends {
+		if b.Name == profile.Backend {
+			if profile.Provider == "" {
+				profile.Provider = b.Provider
+			}
+			if profile.BaseURL == "" {
+				profile.BaseURL = b.BaseURL
+			}
+			if profile.APIKey == "" {
+				profile.APIKey = b.APIKey
+			}
+			profile.rawAPIKey = b.rawAPIKey
+			// Clear the backend reference so downstream code doesn't see it
+			profile.Backend = ""
+			return profile
+		}
+	}
+	// If we get here, the backend wasn't found — this should have been caught
+	// by validateProjects, but return the profile unchanged to be safe.
+	return profile
+}
