@@ -204,6 +204,37 @@ func validateProjects(cfg Config) error {
 			if profile.Backend != "" && (profile.Provider != "" || profile.BaseURL != "") {
 				return fmt.Errorf("project %q model %q: cannot mix backend with explicit provider or base_url", p.ID, role)
 			}
+			// Fallback profile: same validation (issue #21, AC-2).
+			if profile.Fallback != nil {
+				fb := *profile.Fallback
+				if fb.Backend != "" && !backendNames[fb.Backend] {
+					return fmt.Errorf("project %q model %q fallback references missing backend %q", p.ID, role, fb.Backend)
+				}
+				if fb.Backend != "" && (fb.Provider != "" || fb.BaseURL != "") {
+					return fmt.Errorf("project %q model %q fallback: cannot mix backend with explicit provider or base_url", p.ID, role)
+				}
+			}
+		}
+	}
+
+	// Validate backend references in global models (legacy single-project mode)
+	if len(cfg.Projects) == 0 {
+		for role, profile := range cfg.Models {
+			if profile.Backend != "" && !backendNames[profile.Backend] {
+				return fmt.Errorf("models.%s references missing backend %q", role, profile.Backend)
+			}
+			if profile.Backend != "" && (profile.Provider != "" || profile.BaseURL != "") {
+				return fmt.Errorf("models.%s: cannot mix backend with explicit provider or base_url", role)
+			}
+			if profile.Fallback != nil {
+				fb := *profile.Fallback
+				if fb.Backend != "" && !backendNames[fb.Backend] {
+					return fmt.Errorf("models.%s fallback references missing backend %q", role, fb.Backend)
+				}
+				if fb.Backend != "" && (fb.Provider != "" || fb.BaseURL != "") {
+					return fmt.Errorf("models.%s fallback: cannot mix backend with explicit provider or base_url", role)
+				}
+			}
 		}
 	}
 
@@ -337,7 +368,7 @@ func (c Config) SelectProject(id string) (Config, error) {
 	// roles absent in the project inherit the global profile.
 	mergedModels := make(map[string]ModelProfile, len(c.Models))
 	for role, profile := range c.Models {
-		mergedModels[role] = profile
+		mergedModels[role] = resolveBackendRef(profile, c.Inference.Backends)
 	}
 	for role, profile := range selected.Models {
 		// Resolve backend reference before provider/base_url defaults
@@ -381,6 +412,12 @@ func finalizeModels(cfg *Config) error {
 		default:
 			return fmt.Errorf("models.%s.thinking is invalid: %q", role, profile.Thinking)
 		}
+		// Fallback validation (issue #21, AC-2).
+		if profile.Fallback != nil {
+			if err := finalizeFallbackProfile(&profile, role, cfg); err != nil {
+				return err
+			}
+		}
 		cfg.Models[role] = profile
 	}
 	// triage is optional: an absent entry inherits the plan profile
@@ -398,6 +435,11 @@ func finalizeModels(cfg *Config) error {
 		default:
 			return fmt.Errorf("models.triage.thinking is invalid: %q", profile.Thinking)
 		}
+		if profile.Fallback != nil {
+			if err := finalizeFallbackProfile(&profile, "triage", cfg); err != nil {
+				return err
+			}
+		}
 		cfg.Models["triage"] = profile
 	}
 	// Platform guard
@@ -409,34 +451,95 @@ func finalizeModels(cfg *Config) error {
 		if !cfg.ModelAllowed(cfg.Models[role].ID) {
 			return fmt.Errorf("model %q is not in allowed_models", cfg.Models[role].ID)
 		}
+		// Fallback model must also be in allowed_models (issue #21, AC-2).
+		if cfg.Models[role].Fallback != nil {
+			fb := *cfg.Models[role].Fallback
+			if !cfg.ModelAllowed(fb.ID) {
+				return fmt.Errorf("models.%s fallback model %q is not in allowed_models", role, fb.ID)
+			}
+		}
 	}
+	return nil
+}
+
+// finalizeFallbackProfile validates and finalizes a fallback profile in place
+// (issue #21, AC-2). It checks: id required, thinking enum, provider detected,
+// not identical to the primary (no silent no-op fallback).
+func finalizeFallbackProfile(parent *ModelProfile, role string, cfg *Config) error {
+	fb := *parent.Fallback
+	if strings.TrimSpace(fb.ID) == "" {
+		return fmt.Errorf("models.%s.fallback.id is required", role)
+	}
+	if fb.Provider == "" {
+		fb.Provider, _, _ = cfg.DetectProvider(role + ".fallback")
+	}
+	if fb.Thinking == "" {
+		fb.Thinking = "off"
+	}
+	switch fb.Thinking {
+	case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+	default:
+		return fmt.Errorf("models.%s.fallback.thinking is invalid: %q", role, fb.Thinking)
+	}
+	// Reject a fallback that resolves to the same PiProviderKey+model as the
+	// primary (no silent no-op fallback, AC-2).
+	primaryKey := PiProviderKey(*parent)
+	fbKey := PiProviderKey(fb)
+	if fbKey == primaryKey && fb.ID == parent.ID {
+		return fmt.Errorf("models.%s.fallback resolves to the same endpoint and model as the primary (%s/%s); a fallback must target a different backend or model", role, primaryKey, parent.ID)
+	}
+	parent.Fallback = &fb
 	return nil
 }
 
 // resolveBackendRef fills provider/base_url/api_key from the named backend
 // if profile.Backend is set. Returns the profile unchanged if Backend is empty.
+// Fallback profiles get the same resolution (issue #21, AC-1).
 func resolveBackendRef(profile ModelProfile, backends []InferenceBackend) ModelProfile {
-	if profile.Backend == "" {
+	if profile.Backend == "" && profile.Fallback == nil {
 		return profile
 	}
-	for _, b := range backends {
-		if b.Name == profile.Backend {
-			if profile.Provider == "" {
-				profile.Provider = b.Provider
+	if profile.Backend != "" {
+		for _, b := range backends {
+			if b.Name == profile.Backend {
+				if profile.Provider == "" {
+					profile.Provider = b.Provider
+				}
+				if profile.BaseURL == "" {
+					profile.BaseURL = b.BaseURL
+				}
+				if profile.APIKey == "" {
+					profile.APIKey = b.APIKey
+				}
+				profile.rawAPIKey = b.rawAPIKey
+				// Clear the backend reference so downstream code doesn't see it
+				profile.Backend = ""
+				break
 			}
-			if profile.BaseURL == "" {
-				profile.BaseURL = b.BaseURL
-			}
-			if profile.APIKey == "" {
-				profile.APIKey = b.APIKey
-			}
-			profile.rawAPIKey = b.rawAPIKey
-			// Clear the backend reference so downstream code doesn't see it
-			profile.Backend = ""
-			return profile
 		}
 	}
-	// If we get here, the backend wasn't found — this should have been caught
-	// by validateProjects, but return the profile unchanged to be safe.
+	// Resolve the fallback backend reference (issue #21).
+	if profile.Fallback != nil {
+		fb := *profile.Fallback
+		if fb.Backend != "" {
+			for _, b := range backends {
+				if b.Name == fb.Backend {
+					if fb.Provider == "" {
+						fb.Provider = b.Provider
+					}
+					if fb.BaseURL == "" {
+						fb.BaseURL = b.BaseURL
+					}
+					if fb.APIKey == "" {
+						fb.APIKey = b.APIKey
+					}
+					fb.rawAPIKey = b.rawAPIKey
+					fb.Backend = ""
+					break
+				}
+			}
+		}
+		profile.Fallback = &fb
+	}
 	return profile
 }

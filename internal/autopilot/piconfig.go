@@ -235,21 +235,36 @@ func resolvePiCredentials(cfg Config) (map[string]piCredential, error) {
 	creds := map[string]piCredential{}
 	for _, role := range sortedModelRoles(cfg) {
 		p := cfg.Models[role]
-		key := PiProviderKey(p)
-		cred := piCredentialFor(p, key)
-		prev, ok := creds[key]
-		if !ok {
-			creds[key] = cred
-			continue
+		if err := registerCredential(creds, p, role); err != nil {
+			return nil, err
 		}
-		if prev.effectiveVar() != cred.effectiveVar() {
-			return nil, fmt.Errorf("provider endpoint %q has conflicting credential sources: %s vs %s (models.%s)", key, prev.Source, cred.Source, role)
-		}
-		if prev.EnvValue != "" && cred.EnvValue != "" && prev.EnvValue != cred.EnvValue {
-			return nil, fmt.Errorf("provider endpoint %q has conflicting literal api_key values (models.%s)", key, role)
+		// Fallback profile: register its credential too (issue #21, AC-3).
+		if p.HasFallback() {
+			if err := registerCredential(creds, *p.Fallback, role+".fallback"); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return creds, nil
+}
+
+// registerCredential adds one profile's credential to the map, detecting
+// conflicts (issue #21: same detection for fallback profiles).
+func registerCredential(creds map[string]piCredential, p ModelProfile, where string) error {
+	key := PiProviderKey(p)
+	cred := piCredentialFor(p, key)
+	prev, ok := creds[key]
+	if !ok {
+		creds[key] = cred
+		return nil
+	}
+	if prev.effectiveVar() != cred.effectiveVar() {
+		return fmt.Errorf("provider endpoint %q has conflicting credential sources: %s vs %s (%s)", key, prev.Source, cred.Source, where)
+	}
+	if prev.EnvValue != "" && cred.EnvValue != "" && prev.EnvValue != cred.EnvValue {
+		return fmt.Errorf("provider endpoint %q has conflicting literal api_key values (%s)", key, where)
+	}
+	return nil
 }
 
 func sortedModelRoles(cfg Config) []string {
@@ -295,36 +310,15 @@ func BuildManagedModelsJSON(cfg Config) ([]byte, error) {
 	roleIDs := map[string]bool{}
 	for _, role := range roles {
 		p := cfg.Models[role]
-		if p.Provider == "" {
-			return nil, fmt.Errorf("models.%s.provider is required", role)
+		if err := registerProfileInRegistry(providers, creds, p, role, roleIDs, ensure, addModel); err != nil {
+			return nil, err
 		}
-		if !knownProviders[p.Provider] {
-			return nil, fmt.Errorf("models.%s.provider %q is unknown (known: omlx, ollama, openai, openai-compatible, anthropic, anthropic-compatible)", role, p.Provider)
-		}
-		if strings.TrimSpace(p.ID) == "" {
-			return nil, fmt.Errorf("models.%s.id is required", role)
-		}
-		key := PiProviderKey(p)
-		prov := ensure(key)
-		baseURL, api := endpointURL(p.BaseURL, p.Provider)
-		switch p.Provider {
-		case "openai-compatible", "anthropic-compatible":
-			if p.BaseURL == "" {
-				return nil, fmt.Errorf("models.%s.base_url is required for provider %s", role, p.Provider)
-			}
-		case "ollama":
-			if prov.BaseURL != "" && prov.BaseURL != baseURL {
-				return nil, fmt.Errorf("models.%s: provider ollama already registered with a different base_url", role)
+		// Fallback profile: register it too (issue #21, AC-3).
+		if p.HasFallback() {
+			if err := registerProfileInRegistry(providers, creds, *p.Fallback, role+".fallback", roleIDs, ensure, addModel); err != nil {
+				return nil, err
 			}
 		}
-		if baseURL != "" {
-			prov.BaseURL, prov.API = baseURL, api
-		}
-		if cred := creds[key]; cred.Ref != "" {
-			prov.APIKey = cred.Ref
-		}
-		roleIDs[p.ID] = true
-		addModel(key, p.ID)
 	}
 
 	// allowed_models that no role profile names are registered under every
@@ -358,6 +352,51 @@ func BuildManagedModelsJSON(cfg Config) ([]byte, error) {
 		doc.Providers[key] = *prov
 	}
 	return json.MarshalIndent(doc, "", "  ")
+}
+
+// registerProfileInRegistry registers one profile in the managed registry
+// (issue #21: reused for primary and fallback profiles). It validates the
+// provider, registers the endpoint and model, and records the credential.
+func registerProfileInRegistry(
+	providers map[string]*piProvider,
+	creds map[string]piCredential,
+	p ModelProfile,
+	where string,
+	roleIDs map[string]bool,
+	ensure func(string) *piProvider,
+	addModel func(key, id string),
+) error {
+	if p.Provider == "" {
+		return fmt.Errorf("models.%s.provider is required", where)
+	}
+	if !knownProviders[p.Provider] {
+		return fmt.Errorf("models.%s.provider %q is unknown (known: omlx, ollama, openai, openai-compatible, anthropic, anthropic-compatible)", where, p.Provider)
+	}
+	if strings.TrimSpace(p.ID) == "" {
+		return fmt.Errorf("models.%s.id is required", where)
+	}
+	key := PiProviderKey(p)
+	prov := ensure(key)
+	baseURL, api := endpointURL(p.BaseURL, p.Provider)
+	switch p.Provider {
+	case "openai-compatible", "anthropic-compatible":
+		if p.BaseURL == "" {
+			return fmt.Errorf("models.%s.base_url is required for provider %s", where, p.Provider)
+		}
+	case "ollama":
+		if prov.BaseURL != "" && prov.BaseURL != baseURL {
+			return fmt.Errorf("models.%s: provider ollama already registered with a different base_url", where)
+		}
+	}
+	if baseURL != "" {
+		prov.BaseURL, prov.API = baseURL, api
+	}
+	if cred := creds[key]; cred.Ref != "" {
+		prov.APIKey = cred.Ref
+	}
+	roleIDs[p.ID] = true
+	addModel(key, p.ID)
+	return nil
 }
 
 func (p *piProvider) hasModel(id string) bool {

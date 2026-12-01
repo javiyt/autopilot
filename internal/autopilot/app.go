@@ -247,6 +247,12 @@ func (a *App) Status() string {
 	status := fmt.Sprintf("Issue #%d: %s\nPhase: %s\nMerge policy: %s\nPaused: %t\nPR: #%d\nRetries: %d\nModels: investigate=%s, plan=%s, verify=%s, implement=%s, review=%s, chat=%s, triage=%s",
 		s.Issue.Number, s.Issue.Title, s.Phase, s.MergePolicy, s.Paused, s.PRNumber, s.Attempts[s.Phase], a.modelFor(s, "investigate").ID,
 		a.modelFor(s, "plan").ID, a.modelFor(s, "verify").ID, a.modelFor(s, "implement").ID, a.modelFor(s, "review").ID, a.chatModel(s), a.modelFor(s, "triage").ID)
+	// Backends section (issue #21, AC-6): show per-role backend/endpoint and
+	// configured fallback. Legacy configs with only default endpoints render
+	// byte-identical to today (no Backends line when nothing is configured).
+	if backends := a.backendsStatusLine(s); backends != "" {
+		status += "\n" + backends
+	}
 	if len(s.Queue) > 0 {
 		status += "\nQueue: " + queueSummary(s.Queue)
 	}
@@ -281,6 +287,43 @@ func queueSummary(queue []int) string {
 
 func (a *App) chatModel(s State) string {
 	return a.modelFor(s, "chat").ID
+}
+
+// backendsStatusLine returns the "Backends:" section for /status (issue #21,
+// AC-6). It is empty when no profile has an explicit backend ref or non-default
+// endpoint, so legacy configs render byte-identical to today (AC-8).
+func (a *App) backendsStatusLine(s State) string {
+	var parts []string
+	hasNonDefault := false
+	for _, role := range []string{"investigate", "plan", "verify", "implement", "review", "chat", "triage"} {
+		p := a.modelFor(s, role)
+		if p.Backend != "" || p.BaseURL != "" {
+			hasNonDefault = true
+			r := ResolveRole(a.cfg, s, role)
+			entry := role + ": " + r.Provider + "/" + r.Model
+			if r.BackendName != "" {
+				entry += " (backend: " + r.BackendName + ")"
+			}
+			if r.EndpointHost != "local" {
+				entry += " @ " + r.EndpointHost
+			}
+			if p.HasFallback() {
+				fr := routingForProfile(*p.Fallback)
+				entry += "; fallback: " + fr.Provider + "/" + fr.Model
+				if fr.BackendName != "" {
+					entry += " (backend: " + fr.BackendName + ")"
+				}
+				if fr.EndpointHost != "local" {
+					entry += " @ " + fr.EndpointHost
+				}
+			}
+			parts = append(parts, entry)
+		}
+	}
+	if !hasNonDefault {
+		return ""
+	}
+	return "Backends: " + strings.Join(parts, "; ")
 }
 
 func (a *App) modelFor(s State, role string) ModelProfile {
@@ -727,13 +770,48 @@ func (a *App) runStage(ctx context.Context, s State, role, prompt string, readOn
 func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, readOnly bool, dir string) (PiResult, error) {
 	a.stageRunning.Store(true)
 	defer a.stageRunning.Store(false)
+	// Consume-once /use override (issue #21, AC-6): the override affects this
+	// one Pi session only. After the session completes (success or failure),
+	// clear the override so the next retry or next issue starts from the
+	// primary profile. This is per-project state (isolated from other projects).
+	if s.RoleModels[role] != "" {
+		defer func() {
+			_ = a.update(func(st *State) {
+				if st.RoleModels != nil {
+					delete(st.RoleModels, role)
+				}
+			})
+		}()
+	}
 	profile := a.modelFor(s, role)
+	// Session jsonl path is computed up front so both the pre-flight-unreachable
+	// fallback and the post-run fallback write into the same per-issue file.
+	session := time.Now().UTC().Format("20060102T150405.000000000")
+	sessionsDir := filepath.Join(a.cfg.StateDir, "sessions")
+	if s.Issue.Number > 0 {
+		sessionsDir = a.artifact(s.Issue.Number, "sessions")
+	}
+	path := filepath.Join(sessionsDir, fmt.Sprintf("%s-%s.jsonl", role, session))
 	// Remote no-fallback pre-flight (issue #5): when the role's profile points
 	// at a user-declared remote endpoint, verify it is reachable and accepts
 	// the credential *before* launching Pi. A down remote endpoint must fail
 	// this stage with an actionable error, never silently substitute a local
 	// provider (Ollama) for the model the plan was written for.
+	//
+	// Fallback (issue #21, AC-4): an unreachable pre-flight with a healthy
+	// configured fallback runs an explicit fallback session instead of
+	// waiting. A pre-flight auth failure or a missing fallback keeps the
+	// existing hard-fail (outage wait) path unchanged.
 	if err, preflight := a.remotePreflight(ctx, role, profile); err != nil {
+		unreachable := preflight != nil && preflight.Status == StatusUnreachable
+		if unreachable && profile.HasFallback() {
+			if res, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path,
+				"primary pre-flight unreachable"); done {
+				return res, nil
+			}
+			// Fallback could not run (no lease) — fall through to the outage wait.
+			return PiResult{Err: err}, &stageError{err: err, preflight: preflight}
+		}
 		return PiResult{Err: err}, &stageError{err: err, preflight: preflight}
 	}
 	// Web-search pre-flight (issue #7): an allowlisted role must run with the
@@ -747,12 +825,6 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 			return PiResult{Err: wrapped}, &stageError{err: wrapped}
 		}
 	}
-	session := time.Now().UTC().Format("20060102T150405.000000000")
-	sessionsDir := filepath.Join(a.cfg.StateDir, "sessions")
-	if s.Issue.Number > 0 {
-		sessionsDir = a.artifact(s.Issue.Number, "sessions")
-	}
-	path := filepath.Join(sessionsDir, fmt.Sprintf("%s-%s.jsonl", role, session))
 	if s.RecoveryPrompt != "" && role != "chat" {
 		prompt += "\n\nAdditional operator instruction after a previous failure:\n" + s.RecoveryPrompt
 	}
@@ -773,12 +845,53 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	if err != nil {
 		return PiResult{Err: err}, err
 	}
-	defer a.pool.Release(lease)
+	defer a.pool.Release(lease) // idempotent: safe even if released manually below
 	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, readOnly)
-	if res.Err != nil {
+	if res.Err == nil {
+		return res, nil
+	}
+	// Fallback (issue #21, AC-3): fires ONLY on connection/transient
+	// classification — never on OOM, execution, credential, or auth failures.
+	// At most one fallback session per stage attempt; if the fallback also
+	// fails the stage fails normally (retry → block on the primary).
+	if profile.HasFallback() && ClassifyFailure(res.Err.Error()) == "connection/transient" {
+		if fbRes, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path,
+			res.Err.Error()); done {
+			return fbRes, nil
+		}
+		// Could not acquire a fallback lease: normal failure path.
 		return res, fmt.Errorf("%s (log: %s)", res.Err, res.LogPath)
 	}
-	return res, nil
+	return res, fmt.Errorf("%s (log: %s)", res.Err, res.LogPath)
+}
+
+// runFallbackSession executes one bounded fallback Pi session for a stage
+// whose primary has failed (issue #21, AC-3/AC-4). It announces the
+// activation (log + Telegram), acquires/releases the fallback lease (pool caps
+// apply), and runs the fallback into the same session jsonl as the primary.
+// It returns the fallback PiResult and done=true when the fallback completed
+// (success or failure); done=false means no fallback lease could be acquired,
+// in which case the caller surfaces the primary error.
+func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt string, readOnly bool, dir string, profile ModelProfile, path string, reason string) (PiResult, bool) {
+	fb := *profile.Fallback
+	fbKey := PiProviderKey(fb)
+	// Announce the fallback activation (AC-3: log + Telegram).
+	a.notify(fmt.Sprintf("⚠️ Issue #%d: %s stage primary failed (%s); activating fallback %s/%s",
+		s.Issue.Number, role, reason, fb.Provider, fb.ID))
+	// Acquire a fallback lease on the fallback endpoint (pool caps apply).
+	fbLease, fbAcqErr := a.pool.Acquire(ctx, fbKey, a.ctx.ID, role+".fallback", a.ctx.Priority)
+	if fbAcqErr != nil {
+		// Cannot acquire fallback lease: caller returns the primary error.
+		return PiResult{}, false
+	}
+	defer a.pool.Release(fbLease)
+	fbRes := RunPi(ctx, a.cfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, readOnly)
+	if fbRes.Err != nil {
+		// Fallback also failed: the stage fails normally (primary error).
+		log.Printf("issue %d: %s fallback %s/%s also failed: %s", s.Issue.Number, role, fb.Provider, fb.ID, fbRes.Err.Error())
+		return PiResult{}, true
+	}
+	return fbRes, true
 }
 
 // remotePreflight probes the role's remote endpoint before a Pi session is

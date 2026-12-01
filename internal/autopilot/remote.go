@@ -57,6 +57,7 @@ func CheckRemoteEndpoints(ctx context.Context, client *http.Client, cfg Config) 
 	type entry struct {
 		role    string
 		profile ModelProfile
+		label   string // "primary" or "fallback" (issue #21)
 	}
 	byKey := map[string][]entry{}
 	var keys []string
@@ -72,7 +73,19 @@ func CheckRemoteEndpoints(ctx context.Context, client *http.Client, cfg Config) 
 		if _, ok := byKey[key]; !ok {
 			keys = append(keys, key)
 		}
-		byKey[key] = append(byKey[key], entry{role: role, profile: p})
+		byKey[key] = append(byKey[key], entry{role: role, profile: p, label: "primary"})
+		// Fallback profile: probe its endpoint too (issue #21, AC-4).
+		if p.HasFallback() {
+			fb := *p.Fallback
+			if fb.Provider == "" || !probeableProfile(fb) {
+				continue
+			}
+			fbKey := PiProviderKey(fb)
+			if _, ok := byKey[fbKey]; !ok {
+				keys = append(keys, fbKey)
+			}
+			byKey[fbKey] = append(byKey[fbKey], entry{role: role + ".fallback", profile: fb, label: "fallback"})
+		}
 	}
 	sort.Strings(keys)
 	results := make([]RemoteCheckResult, 0, len(keys))
