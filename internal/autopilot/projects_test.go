@@ -789,6 +789,30 @@ projects:
 	}
 }
 
+// TestReservedProjectID (issue #22): the Telegram command-scope keywords
+// "all" (/pause all, /status all) and "projects" (/projects) are reserved:
+// a project id colliding with them would make command routing ambiguous, so
+// config loading fails loudly with a clear error.
+func TestReservedProjectID(t *testing.T) {
+	for _, id := range []string{"all", "projects"} {
+		t.Run(id, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, "config.yaml")
+			content := "version: 1\nprojects:\n  - id: " + id + "\n    repo: owner/alpha\n" + helperConfigBase("./state")
+			if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ReadConfig(cfgPath)
+			if err == nil {
+				t.Fatalf("project id %q must be rejected as reserved", id)
+			}
+			if !strings.Contains(err.Error(), "reserved") {
+				t.Errorf("error should name the reserved id, got: %v", err)
+			}
+		})
+	}
+}
+
 // TestWorkersNegative verifies that negative workers.max_parallel is rejected.
 func TestWorkersNegative(t *testing.T) {
 	dir := t.TempDir()

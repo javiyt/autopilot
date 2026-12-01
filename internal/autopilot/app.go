@@ -155,17 +155,46 @@ func telegramTokenOf(a *App) string {
 }
 
 func (a *App) notify(message string) {
-	log.Println(message)
+	msg := a.notifyMessage(message)
+	log.Println(msg)
 	if a.telegram == nil {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := a.telegram.Send(ctx, message); err != nil {
+		if err := sendTelegram(a.telegram, ctx, msg); err != nil {
 			log.Printf("Telegram notification failed: %s", a.telegram.Redact(err.Error()))
 		}
 	}()
+}
+
+// notifyMessage prefixes outgoing notifications with this runner's project
+// scope (issue #22, AC-6): alias, repository, active issue number and phase.
+// In legacy single-project mode (ctx.ID == "") the scope is empty and the
+// message is byte-identical to today, keeping the single-project regression
+// suite unchanged. It never carries credentials or recovery-prompt content.
+func (a *App) notifyMessage(message string) string {
+	if a.ctx.ID == "" {
+		return message
+	}
+	s := a.snapshot()
+	scope := a.ctx.ID + " | " + a.ctx.Repo
+	if s.Issue.Number > 0 {
+		scope += fmt.Sprintf(" | issue #%d (%s)", s.Issue.Number, s.Phase)
+	}
+	return scope + " | " + message
+}
+
+// statusHeader returns the self-describing header /status output gets in
+// multi-project mode (issue #22, AC-2): the runner names its own alias and
+// repository so an operator reading /status <id> output knows which project
+// it belongs to. Legacy mode returns "" (byte-identical output).
+func (a *App) statusHeader() string {
+	if a.ctx.ID == "" {
+		return ""
+	}
+	return "Project " + a.ctx.ID + " (" + a.ctx.Repo + "):\n"
 }
 
 func (a *App) startManualIssue(ctx context.Context, repo, milestone string) error {
@@ -232,19 +261,20 @@ func (a *App) resetManualConfig() error {
 
 func (a *App) Status() string {
 	s := a.snapshot()
+	header := a.statusHeader()
 	if s.Issue.Number == 0 {
 		if s.Paused {
-			return "Autopilot paused. No active issue."
+			return header + "Autopilot paused. No active issue."
 		}
 		if s.Phase == "waiting_for_start" {
-			return "Autopilot waiting for manual /begin <repo> [milestone] command."
+			return header + "Autopilot waiting for manual /begin <repo> [milestone] command."
 		}
 		if s.Phase == "no_work" {
-			return "Autopilot idle: no eligible open issues for " + a.cfg.Repo + "; waiting for new work."
+			return header + "Autopilot idle: no eligible open issues for " + a.cfg.Repo + "; waiting for new work."
 		}
-		return "Autopilot idle; auto-discover mode; waiting for eligible GitHub issues."
+		return header + "Autopilot idle; auto-discover mode; waiting for eligible GitHub issues."
 	}
-	status := fmt.Sprintf("Issue #%d: %s\nPhase: %s\nMerge policy: %s\nPaused: %t\nPR: #%d\nRetries: %d\nModels: investigate=%s, plan=%s, verify=%s, implement=%s, review=%s, chat=%s, triage=%s",
+	status := header + fmt.Sprintf("Issue #%d: %s\nPhase: %s\nMerge policy: %s\nPaused: %t\nPR: #%d\nRetries: %d\nModels: investigate=%s, plan=%s, verify=%s, implement=%s, review=%s, chat=%s, triage=%s",
 		s.Issue.Number, s.Issue.Title, s.Phase, s.MergePolicy, s.Paused, s.PRNumber, s.Attempts[s.Phase], a.modelFor(s, "investigate").ID,
 		a.modelFor(s, "plan").ID, a.modelFor(s, "verify").ID, a.modelFor(s, "implement").ID, a.modelFor(s, "review").ID, a.chatModel(s), a.modelFor(s, "triage").ID)
 	// Backends section (issue #21, AC-6): show per-role backend/endpoint and

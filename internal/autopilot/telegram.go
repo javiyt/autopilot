@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -67,6 +68,37 @@ func (t *Telegram) request(ctx context.Context, method string, payload any, dest
 		return json.Unmarshal(envelope.Result, dest)
 	}
 	return nil
+}
+
+// telegramSend is the single send seam for every outgoing Telegram message
+// (runner notifications and Supervisor registry notifications alike).
+// Production calls Telegram.Send; tests swap in a capture sink. It is stored
+// in an atomic.Value and read through sendTelegram: notify() delivers from a
+// goroutine, and a goroutine spawned by one test may still be reading the
+// seam when the next test swaps (or restores) it, so the seam must be atomic.
+var telegramSend atomic.Value // func(*Telegram, context.Context, string) error
+
+func init() {
+	telegramSend.Store(func(t *Telegram, ctx context.Context, message string) error {
+		return t.Send(ctx, message)
+	})
+}
+
+// sendTelegram invokes the current send implementation (atomic read).
+func sendTelegram(t *Telegram, ctx context.Context, message string) error {
+	fn, _ := telegramSend.Load().(func(*Telegram, context.Context, string) error)
+	if fn == nil {
+		return t.Send(ctx, message)
+	}
+	return fn(t, ctx, message)
+}
+
+// swapTelegramSend atomically replaces the current send implementation and
+// returns the previous one (test teardown restores it).
+func swapTelegramSend(fn func(*Telegram, context.Context, string) error) func(*Telegram, context.Context, string) error {
+	prev, _ := telegramSend.Load().(func(*Telegram, context.Context, string) error)
+	telegramSend.Store(fn)
+	return prev
 }
 
 func (t *Telegram) Send(ctx context.Context, message string) error {
@@ -161,12 +193,25 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 
 	// Check if user is authorized
 	if a.cfg.AuthorizedUserID > 0 && userID != a.cfg.AuthorizedUserID {
-		_ = a.telegram.Send(ctx, "Access denied. Only authorized users can control this bot.")
+		_ = sendTelegram(a.telegram, ctx, "Access denied. Only authorized users can control this bot.")
 		return
 	}
 
 	cmd := strings.SplitN(parts[0], "@", 2)[0]
 	rest := strings.TrimSpace(strings.TrimPrefix(text, parts[0]))
+
+	// Multi-project fail-close (issue #22): registry-level commands belong to
+	// the Supervisor, not to one runner. A runner reached directly with them
+	// (a future call path, or a test harness) refuses instead of guessing a
+	// scope; the normal Supervisor route intercepts them before delegation.
+	if a.multiMode && (cmd == "/projects" || cmd == "/select" ||
+		(cmd == "/status" && rest == "all") ||
+		(cmd == "/pause" && rest == "all") ||
+		(cmd == "/resume" && rest == "all")) {
+		a.notify("This command is registry-wide; run it from the supervisor — send it without a trailing project id.")
+		return
+	}
+
 	reply := func(s string) { a.notify(s) }
 	switch cmd {
 	case "/begin", "/start":
@@ -185,7 +230,11 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Starting manual work on repo=%s, milestone=%s. The next issue(s) with label=%q will be processed.", repo, milestone, a.cfg.Label))
 	case "/help":
-		reply("Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue")
+		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
+		if a.multiMode {
+			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all."
+		}
+		reply(help)
 	case "/status":
 		reply(a.Status())
 	case "/models":
