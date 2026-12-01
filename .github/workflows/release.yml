@@ -493,10 +493,30 @@ jobs:
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
 
-      - name: Download all build artifacts + release notes
+      # Download only the artifacts this job consumes: the four build
+      # tarballs, release notes, image metadata. The image job's
+      # auto-generated GHA buildx cache artifact (<owner>~<repo>~<id>
+      # .dockerbuild) and image-trivy are excluded: the dockerbuild blob
+      # failed to download repeatedly (run 46647923943: "Artifact download
+      # failed after 5 retries") and an unfiltered download blocks the
+      # entire release publish on an artifact no step consumes.
+      - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: 'build-*'
+
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          name: release-notes
+
+      - name: Download image metadata
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          name: image-info
 
       - name: Verify checksums of every downloaded asset
         run: |
