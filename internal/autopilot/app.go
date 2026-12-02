@@ -48,6 +48,23 @@ type App struct {
 	// never keep re-targeting a runner outside the registry. atomic because
 	// the Supervisor may flip it while the runner is live.
 	beginAllowed atomic.Bool
+
+	// Coordination (issue #24). leaser is nil in standalone mode (the
+	// default): every fence/gate helper is a no-op and behavior is
+	// byte-identical to pre-#24. pollLeaseKey is the SHA-256-derived key of
+	// the bot token for the shared Telegram poll lease (the token itself is
+	// never stored); coordRenew bounds a non-holder's local wait between
+	// lease checks; pollLeaseLogged throttles the "waiting on another
+	// instance" daemon log (protected by mu). stageCancel is the cancel of
+	// the CURRENT in-flight stage context: the lease monitor cancels exactly
+	// that stage on confirmed lease loss, and each step run registers a
+	// fresh context so a fenced cancellation never poisons the next run.
+	leaser          *Leaser
+	pollLeaseKey    string
+	coordRenew      time.Duration
+	pollLeaseLogged time.Time
+	stageCancelMu   sync.Mutex
+	stageCancel     context.CancelFunc
 }
 
 func NewApp(cfg Config, botToken string) (*App, error) {
@@ -71,7 +88,10 @@ func NewApp(cfg Config, botToken string) (*App, error) {
 	}
 	if err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lockFile.Close()
-		return nil, fmt.Errorf("another supervisor may already be using %s: %w", cfg.StateDir, err)
+		if cfg.Coordination.Enabled() {
+			return nil, fmt.Errorf("unsafe concurrent control: another instance holds the state lock for %s — only one runner may run per project state dir (distributed coordination coordinates separate instances, never two runners on the same state dir): %w", cfg.StateDir, err)
+		}
+		return nil, fmt.Errorf("unsafe concurrent control: another instance holds the state lock for %s and no coordination backend is configured — standalone mode permits exactly one instance per bot token (enable coordination.mode: distributed with a shared store to coordinate multiple hosts): %w", cfg.StateDir, err)
 	}
 	statePath := filepath.Join(cfg.StateDir, "state.json")
 	s, err := LoadState(statePath, cfg)
@@ -101,6 +121,27 @@ func NewApp(cfg Config, botToken string) (*App, error) {
 	a.pollTelegram = true
 	// pool is nil here: a standalone legacy App is feature-off (issue #20). The
 	// Supervisor assigns the shared pool to every runner after construction.
+	// Coordination (issue #24): distributed mode is explicit opt-in. The store
+	// must be flockable at startup (fail closed — never a silent standalone
+	// fallback); the instance identity is durable 0600 metadata, never a token.
+	if cfg.Coordination.Enabled() {
+		store, err := openCoordinationStore(cfg.Coordination.Store.Path)
+		if err != nil {
+			_ = lockFile.Close()
+			return nil, err
+		}
+		idPath := cfg.Coordination.IdentityFile
+		if idPath == "" {
+			idPath = filepath.Join(cfg.StateDir, "instance.json")
+		}
+		id, err := loadOrCreateIdentity(idPath)
+		if err != nil {
+			_ = lockFile.Close()
+			return nil, err
+		}
+		a.leaser = newLeaser(store, id, cfg.Coordination.leaseTTL())
+		a.coordRenew = cfg.Coordination.renewInterval()
+	}
 	if botToken != "" {
 		a.telegram = NewTelegram(botToken, cfg.TelegramChatID)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -110,11 +151,25 @@ func NewApp(cfg Config, botToken string) (*App, error) {
 			a.Close()
 			return nil, fmt.Errorf("Telegram authentication failed: %w", err)
 		}
+		// The poll lease key is derived from the token hash (issue #24 AC-1):
+		// two instances with the same token converge on the same key, and the
+		// token itself is never stored in coordination state.
+		if a.leaser != nil {
+			a.pollLeaseKey = TelegramResourceKey(botToken)
+		}
 	}
 	return a, nil
 }
 
 func (a *App) Close() error {
+	// Coordination (issue #24): drop every held lease on a clean shutdown so
+	// the shared store frees immediately; the release is bounded so a dead
+	// store never hangs a closing runner.
+	if a.leaser != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		a.leaser.ReleaseAll(ctx)
+		cancel()
+	}
 	if a.lockFile == nil {
 		return nil
 	}
@@ -289,6 +344,11 @@ func (a *App) Status() string {
 	status := header + fmt.Sprintf("Issue #%d: %s\nPhase: %s\nMerge policy: %s\nPaused: %t\nPR: #%d\nRetries: %d\nModels: investigate=%s, plan=%s, verify=%s, implement=%s, review=%s, chat=%s, triage=%s",
 		s.Issue.Number, s.Issue.Title, s.Phase, s.MergePolicy, s.Paused, s.PRNumber, s.Attempts[s.Phase], a.modelFor(s, "investigate").ID,
 		a.modelFor(s, "plan").ID, a.modelFor(s, "verify").ID, a.modelFor(s, "implement").ID, a.modelFor(s, "review").ID, a.chatModel(s), a.modelFor(s, "triage").ID)
+	// Coordination section (issue #24, AC-1/AC-5): instance identity and lease
+	// state. Empty in standalone mode (byte-identical /status).
+	if section := a.coordinationStatusLine(s); section != "" {
+		status += "\n" + section
+	}
 	// Backends section (issue #21, AC-6): show per-role backend/endpoint and
 	// configured fallback. Legacy configs with only default endpoints render
 	// byte-identical to today (no Backends line when nothing is configured).
@@ -391,6 +451,17 @@ func (a *App) Work(ctx context.Context, once bool) error {
 	} else {
 		a.notify("Pi Autopilot started. No repository configured; waiting for /begin <repo> [milestone] command.")
 	}
+	// Coordination (issue #24): each step run gets its own cancellable stage
+	// context (a lost lease cancels exactly the in-flight Pi session) and the
+	// lease monitor renews the held issue lease on the coordinator's renew
+	// interval — the monitor runs on the WORK context (never the stage
+	// context it cancels) so it survives a fence and keeps renewing after a
+	// /retry re-acquires the lease.
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+	if a.leaser != nil {
+		go a.leaseMonitor(workCtx)
+	}
 	var initialIssue int
 	for ctx.Err() == nil {
 		s := a.snapshot()
@@ -457,6 +528,28 @@ func (a *App) Work(ctx context.Context, once bool) error {
 		if initialIssue == 0 {
 			initialIssue = s.Issue.Number
 		}
+		// Coordination gate (issue #24 AC-2): a distributed runner processes
+		// its active issue only while holding the issue lease. A foreign-held
+		// lease fences the runner (operator /retry after ownership resolves);
+		// a store error waits without touching state (fail closed: no work,
+		// no mutation, no silent standalone degradation).
+		if a.leaser != nil && s.Issue.Number != 0 {
+			repo := s.Repo
+			if repo == "" {
+				repo = a.cfg.Repo
+			}
+			key := IssueResourceKey(repo, s.Issue.Number)
+			if _, err := a.ensureLease(ctx, key); err != nil {
+				var held *LeaseHeldError
+				if errors.As(err, &held) {
+					a.blockFenced(s.Phase, fmt.Sprintf("issue #%d lease held by %s (until %s)", s.Issue.Number, held.Owner, held.Expires.UTC().Format(time.RFC3339)))
+				} else if ctx.Err() == nil {
+					log.Printf("coordination: lease %s acquire failed, waiting: %v", key, err)
+					_ = wait(ctx, 5*time.Second)
+				}
+				continue
+			}
+		}
 		a.checkout = filepath.Join(a.cfg.StateDir, "worktrees", fmt.Sprintf("issue-%d", s.Issue.Number))
 		if advanced, err := a.reconcileHandoff(s); err != nil {
 			return err
@@ -475,10 +568,17 @@ func (a *App) Work(ctx context.Context, once bool) error {
 			_ = wait(ctx, 10*time.Second)
 			continue
 		}
-		if err := a.step(ctx, s); err != nil {
+		if err := a.step(a.newStageCtx(workCtx), s); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			// The recovery waiters (stage retry, outage probe) run on the
+			// process context, not the cancellable stage context: a lease loss
+			// cancels the in-flight stage (step above) but must not kill the
+			// runner — the fenced blocked state is resumed via /retry. A
+			// fenced cancellation is stale (the phase is already "blocked"),
+			// so staleStep in handleStepFailure ignores it — no retry counter
+			// is burned by the fence itself.
 			if err := a.handleStepFailure(ctx, s, s.Phase, err); err != nil {
 				return err
 			}
@@ -500,6 +600,262 @@ func wait(ctx context.Context, duration time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+// --- Cross-instance coordination gates (issue #24) ---------------------------
+
+// newStageCtx creates the cancellable context for one step run and registers
+// its cancel as the CURRENT stage cancel (issue #24): the lease monitor
+// cancels exactly the in-flight stage on confirmed lease loss, and each step
+// run gets a fresh context so a fenced cancellation never poisons the next
+// run (the Work loop resumes via /retry with a live stage context).
+func (a *App) newStageCtx(parent context.Context) context.Context {
+	sc, cancel := context.WithCancel(parent)
+	a.stageCancelMu.Lock()
+	if prev := a.stageCancel; prev != nil {
+		prev()
+	}
+	a.stageCancel = cancel
+	a.stageCancelMu.Unlock()
+	return sc
+}
+
+// cancelCurrentStage cancels the in-flight stage (confirmed lease loss,
+// issue #24). No-op when no stage is registered.
+func (a *App) cancelCurrentStage() {
+	a.stageCancelMu.Lock()
+	cancel := a.stageCancel
+	a.stageCancel = nil
+	a.stageCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// ensureLease returns a verified fence for key: it renews the lease this
+// instance already holds, or acquires it when it holds no lease (e.g. after a
+// restart). Standalone (nil leaser) always succeeds with an empty fence.
+// A lease loss falls through to (re-)acquire: a retake on a genuinely
+// expired record is safe (no live owner), while a live foreign owner fails
+// the acquire with *LeaseHeldError.
+func (a *App) ensureLease(ctx context.Context, key string) (Fence, error) {
+	if a.leaser == nil {
+		return Fence{}, nil
+	}
+	if a.leaser.Hold(key) {
+		if fence, err := a.leaser.Refresh(ctx, key); err == nil {
+			return fence, nil
+		} else if errors.Is(err, ErrLeaseLost) {
+			// no longer held: fall through to (re-)acquire below
+		} else {
+			return Fence{}, err // store unreachable: fail closed
+		}
+	}
+	return a.leaser.Acquire(ctx, key)
+}
+
+// fenceGate (AC-3) re-verifies this instance's lease for the active issue
+// immediately before a GitHub-mutating operation (git push, pr create, pr
+// merge, workflow dispatch, ruleset rewrite, project item update). Standalone
+// is a no-op. A foreign-held or lost lease aborts BEFORE any gh/git-push
+// call; a store error aborts too — the fence must be verified, never assumed.
+// The error flows to the step; the normal retry/block logic applies and the
+// fence text is persisted as LastError.
+func (a *App) fenceGate(ctx context.Context) error {
+	if a.leaser == nil {
+		return nil
+	}
+	s := a.snapshot()
+	if s.Issue.Number == 0 {
+		return nil
+	}
+	repo := s.Repo
+	if repo == "" {
+		repo = a.cfg.Repo
+	}
+	key := IssueResourceKey(repo, s.Issue.Number)
+	if _, err := a.ensureLease(ctx, key); err != nil {
+		var held *LeaseHeldError
+		if errors.As(err, &held) {
+			return fmt.Errorf("fenced: issue #%d lease is held by another instance (owner %s, until %s); no GitHub mutations until ownership resolves", s.Issue.Number, held.Owner, held.Expires.UTC().Format(time.RFC3339))
+		}
+		if errors.Is(err, ErrLeaseLost) {
+			return fmt.Errorf("fenced: issue #%d lease lost (stale owner); no GitHub mutations until this instance reacquires it", s.Issue.Number)
+		}
+		return fmt.Errorf("fenced: issue #%d lease unverifiable (coordination store error); no GitHub mutations: %v", s.Issue.Number, err)
+	}
+	return nil
+}
+
+// blockFenced moves the runner into a blocked phase with a fenced reason
+// (AC-3/AC-5). It is used where the loss is detected OUTSIDE a step (the
+// work-loop gate and the lease monitor), so no in-flight step can overwrite
+// the blocked state afterwards. /retry is the operator's unblock: the gate
+// then re-attempts acquisition and clears the fence only on success.
+func (a *App) blockFenced(phase, reason string) {
+	_ = a.update(func(s *State) {
+		if s.Phase != "blocked" {
+			s.BlockedPhase = phase
+			s.Phase = "blocked"
+		}
+		s.LastError = "fenced: " + reason
+	})
+	a.notify(fmt.Sprintf("⛔ Fenced: %s\nThis instance no longer owns the lease; the runner is blocked and will perform no repository or GitHub work. Send /retry once ownership resolves.", reason))
+}
+
+// releaseIssueLease drops this instance's lease for one issue (best effort).
+// Standalone is a no-op. Callers: issue completion, /skip, and manual /begin
+// resets — a lease must never outlive the issue state that justified it.
+func (a *App) releaseIssueLease(repo string, number int) {
+	if a.leaser == nil || number == 0 {
+		return
+	}
+	if repo == "" {
+		repo = a.cfg.Repo
+	}
+	_ = a.leaser.Release(context.Background(), IssueResourceKey(repo, number))
+}
+
+// leaseMonitor renews this instance's held issue lease on the coordinator's
+// renew interval while a stage is in flight (the work loop spins between
+// stage starts, so during a long Pi session the monitor is the renewer). It
+// runs on the WORK context — never the stage context it cancels — and KEEPS
+// running after a fence: a /retry re-acquisition (work-loop gate) is renewed
+// again on the next tick, and a later loss fences again. On lease loss it
+// cancels the in-flight stage context BEFORE the blocked state lands (AC-3:
+// the stale owner stops mutating immediately) and fences the runner.
+// Transient store errors are logged without blocking: the local hold is
+// preserved and the publish gate still fails closed on the next mutation.
+func (a *App) leaseMonitor(ctx context.Context) {
+	tick := a.cfg.Coordination.renewInterval()
+	if tick <= 0 {
+		tick = 10 * time.Second
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s := a.snapshot()
+		if s.Phase == "blocked" || s.Paused {
+			continue // blocked: the /retry gate re-acquires; paused: the lease
+			// may expire (another instance may take it); on resume the gate
+			// notices the loss via ensureLease and fences if a foreign owner
+			// holds it — fail closed either way.
+		}
+		if s.Issue.Number == 0 {
+			continue
+		}
+		repo := s.Repo
+		if repo == "" {
+			repo = a.cfg.Repo
+		}
+		key := IssueResourceKey(repo, s.Issue.Number)
+		if !a.leaser.Hold(key) {
+			continue // the work-loop gate (re-)acquires
+		}
+		if _, err := a.leaser.Refresh(ctx, key); err != nil {
+			if errors.Is(err, ErrLeaseLost) {
+				a.cancelCurrentStage()
+				a.blockFenced(s.Phase, "lease lost (fenced): stale owner must not continue; in-flight stage cancelled")
+				// No return: keep monitoring (post-/retry renewals and later
+				// losses). The runner is blocked, so ticks skip until it
+				// unblocks.
+				continue
+			}
+			log.Printf("coordination: lease %s renew failed (store unreachable, holding): %v", key, err)
+		}
+	}
+}
+
+// pollLeaseOK (AC-1): standalone (no leaser or no token) always returns true
+// — byte-identical single-instance behavior. Distributed: acquire-or-renew
+// this instance's poll lease; false (with throttled logging) when another
+// instance owns it or the store is unreachable (fail closed: no getUpdates).
+func (a *App) pollLeaseOK(ctx context.Context) bool {
+	if a.leaser == nil || a.pollLeaseKey == "" {
+		return true
+	}
+	err := a.leaser.PollLease(ctx, a.pollLeaseKey)
+	if err == nil {
+		a.mu.Lock()
+		a.pollLeaseLogged = time.Time{}
+		a.mu.Unlock()
+		return true
+	}
+	var held *LeaseHeldError
+	a.mu.Lock()
+	stale := a.pollLeaseLogged.IsZero() || time.Since(a.pollLeaseLogged) > 30*time.Second
+	if stale {
+		a.pollLeaseLogged = time.Now()
+	}
+	a.mu.Unlock()
+	if stale {
+		if errors.As(err, &held) {
+			log.Printf("coordination: telegram poll lease owned by %s (until %s); this instance waits locally without calling getUpdates", held.Owner, held.Expires.UTC().Format(time.RFC3339))
+		} else {
+			log.Printf("coordination: telegram poll lease unavailable (failing closed, no getUpdates): %v", err)
+		}
+	}
+	return false
+}
+
+// coordWaitInterval bounds a non-holder's local wait between lease checks:
+// the coordinator's renew interval when set, else 5s.
+func (a *App) coordWaitInterval() time.Duration {
+	if a.coordRenew > 0 {
+		return a.coordRenew
+	}
+	return 5 * time.Second
+}
+
+// coordinationStatusLine returns the /status coordination section (issue
+// #24): the instance identity and the lease states. Empty in standalone mode
+// (byte-identical /status). It never contains a token: the Telegram lease
+// key is a SHA-256 hash prefix and owners are instance identities.
+func (a *App) coordinationStatusLine(s State) string {
+	if a.leaser == nil {
+		return ""
+	}
+	id := a.leaser.Identity()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Instance: %s (distributed)", id.ID)
+	if a.pollLeaseKey != "" {
+		if info, err := a.leaser.store.Peek(context.Background(), a.pollLeaseKey); err == nil {
+			switch {
+			case a.leaser.Hold(a.pollLeaseKey):
+				b.WriteString("; telegram poll: polling (lease held)")
+			case info.Held:
+				b.WriteString("; telegram poll: waiting (owned by " + info.Owner + ")")
+			default:
+				b.WriteString("; telegram poll: no active lease")
+			}
+		}
+	}
+	if s.Issue.Number != 0 {
+		repo := s.Repo
+		if repo == "" {
+			repo = a.cfg.Repo
+		}
+		key := IssueResourceKey(repo, s.Issue.Number)
+		gen := a.leaser.HoldGen(key)
+		if info, err := a.leaser.store.Peek(context.Background(), key); err == nil {
+			switch {
+			case gen != 0 && info.Held && info.Owner == id.ID:
+				b.WriteString(fmt.Sprintf("\nIssue lease: held (gen %d, expires %s)", gen, info.Expires.Format("15:04:05 MST")))
+			case info.Held:
+				b.WriteString(fmt.Sprintf("\nIssue lease: held by %s (gen %d, expires %s)", info.Owner, info.Gen, info.Expires.Format("15:04:05 MST")))
+			case gen != 0:
+				b.WriteString("\nIssue lease: expired (stale)")
+			default:
+				b.WriteString("\nIssue lease: none")
+			}
+		}
+	}
+	return b.String()
 }
 
 // stageError carries the remote pre-flight probe result alongside a stage

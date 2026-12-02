@@ -29,6 +29,7 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	}
 	lines = append(lines, "GitHub: authenticated")
 	_ = out
+	lines = append(lines, coordinationDoctor(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err
@@ -55,6 +56,35 @@ func DoctorBrief(ctx context.Context, cfg Config) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// coordinationDoctor renders the secret-free coordination diagnostics
+// (issue #24, AC-1/AC-5): mode, store reachability (probe only — never
+// creates the store, so a missing shared mount fails loudly instead of being
+// materialized on local disk), instance identity and lease timing. It never
+// prints a token: identities are host-derived metadata and lease keys are
+// SHA-256 hashes.
+func coordinationDoctor(cfg Config) []string {
+	c := cfg.Coordination
+	if !c.Enabled() {
+		return []string{"coordination: standalone (no cross-instance coordination)"}
+	}
+	lines := []string{
+		"coordination: distributed",
+		"coordination store: " + c.Store.Path,
+	}
+	if err := probeCoordinationStore(c.Store.Path); err != nil {
+		lines = append(lines, "WARNING: coordination store not usable: "+err.Error())
+	} else {
+		lines = append(lines, "coordination store: reachable (flock ok)")
+	}
+	lines = append(lines, fmt.Sprintf("coordination lease: ttl=%ds renew=%ds", c.LeaseTTLSeconds, c.RenewIntervalSeconds))
+	if id, err := LoadIdentityReadOnly(c.IdentityFile); err == nil {
+		lines = append(lines, "coordination instance: "+id.ID)
+	} else {
+		lines = append(lines, "coordination instance: not issued yet (created at first start)")
+	}
+	return lines
 }
 
 // ManagedDoctor validates the isolated Pi installation: it syncs the managed

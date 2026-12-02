@@ -379,6 +379,11 @@ func (a *App) ciFailureEvidence(ctx context.Context, s State, checks CheckSummar
 			if err := a.update(func(st *State) { st.CIReruns[id]++ }); err != nil {
 				return "", false, err
 			}
+			// Coordination fence (issue #24): a rerun dispatch is a GitHub
+			// mutation — verify the lease immediately before it.
+			if err := a.fenceGate(ctx); err != nil {
+				return strings.Join(reports, "\n"), false, fmt.Errorf("CI rerun %s refused (fenced): %w", id, err)
+			}
 			if _, err := a.gh(ctx, "run", "rerun", id, "--failed"); err != nil {
 				return strings.Join(reports, "\n"), false, fmt.Errorf("CI rerun %s denied: %w", id, err)
 			}
@@ -395,6 +400,12 @@ func (a *App) ciFailureEvidence(ctx context.Context, s State, checks CheckSummar
 
 func (a *App) setProjectInProgress(ctx context.Context, issue Issue) {
 	if a.cfg.ProjectNumber <= 0 || a.cfg.ProjectOwner == "" || a.cfg.ProjectInProgress == "" {
+		return
+	}
+	// Coordination fence (issue #24): project item edits are GitHub mutations.
+	if err := a.fenceGate(ctx); err != nil {
+		result := "Project update refused (fenced): " + truncate(err.Error(), 800)
+		_ = a.storeArtifact(issue.Number, "project-update.txt", result)
 		return
 	}
 	_, err := command(ctx, "", "gh", "project", "item-edit", strconv.Itoa(a.cfg.ProjectNumber),

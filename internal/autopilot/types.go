@@ -126,6 +126,12 @@ type Config struct {
 	// unreported required checks (one-shot workflow dispatch and one-shot
 	// ruleset rewrite, issue #42). Unset (nil) means enabled.
 	RequiredCheckAutoFix *bool `yaml:"required_check_auto_fix"`
+	// Coordination is the optional cross-instance coordination section
+	// (issue #24). Absent (zero value) = standalone: one host, one bot token,
+	// one process, byte-identical behavior to pre-#24, no cross-instance
+	// coordination. mode: distributed opts into lease coordination over a
+	// shared filesystem store.
+	Coordination CoordinationConfig `yaml:"coordination"`
 }
 
 // requiredCheckAutoFixEnabled reports whether issue #42 remediation (dispatch
@@ -416,6 +422,12 @@ func ReadConfig(path string) (Config, error) {
 	if cfg.ManualMilestone != "" && cfg.Milestone != "" {
 		return cfg, errors.New("cannot set both milestone and manual_milestone")
 	}
+	// Coordination (issue #24): mode enum, store path resolution (relative
+	// to the config file), TTL/renew margin, and the no-nesting rule against
+	// per-project state dirs. An absent section is standalone (no error).
+	if err := validateCoordination(&cfg, filepath.Dir(path)); err != nil {
+		return cfg, err
+	}
 	// Multi-project validation (issue #18): schema version, duplicate ids,
 	// duplicate repos, state dir safety, backend references, workers policy.
 	if err := validateProjects(cfg); err != nil {
@@ -520,6 +532,14 @@ func (c Config) ExpandEnvironmentVariables() Config {
 		}
 		cfg.Projects[i] = p
 	}
+
+	// Expand coordination paths (issue #24)
+	coord := cfg.Coordination
+	coord.Store.Path = expandEnv(coord.Store.Path)
+	coord.IdentityFile = expandEnv(coord.IdentityFile)
+	coord.LeaseTTLSeconds = parseEnvInt(fmt.Sprintf("%d", coord.LeaseTTLSeconds), coord.LeaseTTLSeconds)
+	coord.RenewIntervalSeconds = parseEnvInt(fmt.Sprintf("%d", coord.RenewIntervalSeconds), coord.RenewIntervalSeconds)
+	cfg.Coordination = coord
 
 	// Expand inference backends (issue #18)
 	for i, b := range cfg.Inference.Backends {

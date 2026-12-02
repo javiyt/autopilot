@@ -470,6 +470,20 @@ func main() {
 		}
 		fmt.Printf("Project: %s\nRepository: %s\nIssue: #%d %s\nStage: %s\nPaused: %t\nError: %s\nUpdated: %s\n",
 			projectID, cfg.Repo, state.Issue.Number, state.Issue.Title, state.Phase, state.Paused, state.LastError, state.UpdatedAt.Format(time.RFC3339))
+		// Coordination section (issue #24, AC-1/AC-5): secret-free instance and
+		// store state for distributed configs; absent (byte-identical) in
+		// standalone mode.
+		if cfg.Coordination.Enabled() {
+			line := "Coordination: distributed, store: " + cfg.Coordination.Store.Path
+			idFile := cfg.Coordination.IdentityFile
+			if idFile == "" {
+				idFile = filepath.Join(cfg.StateDir, "instance.json")
+			}
+			if id, err := autopilot.LoadIdentityReadOnly(idFile); err == nil {
+				line += ", instance " + id.ID
+			}
+			fmt.Println(line)
+		}
 	case "doctor":
 		if token == "" {
 			fmt.Println("WARNING: Telegram token is not set; interactive Telegram control is disabled.")

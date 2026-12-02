@@ -240,6 +240,13 @@ func branchFor(number int) string { return "autopilot/issue-" + strconv.Itoa(num
 var gitServiceIdentity = []string{"-c", "user.name=pi-autopilot", "-c", "user.email=pi-autopilot@localhost"}
 
 func (a *App) publish(ctx context.Context, s State, issue Issue) (int, error) {
+	// Coordination fence (issue #24 AC-3): publish commits, pushes and
+	// creates/edits the PR — every one is a GitHub mutation. The lease must be
+	// verified IMMEDIATELY before them; a stale owner aborts before touching
+	// GitHub.
+	if err := a.fenceGate(ctx); err != nil {
+		return 0, err
+	}
 	branch := branchFor(issue.Number)
 	existingPR, err := a.prForBranch(ctx, branch)
 	if err != nil {
@@ -427,6 +434,11 @@ func (a *App) prState(ctx context.Context, pr int) (string, error) {
 func (a *App) merge(ctx context.Context, pr int) error {
 	if a.snapshot().MergePolicy != "auto" {
 		return errors.New("merge_policy=manual forbids merge")
+	}
+	// Coordination fence (issue #24 AC-3): merge is the highest-impact GitHub
+	// mutation — the lease is re-verified immediately before it.
+	if err := a.fenceGate(ctx); err != nil {
+		return err
 	}
 	_, err := a.gh(ctx, "pr", "merge", strconv.Itoa(pr), "--squash")
 	return err
