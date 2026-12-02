@@ -181,15 +181,15 @@ func mergeRegistry(base Config, entries []RegistryEntry) Config {
 // projectFromEntry materializes a Project from a runtime-added durable entry.
 func projectFromEntry(e RegistryEntry) Project {
 	return Project{
-		ID:                 e.ID,
-		Repo:               e.Repo,
-		Milestone:          e.Milestone,
-		Label:              e.Label,
-		Priority:           e.Priority,
-		StateDir:           e.StateDir,
-		CheckCommands:      e.CheckCommands,
-		AutoMerge:          e.AutoMerge,
-		Models:             e.Models,
+		ID:                   e.ID,
+		Repo:                 e.Repo,
+		Milestone:            e.Milestone,
+		Label:                e.Label,
+		Priority:             e.Priority,
+		StateDir:             e.StateDir,
+		CheckCommands:        e.CheckCommands,
+		AutoMerge:            e.AutoMerge,
+		Models:               e.Models,
 		MaxInferenceSessions: e.MaxInferenceSessions,
 	}
 }
@@ -830,7 +830,7 @@ func AcquireRegistryLock(cfg Config) (*os.File, error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("another supervisor may already be using %s: %w", cfg.StateDir, err)
+		return nil, fmt.Errorf("unsafe concurrent control: another supervisor instance holds the registry lock for %s and no coordination backend is configured — standalone mode permits exactly one instance per bot token (enable coordination.mode: distributed with a shared store to coordinate multiple hosts): %w", cfg.StateDir, err)
 	}
 	return f, nil
 }

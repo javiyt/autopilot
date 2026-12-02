@@ -1000,7 +1000,13 @@ func (a *App) satisfyRemoteBlocked(ctx context.Context, issueNumber int, report 
 		return false
 	}
 	// Dispatch + poll the configured same-repo workflow pinned to the exact
-	// commit, under the configured/default bound.
+	// commit, under the configured/default bound. Coordination fence (issue
+	// #24): the dispatch is a GitHub mutation — verify the lease immediately
+	// before it.
+	if err := a.fenceGate(ctx); err != nil {
+		fmt.Fprintf(report, "\nRemote checks: REFUSED (fenced) — lease unverifiable: %v\n", err)
+		return false
+	}
 	out := RunRemoteChecks(ctx, a.checkout, rc, headSHA, defaultRemoteChecker())
 	logName := fmt.Sprintf("checks/remote-%s.log", time.Now().UTC().Format("20060102T150405.000000000"))
 	evidence := fmt.Sprintf("remote_checks: %s\nworkflow: %s\ncommit: %s\nrun id: %s\nheadSha (remote): %s\noutcome: %s\ndetail: %s\n", map[bool]string{true: "SATISFIED", false: "BLOCKED"}[out.Satisfied], rc.Workflow, headSHA, out.RunID, out.HeadSHA, out.Cause, out.Detail)
@@ -1023,6 +1029,15 @@ func (a *App) satisfyRemoteBlocked(ctx context.Context, issueNumber int, report 
 func (a *App) complete(issue Issue) error {
 	if err := a.recordIssue("completed.json", issue.Number); err != nil {
 		return err
+	}
+	// Coordination (issue #24): the completed issue's lease must not outlive
+	// the delivery — release it before the state reset clears the issue.
+	if cur := a.snapshot(); cur.Issue.Number != 0 {
+		repo := cur.Repo
+		if repo == "" {
+			repo = a.cfg.Repo
+		}
+		a.releaseIssueLease(repo, cur.Issue.Number)
 	}
 	summary := a.cleanupIssue(issue.Number)
 	result := "merged"

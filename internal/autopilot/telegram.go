@@ -30,12 +30,16 @@ func NewTelegram(token string, chatID int64) *Telegram {
 
 func (t *Telegram) Redact(s string) string { return strings.ReplaceAll(s, t.token, "[token hidden]") }
 
+// telegramAPIBase is the default Telegram Bot API root. It is a package-level
+// seam (like telegramSend) so tests can point Poll at a local fake API.
+var telegramAPIBase = "https://api.telegram.org"
+
 func (t *Telegram) request(ctx context.Context, method string, payload any, dest any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	url := "https://api.telegram.org/bot" + t.token + "/" + method
+	url := telegramAPIBase + "/bot" + t.token + "/" + method
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("telegram request: %s", t.Redact(err.Error()))
@@ -134,6 +138,19 @@ type telegramUpdate struct {
 
 func (t *Telegram) Poll(ctx context.Context, app *App) {
 	for ctx.Err() == nil {
+		// Coordination (issue #24 AC-1): only the lease holder may call
+		// getUpdates for this bot token. A non-holder — or a store that is
+		// unreachable (fail closed) — waits locally with bounded cadence and
+		// NEVER polls: two pollers on one token would consume each other's
+		// updates and double-process them.
+		if !app.pollLeaseOK(ctx) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(app.coordWaitInterval()):
+			}
+			continue
+		}
 		offset := app.snapshot().TelegramOffset
 		pollCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var updates []telegramUpdate
@@ -349,6 +366,9 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			reply(err.Error())
 			return
 		}
+		// Coordination (issue #24): the skipped issue's lease must not outlive
+		// its state reset; the next eligible issue re-acquires via the gate.
+		a.releaseIssueLease(s.Repo, s.Issue.Number)
 		if err := a.update(func(s *State) {
 			roleModels, offset := s.RoleModels, s.TelegramOffset
 			// Like complete(), the triage baseline outlives the skipped issue.

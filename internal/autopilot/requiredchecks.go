@@ -711,6 +711,13 @@ func (a *App) remediateUnreportedRequiredChecks(ctx context.Context, s State, p 
 	if s.PRNumber <= 0 || p.HeadRefOid == "" || p.BaseRefName == "" {
 		return remediationNone, "", nil
 	}
+	// Coordination fence (issue #24 AC-3): remediation can dispatch workflows
+	// and rewrite the base-branch ruleset — both GitHub mutations. The lease
+	// is re-verified immediately before any of them; a stale owner aborts
+	// here, before the first gh mutation call.
+	if err := a.fenceGate(ctx); err != nil {
+		return remediationBlock, "", err
+	}
 	required, err := a.requiredCheckContextsForBase(ctx, p.BaseRefName)
 	if err != nil {
 		log.Printf("required-check detection: ruleset lookup failed: %v", err)

@@ -31,6 +31,12 @@ type Handoff struct {
 	Provider string `json:"provider,omitempty"`
 	Backend  string `json:"backend,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
+	// FenceGen is the coordination lease generation this instance held for
+	// the issue when the phase completed (issue #24, AC-3): post-incident
+	// audit shows which generation published/merged what; a stale owner's
+	// receipt carries a superseded generation. omitempty: legacy receipts
+	// (standalone mode) stay byte-identical.
+	FenceGen uint64 `json:"fence_gen,omitempty"`
 }
 
 func (a *App) latestHandoff(issueNumber int) (Handoff, error) {
@@ -87,6 +93,15 @@ func (a *App) recordHandoff(ctx context.Context, s State, from, next, report str
 		IssueNumber: s.Issue.Number, RunID: s.RunID, MergePolicy: s.MergePolicy, FromPhase: from, ToPhase: next, Model: model,
 		ReportFile: reportName, StatusFile: statusName, CompletedAt: time.Now().UTC(),
 		Provider: routing.Provider, Backend: routing.BackendName, Endpoint: routing.EndpointHost,
+	}
+	// Record the fence generation held at handoff time (issue #24, AC-3):
+	// zero in standalone mode (field omitted, byte-identical receipt).
+	if a.leaser != nil {
+		repo := s.Repo
+		if repo == "" {
+			repo = a.cfg.Repo
+		}
+		handoff.FenceGen = a.leaser.HoldGen(IssueResourceKey(repo, s.Issue.Number))
 	}
 	// Historical handoffs help diagnose past corrections; the latest handoff
 	// is read by the next session. The state transition happens only after it.

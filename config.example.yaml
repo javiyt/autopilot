@@ -446,3 +446,40 @@ telegram_chat_id: 0
 #   max_parallel: 1  # >= 1; bounds concurrent project runners under the Supervisor (issue #19); 0 = default 1
 #   max_inference: 0 # >= 0, default 0 = unlimited; GLOBAL cap on concurrent Pi sessions across ALL backends (issue #20)
 #   max_local_jobs: 0 # >= 0, default 0 = unlimited; registry-wide cap on concurrent local check processes (issue #20)
+#
+# ======================= MULTI-INSTANCE COORDINATION (issue #24) =======================
+#
+# ABSENT (below) = standalone mode, the explicit safe default: one host, one
+# bot token, one process, byte-identical behavior. The documented rule is ONE
+# central Autopilot gateway per bot token, or DISTINCT bot tokens per
+# independent instance — local file locks (supervisor.lock) do NOT coordinate
+# independent machines; a second host with its own state dir never sees them.
+#
+# Distributed coordination is EXPLICIT OPT-IN. Two (or more) hosts then
+# coordinate leases over a SHARED POSIX filesystem store (NFS or a mounted
+# share both hosts can flock on): exactly one instance polls getUpdates per
+# bot token (AC-1), one instance processes a given repository/issue (AC-2),
+# and a stale owner is fenced before any GitHub mutation (AC-3). Startup is
+# fail-closed: a store that cannot be created/flocked aborts startup — there
+# is never a silent standalone fallback (that would be double-polling).
+#
+# # WARNING: store.path MUST be a shared mount visible to EVERY instance. A
+# # local-only path silently defeats coordination (each host flocks its own
+# # copy): doctor probes writability but cannot detect a non-shared mount.
+# # Never point it inside a per-project state dir (a /remove purge must not
+# # delete live leases) and never put secrets there: lease records carry
+# # instance identities and hash-derived keys only — never the bot token.
+#
+# coordination:
+#   mode: distributed               # the only value; absent section = standalone
+#   store:
+#     type: fs                      # the only supported backend
+#     path: /mnt/shared/autopilot-coordination
+#   lease_ttl_seconds: 30           # default 30; must be >= 3x renew_interval
+#   renew_interval_seconds: 10      # default 10 (holder renews well before expiry)
+#   identity_file: ./autopilot-state/instance.json  # HOST-LOCAL, 0600 metadata only (never a token)
+#
+# Operator visibility: /projects and /status show the instance identity and
+# lease state (held (gen N) / none / held-by <owner>) in distributed mode;
+# doctor reports store reachability (probe-only) and the issued identity.
+# Full semantics, recovery runbook and rollback: docs/multi-instance.md.

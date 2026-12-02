@@ -37,15 +37,15 @@ type SupervisorState struct {
 // Supervisor's mu.
 type runnerHandle struct {
 	app     *App
-	started bool             // Work goroutine launched
+	started bool // Work goroutine launched
 	cancel  context.CancelFunc
-	done    chan struct{}    // closed when the Work goroutine returns
+	done    chan struct{} // closed when the Work goroutine returns
 }
 
 type Supervisor struct {
-	cfg         Config         // base (registry) config
-	runners     []*App         // one per live project, stable order
-	runnerIDs   map[string]int // project id -> index into runners
+	cfg       Config         // base (registry) config
+	runners   []*App         // one per live project, stable order
+	runnerIDs map[string]int // project id -> index into runners
 	// runnerHandles maps project id -> runner lifecycle (issue #23). The live
 	// set changes at runtime (add/start/stop/remove), so every reader snapshots
 	// under mu; launch/drain are serialized by launchMu.
@@ -87,6 +87,14 @@ type Supervisor struct {
 	// drainTimeout bounds how long DrainProject waits for a runner's Work to
 	// return after its context is cancelled (issue #23).
 	drainTimeout time.Duration
+	// Coordination (issue #24): the supervisor-level leaser guards the SHARED
+	// Telegram poll loop (the runners' own leasers guard issue leases via
+	// NewApp). pollLeaseKey is the SHA-256-derived token key (never the token
+	// itself); pollLeaseLogged (under mu) throttles the wait log.
+	leaser          *Leaser
+	pollLeaseKey    string
+	coordRenew      time.Duration
+	pollLeaseLogged time.Time
 }
 
 // NewSupervisor resolves the enabled projects of a multi-project config,
@@ -117,7 +125,7 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lockFile.Close()
-		return nil, fmt.Errorf("another supervisor may already be using %s: %w", cfg.StateDir, err)
+		return nil, fmt.Errorf("unsafe concurrent control: another supervisor instance holds the registry lock for %s — only one supervisor may run per registry root (for separate hosts, enable coordination.mode: distributed with a shared store): %w", cfg.StateDir, err)
 	}
 
 	// Legacy layout migration (AC-4): move a pre-#18 root state tree into the
@@ -172,6 +180,33 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 	// config. It is shared by every runner so a named backend's capacity is
 	// enforced across projects that resolve to the same PiProviderKey.
 	s.pool = NewBackendPool(BuildPoolSpec(cfg))
+	// Coordination (issue #24): distributed mode is explicit opt-in and fails
+	// closed at startup — a store that cannot be flocked is a fatal error,
+	// never a silent standalone fallback. The identity is durable 0600
+	// metadata under the GLOBAL state dir (never per-project: a /remove purge
+	// must not fork instance identities); the poll lease key is the token's
+	// SHA-256 prefix — the token itself is never stored.
+	if cfg.Coordination.Enabled() {
+		store, err := openCoordinationStore(cfg.Coordination.Store.Path)
+		if err != nil {
+			lockFile.Close()
+			return nil, err
+		}
+		idPath := cfg.Coordination.IdentityFile
+		if idPath == "" {
+			idPath = filepath.Join(cfg.StateDir, "instance.json")
+		}
+		id, err := loadOrCreateIdentity(idPath)
+		if err != nil {
+			lockFile.Close()
+			return nil, err
+		}
+		s.leaser = newLeaser(store, id, cfg.Coordination.leaseTTL())
+		s.coordRenew = cfg.Coordination.renewInterval()
+		if botToken != "" {
+			s.pollLeaseKey = TelegramResourceKey(botToken)
+		}
+	}
 	registry.setRunner(s) // wire the live-runner seam (Supervisor implements RegistryRunner)
 	for _, id := range active {
 		if err := s.launchProject(id); err != nil {
@@ -196,8 +231,15 @@ func (s *Supervisor) closeRunners() {
 	}
 }
 
-// Close releases the registry lock and every runner.
+// Close releases the coordination leases, the registry lock and every runner.
 func (s *Supervisor) Close() error {
+	// Coordination (issue #24): a clean shutdown drops the shared poll lease
+	// so the store frees immediately (bounded: a dead store never hangs Close).
+	if s.leaser != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s.leaser.ReleaseAll(ctx)
+		cancel()
+	}
 	var first error
 	s.mu.Lock()
 	runners := s.runners
@@ -316,6 +358,13 @@ func (s *Supervisor) cancelAllRunners() {
 // per-project lock, state restore) — identical to the pre-#23 startup
 // sequence. Tests inject s.newApp to bypass the external binaries.
 func (s *Supervisor) buildRunner(eff Config) (*App, error) {
+	// Coordination (issue #24): the runner's instance identity defaults to
+	// the GLOBAL state dir (not the project state dir): a /remove purge of
+	// one project must not fork or delete the instance identity that other
+	// projects' leases reference.
+	if eff.Coordination.Enabled() && eff.Coordination.IdentityFile == "" {
+		eff.Coordination.IdentityFile = filepath.Join(s.cfg.StateDir, "instance.json")
+	}
 	if s.newApp != nil {
 		return s.newApp(eff)
 	}
@@ -710,6 +759,20 @@ func (s *Supervisor) confirmRemove(userID int64, id string) {
 func (s *Supervisor) poll(ctx context.Context) {
 	offset := s.loadOffset()
 	for ctx.Err() == nil {
+		// Coordination gate (issue #24 AC-1): only the poll-lease holder may
+		// call getUpdates for this bot token. A non-holder — or an unreachable
+		// store (fail closed) — waits locally with bounded cadence and NEVER
+		// polls: two pollers on one token consume each other's updates.
+		if s.leaser != nil && s.pollLeaseKey != "" {
+			if err := s.leaser.PollLease(ctx, s.pollLeaseKey); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.logPollLease(err)
+				_ = wait(ctx, s.coordWaitInterval())
+				continue
+			}
+		}
 		pollCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var updates []telegramUpdate
 		err := s.telegram.request(pollCtx, "getUpdates", map[string]any{
@@ -1127,7 +1190,50 @@ func (s *Supervisor) projectOverview(r *App) string {
 	if st.LastError != "" {
 		line += ": " + truncate(st.LastError, 200)
 	}
+	// Coordination (issue #24, AC-1 display): the instance identity and the
+	// active issue's lease state. Appended only in distributed mode —
+	// standalone /projects output stays byte-identical. It never contains a
+	// token: owners are instance identities.
+	if suffix := coordinationOverviewSuffix(r, st); suffix != "" {
+		line += suffix
+	}
 	return line + "\n"
+}
+
+// coordinationOverviewSuffix renders the /projects coordination tail
+// (issue #24): " | instance: <id>" and " | lease: held(gen) | none | held-by
+// <owner>" for the runner's active issue lease. Empty in standalone mode
+// (nil leaser) or when no issue is active.
+func coordinationOverviewSuffix(r *App, st State) string {
+	if r.leaser == nil {
+		return ""
+	}
+	suffix := " | instance: " + r.leaser.Identity().ID
+	if st.Issue.Number == 0 {
+		return suffix
+	}
+	repo := st.Repo
+	if repo == "" {
+		repo = r.cfg.Repo
+	}
+	key := IssueResourceKey(repo, st.Issue.Number)
+	info, err := r.leaser.store.Peek(context.Background(), key)
+	if err != nil {
+		suffix += " | lease: store unreachable"
+		return suffix
+	}
+	gen := r.leaser.HoldGen(key)
+	switch {
+	case gen != 0 && info.Held && info.Owner == r.leaser.Identity().ID:
+		suffix += fmt.Sprintf(" | lease: held (gen %d)", gen)
+	case info.Held:
+		suffix += " | lease: held-by " + info.Owner
+	case gen != 0:
+		suffix += " | lease: expired (stale)"
+	default:
+		suffix += " | lease: none"
+	}
+	return suffix
 }
 
 // supervisorHelp is the multi-project /help text (issue #22): the registry
@@ -1217,6 +1323,12 @@ func (s *Supervisor) Status() string {
 	if len(runners) > 1 {
 		fmt.Fprintf(&b, "Registry: %d projects (%s)\n", len(runners), strings.Join(ids, ", "))
 	}
+	// Coordination section (issue #24, AC-1/AC-5): instance identity and the
+	// shared poll lease state. Empty in standalone mode (byte-identical).
+	if section := s.coordinationStatus(); section != "" {
+		b.WriteString(section)
+		b.WriteString("\n")
+	}
 	for _, r := range runners {
 		b.WriteString(r.Status())
 		b.WriteString("\n")
@@ -1235,6 +1347,62 @@ func (s *Supervisor) Status() string {
 		b.WriteString(section)
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// coordinationStatus renders the registry-level coordination section for
+// /status all (issue #24): the instance identity and the shared Telegram poll
+// lease state. Empty when coordination is off (byte-identical /status). It
+// never contains a token: the key is a SHA-256 prefix and owners are instance
+// identities.
+func (s *Supervisor) coordinationStatus() string {
+	if s.leaser == nil {
+		return ""
+	}
+	id := s.leaser.Identity()
+	line := "Coordination: distributed, instance " + id.ID
+	if s.pollLeaseKey != "" {
+		if info, err := s.leaser.store.Peek(context.Background(), s.pollLeaseKey); err == nil {
+			switch {
+			case s.leaser.Hold(s.pollLeaseKey):
+				line += "; telegram poll: polling (lease held)"
+			case info.Held:
+				line += "; telegram poll: waiting (owned by " + info.Owner + ")"
+			default:
+				line += "; telegram poll: no active lease"
+			}
+		}
+	}
+	return line
+}
+
+// logPollLease reports a failed poll-lease check, throttled to one line per
+// 30s (throttled on the supervisor's mu; pollLeaseLogged is only touched from
+// the poll goroutine, the only caller).
+func (s *Supervisor) logPollLease(err error) {
+	var held *LeaseHeldError
+	s.mu.Lock()
+	stale := s.pollLeaseLogged.IsZero() || time.Since(s.pollLeaseLogged) > 30*time.Second
+	if stale {
+		s.pollLeaseLogged = time.Now()
+	}
+	s.mu.Unlock()
+	if !stale {
+		return
+	}
+	if errors.As(err, &held) {
+		log.Printf("coordination: telegram poll lease owned by %s (until %s); this instance waits locally without calling getUpdates", held.Owner, held.Expires.UTC().Format(time.RFC3339))
+	} else {
+		log.Printf("coordination: telegram poll lease unavailable (failing closed, no getUpdates): %v", err)
+	}
+}
+
+// coordWaitInterval bounds a non-holder's local wait between lease checks:
+// the coordinator's renew interval when set, else 5s.
+func (s *Supervisor) coordWaitInterval() time.Duration {
+	if s.coordRenew > 0 {
+		return s.coordRenew
+	}
+	return 5 * time.Second
 }
 
 // ids returns the live runner project ids in stable order (issue #23: the
