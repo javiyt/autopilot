@@ -31,31 +31,62 @@ type SupervisorState struct {
 //
 // Legacy single-project configs never reach the Supervisor (main.go runs one
 // App directly), so AC-9 (byte-identical legacy behavior) holds by construction.
+// runnerHandle is the lifecycle record for one live project runner (issue
+// #23): constructed (and registered) before or during Work, started when Work
+// runs, drained (cancel + bounded wait) on stop/remove. Guarded by the
+// Supervisor's mu.
+type runnerHandle struct {
+	app     *App
+	started bool             // Work goroutine launched
+	cancel  context.CancelFunc
+	done    chan struct{}    // closed when the Work goroutine returns
+}
+
 type Supervisor struct {
 	cfg         Config         // base (registry) config
-	runners     []*App         // one per enabled project, stable order
+	runners     []*App         // one per live project, stable order
 	runnerIDs   map[string]int // project id -> index into runners
-	telegram    *Telegram
-	maxParallel int
+	// runnerHandles maps project id -> runner lifecycle (issue #23). The live
+	// set changes at runtime (add/start/stop/remove), so every reader snapshots
+	// under mu; launch/drain are serialized by launchMu.
+	runnerHandles map[string]*runnerHandle
+	launchMu      sync.Mutex // serializes launch/drain vs Work's initial sweep
+	workCtx       context.Context
+	workWG        *sync.WaitGroup // non-nil only while Work runs (under launchMu)
+	sem           chan struct{}   // worker slots (under launchMu)
+	runnerErrs    chan error      // fatal runner errors (under launchMu)
+	telegram      *Telegram
+	maxParallel   int
 	// pool is the single shared BackendPool (issue #20) that bounds concurrent
 	// Pi sessions per inference backend across ALL runners. It is built once
 	// from the registry config and assigned to every runner. A legacy/multi
 	// config with no capacity keys yields a fully permissive pool (legacy no-op).
 	pool      *BackendPool
-	mu        sync.Mutex
-	statePath string // <global>/supervisor.json
+	mu        sync.Mutex // guards runners, runnerIDs, runnerHandles
+	statePath string     // <global>/supervisor.json
 	lockFile  *os.File
 	// selectedMu guards selected: the session-scoped per-user default project
-	// cursor (issue #22, AC-2/AC-4). Maps Telegram userID -> index into
-	// runners. It is a UI convenience held in memory only: a restart reverts
-	// to the no-selection guard, which is the safe direction.
+	// cursor (issue #22, AC-2/AC-4). Maps Telegram userID -> project id (ids
+	// survive runtime runner removal; issue #23). It is a UI convenience held
+	// in memory only: a restart reverts to the no-selection guard, which is
+	// the safe direction.
 	selectedMu sync.Mutex
-	selected   map[int64]int
+	selected   map[int64]string
 	// pendingGlobalMu guards pendingGlobal: the in-flight registry-wide
-	// confirmation for /pause all (issue #22, AC-4). One pending action per
-	// user at a time, with a bounded TTL.
+	// confirmation (/pause all, issue #22, AC-4; /remove <id> purge, issue
+	// #23). One pending action at a time, with a bounded TTL.
 	pendingGlobalMu sync.Mutex
 	pendingGlobal   *pendingGlobalAction
+	// registry is the durable runtime overlay (issue #23): config.yaml stays
+	// the static source of truth; registry.json carries runtime lifecycle and
+	// runtime-added projects.
+	registry *Registry
+	// newApp is the runner construction seam (nil = production NewApp). Tests
+	// inject a fake so supervisor tests need no git/gh/pi on PATH.
+	newApp func(Config) (*App, error)
+	// drainTimeout bounds how long DrainProject waits for a runner's Work to
+	// return after its context is cancelled (issue #23).
+	drainTimeout time.Duration
 }
 
 // NewSupervisor resolves the enabled projects of a multi-project config,
@@ -63,6 +94,13 @@ type Supervisor struct {
 // one runner per enabled project (each with its own state dir, per-project
 // lock, managed Pi registry and state). It does not start work; call Work.
 func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
+	return newSupervisor(cfg, botToken, nil)
+}
+
+// newSupervisor is NewSupervisor with an injectable runner-construction seam
+// (issue #23 testability): newAppFn nil = production NewApp; tests inject a
+// fake so supervisor lifecycle tests need no git/gh/pi on PATH.
+func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, error)) (*Supervisor, error) {
 	if len(cfg.Projects) == 0 {
 		return nil, errors.New("supervisor requires a multi-project config (projects:)")
 	}
@@ -89,8 +127,18 @@ func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
 		return nil, err
 	}
 
-	enabled := enabledProjectIDs(cfg)
-	if len(enabled) == 0 {
+	// Durable runtime registry overlay (issue #23): config.yaml stays the
+	// static source of truth; <state_dir>/registry.json carries runtime
+	// lifecycle + runtime-added projects. Absent file => the effective view is
+	// exactly the static config and nothing is written yet (byte-identical to
+	// base HEAD until the operator mutates the registry).
+	registry, err := LoadRegistry(cfg, nil)
+	if err != nil {
+		lockFile.Close()
+		return nil, err
+	}
+	active := registry.ActiveIDs()
+	if len(active) == 0 && !registry.hasFile() {
 		lockFile.Close()
 		return nil, errors.New("no enabled projects in config")
 	}
@@ -108,53 +156,56 @@ func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
 	}
 
 	s := &Supervisor{
-		cfg:         cfg,
-		runnerIDs:   map[string]int{},
-		telegram:    telegram,
-		maxParallel: maxParallelOf(cfg),
-		lockFile:    lockFile,
-		statePath:   filepath.Join(cfg.StateDir, "supervisor.json"),
-		selected:    map[int64]int{},
+		cfg:           cfg,
+		runnerIDs:     map[string]int{},
+		runnerHandles: map[string]*runnerHandle{},
+		telegram:      telegram,
+		maxParallel:   maxParallelOf(cfg),
+		lockFile:      lockFile,
+		statePath:     filepath.Join(cfg.StateDir, "supervisor.json"),
+		selected:      map[int64]string{},
+		registry:      registry,
+		newApp:        newAppFn,
+		drainTimeout:  30 * time.Second,
 	}
 	// Build the single shared backend pool (issue #20) from the registry
 	// config. It is shared by every runner so a named backend's capacity is
 	// enforced across projects that resolve to the same PiProviderKey.
 	s.pool = NewBackendPool(BuildPoolSpec(cfg))
-	for i, id := range enabled {
-		eff, err := cfg.SelectProject(id)
-		if err != nil {
+	registry.setRunner(s) // wire the live-runner seam (Supervisor implements RegistryRunner)
+	for _, id := range active {
+		if err := s.launchProject(id); err != nil {
 			s.closeRunners()
 			s.Close()
 			return nil, fmt.Errorf("project %q: %w", id, err)
 		}
-		app, err := NewApp(eff, "") // no per-runner Telegram; the shared poller routes to it
-		if err != nil {
-			s.closeRunners()
-			s.Close()
-			return nil, fmt.Errorf("project %q: %w", id, err)
-		}
-		app.telegram = s.telegram // shared bot for notifications (no per-runner poll)
-		app.pollTelegram = false  // the Supervisor owns the single poll loop
-		app.multiMode = true      // /begin and repo switching are fail-close
-		app.pool = s.pool         // shared registry-wide backend pool (issue #20)
-		s.runners = append(s.runners, app)
-		s.runnerIDs[eff.SelectedProjectID] = i
 	}
 	return s, nil
 }
 
-// closeRunners closes any runners constructed so far (used on a failed NewSupervisor).
+// closeRunners closes and drops every runner (used on a failed NewSupervisor).
 func (s *Supervisor) closeRunners() {
-	for _, r := range s.runners {
+	s.mu.Lock()
+	runners := s.runners
+	s.runners = nil
+	s.runnerHandles = map[string]*runnerHandle{}
+	s.runnerIDs = map[string]int{}
+	s.mu.Unlock()
+	for _, r := range runners {
 		_ = r.Close()
 	}
-	s.runners = nil
 }
 
 // Close releases the registry lock and every runner.
 func (s *Supervisor) Close() error {
 	var first error
-	for _, r := range s.runners {
+	s.mu.Lock()
+	runners := s.runners
+	s.runners = nil
+	s.runnerHandles = map[string]*runnerHandle{}
+	s.runnerIDs = map[string]int{}
+	s.mu.Unlock()
+	for _, r := range runners {
 		if err := r.Close(); err != nil && first == nil {
 			first = err
 		}
@@ -175,30 +226,481 @@ func (s *Supervisor) Close() error {
 // failure is recorded in its own state and never blocks a sibling (AC-2). The
 // once flag is a single-runner concept (stop after the active issue merges) and
 // is a no-op for the multi-project supervisor, which runs until ctx is done.
+//
+// The live runner set is dynamic (issue #23): runners registered before Work
+// start here; runtime adds (launchProject) start into the same WaitGroup;
+// drains (drainProject) cancel a runner's own context — never the Work ctx —
+// so one project's stop never interrupts another.
 func (s *Supervisor) Work(ctx context.Context, _ bool) error {
+	s.launchMu.Lock()
+	s.workCtx = ctx
+	s.workWG = new(sync.WaitGroup)
+	s.sem = make(chan struct{}, s.maxParallel)
+	s.runnerErrs = make(chan error, 16)
+	s.mu.Lock()
+	for id, h := range s.runnerHandles {
+		if !h.started {
+			s.startRunnerLocked(id, h)
+		}
+	}
+	count := len(s.runners)
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+
 	if s.telegram != nil {
 		go s.poll(ctx)
 	}
-	s.notify(fmt.Sprintf("Pi Autopilot supervisor started with %d project(s): %s. Use /help for commands.", len(s.runners), strings.Join(s.ids(), ", ")))
-	var wg sync.WaitGroup
-	errs := make([]error, len(s.runners))
-	sem := make(chan struct{}, s.maxParallel)
-	for i, r := range s.runners {
-		wg.Add(1)
-		go func(i int, r *App) {
-			defer wg.Done()
-			sem <- struct{}{} // bound live runners to maxParallel
-			defer func() { <-sem }()
-			errs[i] = r.Work(ctx, false) // per-runner write to a distinct index: race-free
-		}(i, r)
+	if count > 0 {
+		s.notify(fmt.Sprintf("Pi Autopilot supervisor started with %d project(s): %s. Use /help for commands.", count, strings.Join(s.ids(), ", ")))
+	} else {
+		s.notify("Pi Autopilot supervisor started with no active projects. Use /add <alias> <owner/repo> to register one, or /start <project-id> to resume an archived project. Use /help for commands.")
 	}
-	wg.Wait()
-	for _, e := range errs {
-		if e != nil && !errors.Is(e, context.Canceled) {
-			return e
+
+	var fatal error
+	select {
+	case <-ctx.Done():
+	case fatal = <-s.runnerErrs:
+	}
+	if fatal != nil {
+		// A runner failed fatally: cancel the remaining runners (per-runner
+		// contexts, bounded), wait for them to drain, then report.
+		s.cancelAllRunners()
+		s.waitRunners()
+		s.releaseWorkState()
+		return fatal
+	}
+	s.cancelAllRunners()
+	s.waitRunners()
+	s.releaseWorkState()
+	return ctx.Err()
+}
+
+// releaseWorkState releases the shared Work state. It MUST run only after
+// waitRunners has returned: every runner goroutine captured its own
+// WaitGroup/sem/errs locally at launch, so no goroutine references these
+// fields once the Wait is done.
+func (s *Supervisor) releaseWorkState() {
+	s.launchMu.Lock()
+	s.workWG = nil
+	s.workCtx = nil
+	s.sem = nil
+	s.runnerErrs = nil
+	s.launchMu.Unlock()
+}
+
+// waitRunners blocks until every started runner goroutine has returned.
+func (s *Supervisor) waitRunners() {
+	s.launchMu.Lock()
+	wg := s.workWG
+	s.launchMu.Unlock()
+	if wg != nil {
+		wg.Wait()
+	}
+}
+
+// cancelAllRunners cancels every live runner context (bounded shutdown).
+func (s *Supervisor) cancelAllRunners() {
+	s.launchMu.Lock()
+	s.mu.Lock()
+	for _, h := range s.runnerHandles {
+		if h.started && h.cancel != nil {
+			h.cancel()
 		}
 	}
-	return ctx.Err()
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+}
+
+// buildRunner constructs one runner from a materialized effective config.
+// Production path: NewApp (PATH check, state dir, managed Pi registry,
+// per-project lock, state restore) — identical to the pre-#23 startup
+// sequence. Tests inject s.newApp to bypass the external binaries.
+func (s *Supervisor) buildRunner(eff Config) (*App, error) {
+	if s.newApp != nil {
+		return s.newApp(eff)
+	}
+	return NewApp(eff, "") // no per-runner Telegram; the shared poller routes to it
+}
+
+// launchProject registers the runner for id and — when Work is running —
+// starts its Work goroutine into the shared WaitGroup. Idempotent: an
+// existing live runner is a no-op. The materialized config is resolved
+// through the registry overlay, so runtime-added projects materialize exactly
+// like static ones (issue #23). Launch and drain are serialized by launchMu.
+func (s *Supervisor) launchProject(id string) error {
+	s.mu.Lock()
+	if s.runnerByIDLocked(id) != nil {
+		s.mu.Unlock()
+		return nil // idempotent: already registered
+	}
+	s.mu.Unlock()
+
+	merged := s.registry.mergedView()
+	eff, err := merged.SelectProject(id)
+	if err != nil {
+		return fmt.Errorf("project %q: %w", id, err)
+	}
+	app, err := s.buildRunner(eff)
+	if err != nil {
+		return fmt.Errorf("project %q: %w", id, err)
+	}
+	app.telegram = s.telegram // shared bot for notifications (no per-runner poll)
+	app.pollTelegram = false  // the Supervisor owns the single poll loop
+	app.multiMode = true      // registry-level commands are fail-close
+	app.pool = s.pool         // shared registry-wide backend pool (issue #20)
+
+	s.launchMu.Lock()
+	s.mu.Lock()
+	if cur := s.runnerByIDLocked(id); cur != nil {
+		// Lost a race: keep the winner's runner.
+		s.mu.Unlock()
+		s.launchMu.Unlock()
+		_ = app.Close()
+		return nil
+	}
+	h := &runnerHandle{app: app}
+	s.runnerHandles[id] = h
+	s.runners = append(s.runners, app)
+	s.rebuildRunnerIDsLocked()
+	if s.workWG != nil {
+		s.startRunnerLocked(id, h)
+	}
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+	s.refreshBeginAllowed()
+	return nil
+}
+
+// refreshBeginAllowed re-evaluates the single-project /begin exception for
+// every live runner (issue #23, AC-4): exactly the sole runner of the
+// current effective registry keeps the legacy in-project /begin semantics;
+// everyone else fails close. Called on every live-set change (launch/drain)
+// so a runtime /add revokes the exception and a /stop or /remove restores it.
+// Lock order: soleID is computed WITHOUT s.mu (registry.mu), so the
+// registry.mu -> launchMu -> mu chain used by Stop/Start never cycles back
+// into registry.mu.
+func (s *Supervisor) refreshBeginAllowed() {
+	s.mu.Lock()
+	reg := s.registry
+	s.mu.Unlock()
+	if reg == nil {
+		return
+	}
+	sole, ok := reg.soleID()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, h := range s.runnerHandles {
+		h.app.beginAllowed.Store(ok && id == sole)
+	}
+}
+
+// startRunnerLocked starts the Work goroutine for a registered handle. It
+// requires s.launchMu AND s.mu held. The goroutine holds one worker slot for
+// its lifetime (maxParallel bounds live runners) and reports non-context
+// errors on runnerErrs.
+func (s *Supervisor) startRunnerLocked(id string, h *runnerHandle) {
+	if h.started || s.workWG == nil || s.workCtx == nil {
+		return // Work is not running yet; Work starts it on its sweep.
+	}
+	h.started = true
+	hctx, cancel := context.WithCancel(s.workCtx)
+	h.cancel = cancel
+	h.done = make(chan struct{})
+	sem := s.sem
+	errs := s.runnerErrs
+	wg := s.workWG
+	wg.Add(1)
+	go func() {
+		// wg/sem/errs are captured at launch (under launchMu): the goroutine
+		// never re-reads the shared fields, so Work can release them after the
+		// Wait without racing this defer.
+		defer wg.Done()
+		defer close(h.done)
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-hctx.Done():
+				return
+			}
+		}
+		if hctx.Err() != nil {
+			return
+		}
+		if err := h.app.Work(hctx, false); err != nil && hctx.Err() == nil {
+			if errs != nil {
+				select {
+				case errs <- err:
+				default:
+				}
+			}
+		}
+	}()
+}
+
+// drainProject stops the runner for id (cancel its context) and waits, bounded
+// by drainTimeout, for its Work goroutine to return, then drops it from the
+// live set. Idempotent: unknown or already-dropped ids return nil. It NEVER
+// cancels the Work ctx or touches a sibling runner (issue #23, AC-1).
+func (s *Supervisor) drainProject(id string) error {
+	s.launchMu.Lock()
+	s.mu.Lock()
+	h, ok := s.runnerHandles[id]
+	switch {
+	case !ok:
+		// unknown id: idempotent no-op
+	case !h.started:
+		s.dropRunnerLocked(id) // constructed but not started: just drop
+		h = nil
+	default:
+		// Stop ONLY this runner: cancel its own context (never the Work ctx,
+		// never a sibling). The Work goroutine closes h.done on return.
+		h.cancel()
+	}
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+	if !ok || h == nil {
+		return nil
+	}
+	select {
+	case <-h.done:
+	case <-time.After(s.drainTimeout):
+		// The context is already cancelled; the goroutine exits at its next
+		// checkpoint. Proceed: the registry state was persisted BEFORE the
+		// drain (safe direction — a restart relaunches, nothing is lost).
+	}
+	s.launchMu.Lock()
+	s.mu.Lock()
+	if cur := s.runnerHandles[id]; cur == h {
+		s.dropRunnerLocked(id)
+	}
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+	s.refreshBeginAllowed()
+	return nil
+}
+
+// runnerByIDLocked reports the live runner for id (nil when not running).
+// Caller holds s.mu.
+func (s *Supervisor) runnerByIDLocked(id string) *App {
+	if idx, ok := s.runnerIDs[id]; ok {
+		return s.runners[idx]
+	}
+	return nil
+}
+
+// runnerLive reports whether a live runner exists for id (issue #23).
+func (s *Supervisor) runnerLive(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runnerByIDLocked(id) != nil
+}
+
+// runRegistryMutation runs one registry mutation against the durable overlay
+// (issue #23). The registry's ops already validate against the merged view
+// BEFORE writing, persist atomically, and drive the live-runner seam
+// (LaunchProject/DrainProject). A test-constructed Supervisor without a
+// registry fails closed.
+func (s *Supervisor) runRegistryMutation(mutate func(*Registry) error) error {
+	s.mu.Lock()
+	reg := s.registry
+	s.mu.Unlock()
+	if reg == nil {
+		return errors.New("registry unavailable")
+	}
+	if err := mutate(reg); err != nil {
+		return err
+	}
+	// Every successful mutation can change the effective registry size (a
+	// purge of a STOPPED project changes sole-ness without any live-set
+	// change), so the /begin exception is re-evaluated here in addition to
+	// the launch/drain refreshes.
+	s.refreshBeginAllowed()
+	return nil
+}
+
+// dropRunnerLocked removes a handle from the live set (runners + runnerIDs +
+// runnerHandles). It requires s.mu held.
+func (s *Supervisor) dropRunnerLocked(id string) {
+	h := s.runnerHandles[id]
+	if h == nil {
+		return
+	}
+	if h.started && h.cancel != nil {
+		h.cancel()
+	}
+	delete(s.runnerHandles, id)
+	for i, r := range s.runners {
+		if r == h.app {
+			s.runners = append(s.runners[:i], s.runners[i+1:]...)
+			break
+		}
+	}
+	s.rebuildRunnerIDsLocked()
+}
+
+// rebuildRunnerIDsLocked recomputes the id -> index map after live-set
+// changes (issue #23: runtime removal shifts indices; the /select cursor is
+// id-based and survives). Requires s.mu held.
+func (s *Supervisor) rebuildRunnerIDsLocked() {
+	s.runnerIDs = make(map[string]int, len(s.runners))
+	for i, r := range s.runners {
+		s.runnerIDs[r.ctx.ID] = i
+	}
+}
+
+// LaunchProject implements RegistryRunner (issue #23): the registry calls it
+// after persisting an add/start.
+func (s *Supervisor) LaunchProject(id string) error {
+	return s.launchProject(id)
+}
+
+// DrainProject implements RegistryRunner (issue #23): the registry calls it
+// before persisting a stop/remove.
+func (s *Supervisor) DrainProject(id string) error {
+	return s.drainProject(id)
+}
+
+// registryAdd implements /add <alias> <owner/repo> (issue #23, AC-2): the
+// project is registered (validated + materialized against the merged view),
+// persisted atomically and launched — no restart.
+func (s *Supervisor) registryAdd(rest string) {
+	fields := strings.Fields(rest)
+	if len(fields) != 2 {
+		s.notify("Usage: /add <alias> <owner/repo> — the project is registered and started immediately (no restart).")
+		return
+	}
+	alias, repo := fields[0], fields[1]
+	if err := s.runRegistryMutation(func(r *Registry) error {
+		return r.Add(RegistryEntry{ID: alias, Repo: repo, Origin: registryOriginRuntime})
+	}); err != nil {
+		s.notify(err.Error())
+		return
+	}
+	s.notify(fmt.Sprintf("Project %s registered and running (repo %s).", alias, repo))
+}
+
+// registryStop implements /stop <id> (issue #23, AC-1): drains the live runner
+// FIRST, then persists state=stopped so a restart does not relaunch it. The
+// state tree is kept; /start resumes the same project.
+func (s *Supervisor) registryStop(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		s.notify("Usage: /stop <project-id> — archives the project (state kept); /start <project-id> resumes it without a restart.")
+		return
+	}
+	if err := s.runRegistryMutation(func(r *Registry) error { return r.Stop(id) }); err != nil {
+		s.notify(err.Error())
+		return
+	}
+	s.notify(fmt.Sprintf("Project %s archived (state kept). /start %s resumes it without a restart.", id, id))
+}
+
+// registryStart implements /start <id> (issue #23, AC-1): validates that the
+// project still materializes (SelectProject), persists state="" and relaunches
+// the runner. A purged id is refused with the recovery path (/add).
+func (s *Supervisor) registryStart(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		s.notify("Usage: /start <project-id> — resumes an archived project (no restart).")
+		return
+	}
+	if s.runnerLive(id) {
+		s.notify(fmt.Sprintf("Project %s is already running.", id))
+		return
+	}
+	if err := s.runRegistryMutation(func(r *Registry) error { return r.Start(id) }); err != nil {
+		s.notify(err.Error())
+		return
+	}
+	s.notify(fmt.Sprintf("Project %s resumed and running.", id))
+}
+
+// registryRemove implements /remove <id> [purge] (issue #23, AC-3/AC-5).
+// Without purge the project is archived immediately (drain + stopped, state
+// kept). With purge a bounded confirmation is armed: deletion + tombstone
+// happen only on "confirm remove <id> purge".
+func (s *Supervisor) registryRemove(userID int64, rest string) {
+	fields := strings.Fields(rest)
+	if len(fields) == 0 || (len(fields) > 1 && fields[1] != "purge") {
+		s.notify("Usage: /remove <project-id> [purge] — omit purge to archive (state kept); purge deletes the state tree after confirmation.")
+		return
+	}
+	id := fields[0]
+	if len(fields) == 2 {
+		action := "remove " + id + " purge"
+		s.pendingGlobalMu.Lock()
+		s.pendingGlobal = &pendingGlobalAction{userID: userID, action: action, exp: time.Now().Add(globalConfirmTTL)}
+		s.pendingGlobalMu.Unlock()
+		s.notify(fmt.Sprintf("This will permanently delete project %s's state tree and keep a tombstone (the id stays reserved). Send `confirm remove %s purge` within 10 minutes to confirm.", id, id))
+		return
+	}
+	if err := s.runRegistryMutation(func(r *Registry) error { return r.Remove(id, false) }); err != nil {
+		s.notify(err.Error())
+		return
+	}
+	s.notify(fmt.Sprintf("Project %s archived (state kept). /start %s resumes it; /remove %s purge deletes its state after confirmation.", id, id, id))
+}
+
+// registryInspect implements /inspect <id> (issue #23): the durable registry
+// record for one project — lifecycle state, origin (config vs runtime),
+// definition fields and updated_at. Purged tombstones are visible; unknown
+// ids are refused with the usage line.
+func (s *Supervisor) registryInspect(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		s.notify("Usage: /inspect <project-id> — show the durable registry record for one project.")
+		return
+	}
+	s.mu.Lock()
+	reg := s.registry
+	s.mu.Unlock()
+	if reg == nil {
+		s.notify("Registry unavailable.")
+		return
+	}
+	e, ok := reg.Inspect(id)
+	if !ok {
+		s.notify(fmt.Sprintf("Unknown project %q. /projects lists the registry.", id))
+		return
+	}
+	state := e.State
+	if state == "" {
+		state = "active"
+	}
+	line := fmt.Sprintf("Project %s: state=%s origin=%s repo=%s", e.ID, state, e.Origin, e.Repo)
+	if e.Milestone != "" {
+		line += " milestone=" + e.Milestone
+	}
+	if e.StateDir != "" {
+		line += " state_dir=" + e.StateDir
+	}
+	if !e.UpdatedAt.IsZero() {
+		line += " updated=" + e.UpdatedAt.Format(time.RFC3339)
+	}
+	s.notify(line)
+}
+
+// confirmRemove executes a pending /remove <id> purge confirmation (issue #23,
+// AC-5): same user, exact scope and live TTL — never guessed.
+func (s *Supervisor) confirmRemove(userID int64, id string) {
+	action := "remove " + id + " purge"
+	s.pendingGlobalMu.Lock()
+	pending := s.pendingGlobal
+	matched := pending != nil && pending.userID == userID && pending.action == action && !pending.exp.Before(time.Now())
+	if matched {
+		s.pendingGlobal = nil
+	}
+	s.pendingGlobalMu.Unlock()
+	if !matched {
+		s.notify("Nothing to confirm (no pending \"" + action + "\" confirmation, or it expired). Send /remove " + id + " purge first.")
+		return
+	}
+	if err := s.runRegistryMutation(func(r *Registry) error { return r.Remove(id, true) }); err != nil {
+		s.notify(err.Error())
+		return
+	}
+	s.notify(fmt.Sprintf("Project %s removed: state tree deleted, tombstone kept. /add %s re-registers it.", id, id))
 }
 
 // poll is the single shared Telegram loop for the whole registry (AC-2): one
@@ -262,41 +764,72 @@ func (s *Supervisor) route(ctx context.Context, userID int64, text string) {
 	if handled := s.routeRegistryCommand(ctx, userID, text); handled {
 		return
 	}
-	if len(s.runners) == 1 {
-		s.runners[0].HandleTelegram(ctx, userID, text)
-		return
-	}
-	commandText, id, found := stripTrailingProjectID(text, s.ids())
-	if !found {
-		// Unqualified command: the user's /select cursor targets it when set
-		// (AC-4); otherwise fail closed — a state-changing command gets
-		// explicit usage guidance, anything else the generic routing hint.
-		cmd := commandName(text)
-		if idx, ok := s.selectedFor(userID); ok {
-			s.runners[idx].HandleTelegram(ctx, userID, text)
-			return
+	// Snapshot the live runner set: it changes at runtime (issue #23), so
+	// routing must never observe a torn runners/runnerIDs pair.
+	selected := s.selectedID(userID)
+	s.mu.Lock()
+	runners := make([]*App, len(s.runners))
+	copy(runners, s.runners)
+	ids := idsOf(runners)
+	var (
+		targetIdx  int
+		targetText string
+		unknownID  string
+		haveTarget bool
+	)
+	if len(runners) == 1 {
+		// Single runner: every remaining command goes to it (no id needed).
+		targetIdx, targetText, haveTarget = 0, text, true
+	} else if commandText, id, found := stripTrailingProjectID(text, ids); found {
+		if idx, ok := s.runnerIDs[id]; ok {
+			targetIdx, targetText, haveTarget = idx, commandText, true
+		} else {
+			unknownID = id
 		}
-		if stateChangingCommands[cmd] {
-			s.notify(fmt.Sprintf("%s can change a project's state and needs a target. Append the project id as the last word (e.g. %s %s) or /select <id> to set your default project. Projects: %s.",
-				cmd, cmd, s.ids()[0], strings.Join(s.ids(), ", ")))
-			return
+	} else if selected != "" {
+		if idx, ok := s.runnerIDs[selected]; ok {
+			targetIdx, targetText, haveTarget = idx, text, true
 		}
-		s.notify(fmt.Sprintf("Multiple projects running (%s). Address one by appending its id as the last word, e.g. /status %s.", strings.Join(s.ids(), ", "), s.ids()[0]))
+		// selected but not live: answered below
+	}
+	s.mu.Unlock()
+	if len(runners) == 1 {
+		runners[0].HandleTelegram(ctx, userID, text)
 		return
 	}
-	idx, ok := s.runnerIDs[id]
-	if !ok {
-		s.notify(fmt.Sprintf("Unknown project %q (valid: %s).", id, strings.Join(s.ids(), ", ")))
+	if unknownID != "" {
+		s.notify(fmt.Sprintf("Unknown project %q (valid: %s).", unknownID, strings.Join(ids, ", ")))
 		return
 	}
-	s.runners[idx].HandleTelegram(ctx, userID, commandText)
+	if haveTarget {
+		runners[targetIdx].HandleTelegram(ctx, userID, targetText)
+		return
+	}
+	// Unqualified command: the user's /select cursor targets it when set and
+	// live (AC-4); a cursor on a stopped/removed project is reported, never
+	// guessed; otherwise fail closed — a state-changing command gets explicit
+	// usage guidance, anything else the generic routing hint.
+	if selected != "" {
+		s.notify(fmt.Sprintf("Project %s is not running. /start %s resumes it (no restart).", selected, selected))
+		return
+	}
+	cmd := commandName(text)
+	if stateChangingCommands[cmd] {
+		s.notify(fmt.Sprintf("%s can change a project's state and needs a target. Append the project id as the last word (e.g. %s %s) or /select <id> to set your default project. Projects: %s.",
+			cmd, cmd, ids[0], strings.Join(ids, ", ")))
+		return
+	}
+	s.notify(fmt.Sprintf("Multiple projects running (%s). Address one by appending its id as the last word, e.g. /status %s.", strings.Join(ids, ", "), ids[0]))
 }
 
-// routeRegistryCommand handles registry-level commands (issue #22) at the
-// Supervisor level: /projects, /status all, /select, /pause all, /resume all,
-// the multi-project /help, and the "confirm <action> all" reply that arms and
-// disarms the /pause all confirmation. It returns handled=true when the
-// message was a registry command (never delegated to a runner).
+// routeRegistryCommand handles registry-level commands (issues #22/#23) at
+// the Supervisor level: /projects, /status all, /select, /pause all, /resume
+// all, the runtime registry ops (/add, /stop, /start <id>, /remove <id>
+// [purge], /inspect <id>), the multi-project /help, and the "confirm ..."
+// replies that arm and execute the bounded confirmations. It returns
+// handled=true when the message was a registry command (never delegated to a
+// runner). Registry ops are intercepted BEFORE trailing-id stripping: the
+// scope keywords and the command arguments are never misread as project ids.
 func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, text string) bool {
 	text = strings.TrimSpace(text)
 	parts := strings.Fields(text)
@@ -333,17 +866,41 @@ func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, tex
 			return true
 		}
 		return false
+	case "/add":
+		s.registryAdd(rest)
+		return true
+	case "/stop":
+		s.registryStop(rest)
+		return true
+	case "/start":
+		// Bare /start falls through to per-project routing: on a single-runner
+		// registry it is the legacy /begin alias (beginAllowed).
+		if rest == "" {
+			return false
+		}
+		s.registryStart(rest)
+		return true
+	case "/remove":
+		s.registryRemove(userID, rest)
+		return true
+	case "/inspect":
+		s.registryInspect(rest)
+		return true
 	}
-	// "confirm <action> all" — the explicit confirmation reply for /pause all
-	// (issue #22, AC-4). Only the exact scope "all" and known actions are
-	// accepted; anything else is refused, never routed to a runner.
+	// "confirm ..." — the explicit confirmation replies (issue #22 AC-4 for
+	// /pause all; issue #23 AC-5 for /remove <id> purge). Only the exact
+	// scopes are accepted; anything else is refused, never routed to a runner.
 	if cmd == "confirm" {
 		fields := strings.Fields(text)
 		if len(fields) == 3 && fields[2] == "all" && (fields[1] == "pause" || fields[1] == "resume") {
 			s.confirmGlobal(userID, fields[1])
 			return true
 		}
-		s.notify("Nothing to confirm. Use /pause all to request a registry-wide pause.")
+		if len(fields) == 4 && fields[1] == "remove" && fields[3] == "purge" {
+			s.confirmRemove(userID, fields[2])
+			return true
+		}
+		s.notify("Nothing to confirm. Use /pause all to request a registry-wide pause or /remove <id> purge to delete a project after confirmation.")
 		return true
 	}
 	return false
@@ -354,34 +911,52 @@ func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, tex
 // scoped: a UI cursor held in memory per user under selectedMu. It is not
 // durable — a restart reverts to the no-selection guard, which is the safe
 // direction. Unknown ids are refused with the valid list, never guessed.
+// The cursor stores the project ID (issue #23): ids survive runtime runner
+// removal; resolution to a live runner happens at route time.
 func (s *Supervisor) selectProject(userID int64, id string) {
 	if id == "" {
-		if idx, ok := s.selectedFor(userID); ok {
-			s.notify("Default project: " + s.runners[idx].ctx.ID + ". Unqualified commands target it until you /select another.")
+		if cur := s.selectedID(userID); cur != "" {
+			s.notify("Default project: " + cur + ". Unqualified commands target it until you /select another.")
 		} else {
 			s.notify("No default project selected. Usage: /select <id> (valid ids: " + strings.Join(s.ids(), ", ") + ")")
 		}
 		return
 	}
-	idx, ok := s.runnerIDs[id]
-	if !ok {
+	s.mu.Lock()
+	_, known := s.runnerIDs[id]
+	s.mu.Unlock()
+	if !known {
 		s.notify(fmt.Sprintf("Unknown project %q (valid: %s).", id, strings.Join(s.ids(), ", ")))
 		return
 	}
 	s.selectedMu.Lock()
 	if s.selected == nil { // test-constructed supervisors may omit the map
-		s.selected = map[int64]int{}
+		s.selected = map[int64]string{}
 	}
-	s.selected[userID] = idx
+	s.selected[userID] = id
 	s.selectedMu.Unlock()
 	s.notify("Default project set to " + id + ". Unqualified commands now target " + id + " until you /select another.")
 }
 
-// selectedFor reports the caller's selected runner index (issue #22, AC-2).
-func (s *Supervisor) selectedFor(userID int64) (int, bool) {
+// selectedID reports the caller's selected project id ("" when unset).
+func (s *Supervisor) selectedID(userID int64) string {
 	s.selectedMu.Lock()
 	defer s.selectedMu.Unlock()
-	idx, ok := s.selected[userID]
+	return s.selected[userID]
+}
+
+// selectedFor resolves the caller's selected project id to a live runner
+// index (issue #22, AC-2; issue #23: ids survive runtime removal). A cursor
+// whose project is not currently running reports absent — route answers with
+// /start guidance instead of guessing.
+func (s *Supervisor) selectedFor(userID int64) (int, bool) {
+	id := s.selectedID(userID)
+	if id == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.runnerIDs[id]
 	return idx, ok
 }
 
@@ -425,14 +1000,17 @@ type pendingGlobalAction struct {
 // executes immediately (no confirmation round-trip). A multi-project registry
 // arms a bounded confirmation: the operator must reply "confirm pause all".
 func (s *Supervisor) pauseAll(userID int64) {
-	if len(s.runners) == 1 {
+	s.mu.Lock()
+	count, ids := len(s.runners), idsOf(s.runners)
+	s.mu.Unlock()
+	if count == 1 {
 		s.applyGlobal("pause")
 		return
 	}
 	s.pendingGlobalMu.Lock()
 	s.pendingGlobal = &pendingGlobalAction{userID: userID, action: "pause", exp: time.Now().Add(globalConfirmTTL)}
 	s.pendingGlobalMu.Unlock()
-	s.notify(fmt.Sprintf("/pause all will pause ALL %d projects (%s). Send `confirm pause all` within 10 minutes to confirm.", len(s.runners), strings.Join(s.ids(), ", ")))
+	s.notify(fmt.Sprintf("/pause all will pause ALL %d projects (%s). Send `confirm pause all` within 10 minutes to confirm.", count, strings.Join(ids, ", ")))
 }
 
 // resumeAll implements /resume all (issue #22, AC-4): resuming only un-pauses,
@@ -466,7 +1044,12 @@ func (s *Supervisor) confirmGlobal(userID int64, action string) {
 // applyGlobal applies a registry-wide pause/resume to every runner (issue
 // #22, AC-4). Each write goes through the runner's own atomic state path.
 func (s *Supervisor) applyGlobal(action string) {
-	for _, r := range s.runners {
+	s.mu.Lock()
+	runners := make([]*App, len(s.runners))
+	copy(runners, s.runners)
+	ids := idsOf(runners)
+	s.mu.Unlock()
+	for _, r := range runners {
 		_ = r.update(func(st *State) {
 			if action == "pause" {
 				st.Paused = true
@@ -476,9 +1059,9 @@ func (s *Supervisor) applyGlobal(action string) {
 		})
 	}
 	if action == "pause" {
-		s.notify(fmt.Sprintf("Paused all %d projects (%s). Use /resume all to restart them.", len(s.runners), strings.Join(s.ids(), ", ")))
+		s.notify(fmt.Sprintf("Paused all %d projects (%s). Use /resume all to restart them.", len(runners), strings.Join(ids, ", ")))
 	} else {
-		s.notify(fmt.Sprintf("Resumed all %d projects (%s).", len(s.runners), strings.Join(s.ids(), ", ")))
+		s.notify(fmt.Sprintf("Resumed all %d projects (%s).", len(runners), strings.Join(ids, ", ")))
 	}
 }
 
@@ -487,15 +1070,40 @@ func (s *Supervisor) applyGlobal(action string) {
 // reason, followed by the shared backend pool section when it has content.
 // It never prints credentials, recovery-prompt content or chat history.
 func (s *Supervisor) projectListing() string {
+	s.mu.Lock()
+	runners := make([]*App, len(s.runners))
+	copy(runners, s.runners)
+	s.mu.Unlock()
 	var b strings.Builder
-	fmt.Fprintf(&b, "Projects (%d):\n", len(s.runners))
-	for _, r := range s.runners {
+	fmt.Fprintf(&b, "Projects (%d):\n", len(runners))
+	for _, r := range runners {
 		b.WriteString(s.projectOverview(r))
+	}
+	if section := s.archivedSection(); section != "" {
+		b.WriteString(section)
+		b.WriteString("\n")
 	}
 	if section := s.pool.poolSummary(); section != "" {
 		b.WriteString(section)
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// archivedSection renders the archived (stopped) projects of the durable
+// registry (issue #23): visible so the operator knows what /start can resume.
+// A test-constructed Supervisor without a registry renders nothing.
+func (s *Supervisor) archivedSection() string {
+	s.mu.Lock()
+	reg := s.registry
+	s.mu.Unlock()
+	if reg == nil {
+		return ""
+	}
+	stopped := reg.StoppedIDs()
+	if len(stopped) == 0 {
+		return ""
+	}
+	return "Archived: " + strings.Join(stopped, ", ") + " (/start <id> resumes)"
 }
 
 // projectOverview renders one project's /projects line (issue #22, AC-1):
@@ -533,8 +1141,13 @@ func supervisorHelp() string {
 /select <id>: set your default project for unqualified commands
 /pause all: pause every project (asks for confirmation)
 /resume all: resume every project
+/add <alias> <owner/repo>: register and start a project at runtime (no restart)
+/stop <id>: archive a project (state kept; not relaunched on restart)
+/start <id>: resume an archived project (no restart)
+/remove <id> [purge]: archive a project; purge deletes its state tree after confirmation
+/inspect <id>: show one project's durable registry record (state, origin, definition)
 <command> <id>: run /status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /exit on one project — the project id goes LAST
-Unqualified commands only run after /select <id>. /begin is not available in multi-project mode.`
+Unqualified commands only run after /select <id>. /begin is not available in multi-project mode (except a single-project registry).`
 }
 
 // stripTrailingProjectID splits a multi-project command into its text and the
@@ -581,17 +1194,37 @@ func (s *Supervisor) notify(message string) {
 	}()
 }
 
+// idsOf extracts the project ids of a live runner slice (order preserved).
+func idsOf(runners []*App) []string {
+	ids := make([]string, len(runners))
+	for i, r := range runners {
+		ids[i] = r.ctx.ID
+	}
+	return ids
+}
+
 // Status aggregates the registry status for /status all (issue #22, AC-1):
 // each runner's self-describing multi-project status (alias + repo header,
 // issue, phase, pause/block state, models, backends) followed by the shared
 // backend pool section when it has content.
 func (s *Supervisor) Status() string {
+	s.mu.Lock()
+	runners := make([]*App, len(s.runners))
+	copy(runners, s.runners)
+	ids := idsOf(runners)
+	s.mu.Unlock()
 	var b strings.Builder
-	if len(s.runners) > 1 {
-		fmt.Fprintf(&b, "Registry: %d projects (%s)\n", len(s.runners), strings.Join(s.ids(), ", "))
+	if len(runners) > 1 {
+		fmt.Fprintf(&b, "Registry: %d projects (%s)\n", len(runners), strings.Join(ids, ", "))
 	}
-	for _, r := range s.runners {
+	for _, r := range runners {
 		b.WriteString(r.Status())
+		b.WriteString("\n")
+	}
+	// Archived projects (issue #23): visible so the operator knows what
+	// /start can resume. Omitted when nothing is archived (byte-identical).
+	if section := s.archivedSection(); section != "" {
+		b.WriteString(section)
 		b.WriteString("\n")
 	}
 	// Backend pool section (issue #20, AC-6): per-backend held/queue, per-
@@ -604,13 +1237,12 @@ func (s *Supervisor) Status() string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// ids returns the runner project ids in stable (config) order.
+// ids returns the live runner project ids in stable order (issue #23: the
+// live set changes at runtime, so it is snapshotted under mu).
 func (s *Supervisor) ids() []string {
-	ids := make([]string, 0, len(s.runners))
-	for _, r := range s.runners {
-		ids = append(ids, r.ctx.ID)
-	}
-	return ids
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return idsOf(s.runners)
 }
 
 // loadOffset reads the persisted shared Telegram cursor (0 when absent).

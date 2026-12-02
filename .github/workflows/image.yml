@@ -150,22 +150,27 @@ jobs:
 
       - name: npm audit (pinned Pi package, AC-9)
         # Audit the exact pinned Pi version's dependency tree. Fail on a
-        # critical severity; high is advisory (reported, not blocking).
+        # critical severity; high is advisory (reported, not blocking) —
+        # --audit-level=critical implements that contract exactly (a plain
+        # `npm audit` exits non-zero on ANY severity, which blocked PR #95 on
+        # two high minimatch findings; issue #23 rework).
         run: |
           set -eu
           # Read the exact pinned Pi version straight from the Containerfile.
           PI_VERSION=$(grep -oE 'ARG PI_VERSION=[0-9]+\.[0-9]+\.[0-9]+' Containerfile | head -n1 | cut -d= -f2)
           [ -n "$PI_VERSION" ] || { echo "could not read PI_VERSION from Containerfile"; exit 1; }
           # Build a scratch package pinning that exact version plus the same
-          # cross-spawn override the Containerfile ships (GHSA-ghv9-86vm-4v8m,
-          # issue #82), so the audited tree mirrors the image tree. Audit the
+          # cross-spawn (GHSA-ghv9-86vm-4v8m, issue #82) and minimatch
+          # (GHSA-cf2h-pxjq-68xw / GHSA-c859-jr93-m5j4 / GHSA-hqmv-qgp3-jx75,
+          # issue #23 rework) overrides the Containerfile ships, so the
+          # audited tree mirrors the image tree. Audit the
           # production tree (omit dev).
           mkdir -p /tmp/pi-audit && cd /tmp/pi-audit
           cat > package.json <<EOF
-          { "name": "pi-audit", "version": "0.0.0", "private": true, "dependencies": { "@earendil-works/pi-coding-agent": "${PI_VERSION}" }, "overrides": { "cross-spawn": "^7.0.7" } }
+          { "name": "pi-audit", "version": "0.0.0", "private": true, "dependencies": { "@earendil-works/pi-coding-agent": "${PI_VERSION}" }, "overrides": { "cross-spawn": "^7.0.7", "minimatch": "^11.0.8" } }
           EOF
           npm install --no-audit --no-fund 2>/dev/null
-          npm audit --omit=dev || { echo "npm audit: critical findings"; exit 1; }
+          npm audit --omit=dev --audit-level=critical || { echo "npm audit: critical findings"; exit 1; }
 
       - name: Image scan (Trivy, fail-on-critical, AC-9)
         # Scan the built image; CRITICAL findings block, High is advisory.
