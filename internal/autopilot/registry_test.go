@@ -12,6 +12,12 @@ import (
 
 // registryTestConfig builds a two-project registry config over dir with the
 // model roles SelectProject/finalizeModels require (mirrors testConfig).
+// Models are switched to a platform-neutral provider: registry operations run
+// the config through SelectProject -> finalizeModels ->
+// validateModelsForPlatform, and testConfig's omlx-without-base_url profiles
+// are rejected on non-macOS hosts (CI runs ubuntu-latest; issue #23 rework —
+// run 46859816355 failed every supervisor/registry test on linux). ollama has
+// no platform guard and the ids stay within AllowedModels.
 func registryTestConfig(dir string) Config {
 	cfg := testConfig(dir)
 	cfg.Repo = ""
@@ -19,7 +25,29 @@ func registryTestConfig(dir string) Config {
 		{ID: "alpha", Repo: "owner/alpha"},
 		{ID: "beta", Repo: "owner/beta"},
 	}
+	for role, p := range cfg.Models {
+		p.Provider = "ollama"
+		cfg.Models[role] = p
+	}
 	return cfg
+}
+
+// TestRegistryTestConfigPassesPlatformGuard (issue #23 rework, regression):
+// the shared registry test config must pass the model platform guard on every
+// CI host, not just macOS. The previous config carried omlx-without-base_url
+// profiles, which finalizeModels rejects on linux — that broke every
+// supervisor/registry test on ubuntu-latest (run 46859816355).
+func TestRegistryTestConfigPassesPlatformGuard(t *testing.T) {
+	cfg := registryTestConfig(t.TempDir())
+	// finalizeModels is the exact path registry operations take
+	// (SelectProject -> finalizeModels); it must succeed on this host.
+	if err := finalizeModels(&cfg); err != nil {
+		t.Fatalf("finalizeModels(registryTestConfig) on %s: %v", detectPlatform(), err)
+	}
+	// The platform guard directly, for a non-macOS host.
+	if err := validateModelsForPlatform(cfg.Models, detectPlatformFrom("linux", "amd64")); err != nil {
+		t.Fatalf("registry test config must be linux-clean: %v", err)
+	}
 }
 
 // readRegistryFile parses the durable registry file directly (independent of
