@@ -204,7 +204,13 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 	// the Supervisor, not to one runner. A runner reached directly with them
 	// (a future call path, or a test harness) refuses instead of guessing a
 	// scope; the normal Supervisor route intercepts them before delegation.
+	// Issue #23 adds the runtime registry ops (/add, /stop, /start <id>,
+	// /remove, /inspect) to the same gate. Note: a bare /start is NOT gated
+	// here — on a single-runner registry it is the legacy /begin alias
+	// (beginAllowed); /start <id> is handled registry-level by the Supervisor.
 	if a.multiMode && (cmd == "/projects" || cmd == "/select" ||
+		cmd == "/add" || cmd == "/stop" || cmd == "/remove" || cmd == "/inspect" ||
+		(cmd == "/start" && rest != "") ||
 		(cmd == "/status" && rest == "all") ||
 		(cmd == "/pause" && rest == "all") ||
 		(cmd == "/resume" && rest == "all")) {
@@ -232,7 +238,7 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 	case "/help":
 		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
 		if a.multiMode {
-			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all."
+			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all, /add <alias> <owner/repo>, /stop <id>, /start <id>, /remove <id> [purge], /inspect <id>."
 		}
 		reply(help)
 	case "/status":

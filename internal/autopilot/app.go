@@ -39,6 +39,15 @@ type App struct {
 	// every runner (shared registry-wide) and is nil for a standalone legacy
 	// App, where every acquisition is an immediate no-op (feature-off).
 	pool *BackendPool
+	// beginAllowed is the single-project exception to the multi-project /begin
+	// fail-close (issue #23, AC-4): a single-project registry keeps the legacy
+	// in-project /begin semantics (re-target the sole runner's repo, back up
+	// and clear its prior state). The Supervisor re-evaluates it on every
+	// live-set change (launch/drain): a runtime /add revokes the exception and
+	// a /remove restores it, so a registry that grows beyond one project can
+	// never keep re-targeting a runner outside the registry. atomic because
+	// the Supervisor may flip it while the runner is live.
+	beginAllowed atomic.Bool
 }
 
 func NewApp(cfg Config, botToken string) (*App, error) {
@@ -201,8 +210,11 @@ func (a *App) startManualIssue(ctx context.Context, repo, milestone string) erro
 	// Multi-project runners have a fixed repository per registry entry; a
 	// runtime /begin would mutate the runner's target and break isolation
 	// (issue #19, AC-7/AC-8). Fail close, mirroring the #18 config-load rejection.
-	if a.multiMode {
-		return fmt.Errorf("/begin is not available in multi-project mode: project %q's repository is fixed by its registry entry", a.ctx.ID)
+	// Exception (issue #23, AC-4): a single-project registry keeps the legacy
+	// in-project /begin semantics — the Supervisor marks exactly that one
+	// runner beginAllowed.
+	if a.multiMode && !a.beginAllowed.Load() {
+		return fmt.Errorf("/begin is not available in multi-project mode: project %q's repository is fixed by its registry entry (register a new project via the supervisor: /add <alias> <owner/repo>)", a.ctx.ID)
 	}
 	if !repoPattern.MatchString(repo) {
 		return fmt.Errorf("repo must be owner/repo")

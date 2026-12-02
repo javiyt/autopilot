@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -47,7 +48,7 @@ func versionReport() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|container|bump|version> -config /path/config.yaml [options]")
+	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|container|bump|version|projectRegistry> -config /path/config.yaml [options]")
 	fmt.Fprintln(os.Stderr, "  run: optional -once to process one issue then exit")
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
@@ -58,6 +59,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  container <install|uninstall|start|stop|restart|status|update|rollback>: manage the rootless Podman Quadlet container deployment (Linux only); -dry-run renders without applying; -image sets the container image ref (install/update)")
 	fmt.Fprintln(os.Stderr, "  bump: bump SemVer version for new main commit")
 	fmt.Fprintln(os.Stderr, "  version: print the version, source commit, and GOOS/GOARCH (zero dependencies, no config)")
+	fmt.Fprintln(os.Stderr, "  projectRegistry <add|start|stop|remove|list|inspect> [args]: manage the runtime project registry without restarting (issue #23); takes the supervisor lock; -json for machine-readable output")
 	fmt.Fprintln(os.Stderr, "  -project <id>: select a project from a multi-project config (issue #18)")
 }
 
@@ -73,6 +75,119 @@ func runMode(cfg autopilot.Config, project string) string {
 	return "single"
 }
 
+// runProjectRegistry implements the `projectRegistry` subcommand (issue #23,
+// AC-5): registry add/start/stop/remove/list/inspect without restarting
+// Autopilot. It takes the supervisor lock non-blockingly (AcquireRegistryLock)
+// and runs the same Registry ops the Supervisor uses, with a nil runner seam:
+// ops persist the durable file atomically; a running Supervisor picks up
+// lifecycle changes on its next mutation (or the operator /starts via the bot).
+// config.yaml is never read or written except as the static definition source.
+func runProjectRegistry(cfg autopilot.Config, args []string, jsonOut bool) error {
+	lock, err := autopilot.AcquireRegistryLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	reg, err := autopilot.LoadRegistry(cfg, nil)
+	if err != nil {
+		return err
+	}
+	switch {
+	case len(args) == 0 || args[0] == "list":
+		return printRegistryList(reg.List(), jsonOut)
+	case args[0] == "add":
+		if len(args) != 3 {
+			return fmt.Errorf("usage: projectRegistry add <alias> <owner/repo>")
+		}
+		if err := reg.Add(autopilot.RegistryEntry{ID: args[1], Repo: args[2]}); err != nil {
+			return err
+		}
+		fmt.Printf("Added project %s (repo %s)\n", args[1], args[2])
+	case args[0] == "start":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: projectRegistry start <project-id>")
+		}
+		if err := reg.Start(args[1]); err != nil {
+			return err
+		}
+		fmt.Printf("Started project %s\n", args[1])
+	case args[0] == "stop":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: projectRegistry stop <project-id>")
+		}
+		if err := reg.Stop(args[1]); err != nil {
+			return err
+		}
+		fmt.Printf("Stopped project %s (state kept)\n", args[1])
+	case args[0] == "remove":
+		if len(args) != 2 && len(args) != 3 {
+			return fmt.Errorf("usage: projectRegistry remove <project-id> [purge]")
+		}
+		purge := len(args) == 3 && args[2] == "purge"
+		if len(args) == 3 && !purge {
+			return fmt.Errorf("unknown remove option %q (expected purge)", args[2])
+		}
+		if err := reg.Remove(args[1], purge); err != nil {
+			return err
+		}
+		if purge {
+			fmt.Printf("Removed project %s (state tree deleted, tombstone kept)\n", args[1])
+		} else {
+			fmt.Printf("Removed project %s (archived, state kept)\n", args[1])
+		}
+	case args[0] == "inspect":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: projectRegistry inspect <project-id>")
+		}
+		e, ok := reg.Inspect(args[1])
+		if !ok {
+			return fmt.Errorf("unknown project %q", args[1])
+		}
+		if jsonOut {
+			data, err := json.MarshalIndent(e, "", "  ")
+			if err != nil {
+				return err
+			}
+			fmt.Println(string(data))
+			return nil
+		}
+		state := e.State
+		if state == "" {
+			state = "active"
+		}
+		fmt.Printf("Project %s: state=%s origin=%s repo=%s\n", e.ID, state, e.Origin, e.Repo)
+	default:
+		return fmt.Errorf("unknown projectRegistry action %q (add|start|stop|remove|list|inspect)", args[0])
+	}
+	return nil
+}
+
+// printRegistryList renders the durable registry records (issue #23, AC-5).
+// With -json the records marshal exactly as persisted (api_key already
+// redacted); without it one human-readable line per record.
+func printRegistryList(entries []autopilot.RegistryEntry, jsonOut bool) error {
+	if jsonOut {
+		data, err := json.MarshalIndent(entries, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(data))
+		return nil
+	}
+	if len(entries) == 0 {
+		fmt.Println("Registry: no durable records (the static config defines the effective view)")
+		return nil
+	}
+	for _, e := range entries {
+		state := e.State
+		if state == "" {
+			state = "active"
+		}
+		fmt.Printf("%s: state=%s origin=%s repo=%s\n", e.ID, state, e.Origin, e.Repo)
+	}
+	return nil
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	if len(os.Args) < 2 {
@@ -84,6 +199,7 @@ func main() {
 	configPath := flags.String("config", "config.yaml", "YAML configuration")
 	project := flags.String("project", "", "Select a project from a multi-project config (issue #18)")
 	once := flags.Bool("once", false, "Stop after the active issue is merged (run only)")
+	jsonOut := flags.Bool("json", false, "projectRegistry: machine-readable output")
 	brief := flags.Bool("brief", false, "PATH-only diagnosis (doctor): platform + git/gh/pi presence; no auth, endpoints or model")
 	dryRun := flags.Bool("dry-run", false, "service/container install/uninstall: render and print all changes without applying them")
 	image := flags.String("image", "", "container image ref (container install/update)")
@@ -287,6 +403,17 @@ func main() {
 	cfg, err := autopilot.ReadConfig(absolutePath)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	// projectRegistry (issue #23, AC-5): one-shot registry mutation/add/list/
+	// inspect. It takes the supervisor lock NON-BLOCKINGLY (a running
+	// supervisor owns it exclusively), so it can never interleave a file
+	// mutation and no restart is required. config.yaml is never rewritten.
+	if action == "projectRegistry" {
+		if err := runProjectRegistry(cfg, flags.Args(), *jsonOut); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	// run: multi-project without a selection runs the whole registry under one
