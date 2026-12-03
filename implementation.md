@@ -1,105 +1,217 @@
-# Implementation — Issue #25: multi-project safety validation, deterministic E2E fixtures, CI, and deployment documentation
+# Implementation — Issue #44: implementation-LLM fallback for deterministic base-sync content conflicts
 
 STATUS: COMPLETE
 
 ## Summary
 
-Additive-only (zero production behavior changes, zero production code changes):
-this issue validates and documents the multi-project deployment path that the
-#18–#24 implementation already ships.
+When the merge-phase base sync (`git rebase origin/<base>`) stops at a content
+conflict, the supervisor previously aborted the rebase and failed the round
+with a generic error. This implementation keeps the conflicted rebase state
+in place and dispatches the implementation LLM (the existing `implement`
+stage profile and tool set — no new permissions, no new config keys) with a
+constrained prompt over that exact state. Go remains the authority: after the
+session it inspects the checkout (rebase finished? tree clean? branch no
+longer behind the base?) and treats an aborted, still-in-progress, or still
+behind rebase as a failed round that burns one base-sync round. A successful
+resolution re-enters `local_verify → review → publish → ci → merge` with the
+reviewed fingerprint cleared, so the resolved head is independently
+re-reviewed before publication. The same fallback is available in the
+implement phase: `prepareIssueBranch` resolves a conflicting rebase before
+the model starts (without consuming base-sync budget, since this is a
+one-shot preparation step bounded by the stage-retry budget).
 
-1. **`test/endtoend`** — new deterministic end-to-end fixture package
-   (single file, stdlib-only). Real `Supervisor`/`App` processes run in-process
-   against stub `pi`/`gh` shell binaries (placed at the front of `PATH`), real
-   `git` against temporary bare origins, and stdlib `httptest` loopback stubs
-   for remote-endpoint pre-flight. No network, no inference servers, no
-   Telegram token, no real `gh`/`pi` binaries; `t.TempDir()` everywhere;
-   bounded `waitUntil` polls (no wall-clock sleeps for correctness); passes
-   under `-race`.
-2. **CI** — `.github/workflows/test.yml` gains a `race` job (full unit suite
-   under the race detector), an `integration` job (E2E fixtures with
-   `-count=1`), and an optional manual-dispatch ARM64 runner `smoke` job
-   (`continue-on-error`; the `cross-arm64` ELF-header check remains the hard
-   cross-build gate).
-3. **Documentation** — new `docs/multi-project-deploy.md` (documented
-   deployment: Raspberry Pi controller + Mac Studio remote oMLX inference +
-   optional coordinated second server, safe pilot config with
-   `auto_merge: false`, capacity knobs, pre-flight, smoke steps, rollback);
-   `docs/multi-project.md` gains inference-capacity/concurrency semantics and
-   the issue #25 coverage pointer; `docs/smoke-test-checklist.md` gains a
-   multi-project smoke section; `README.md` links the new runbook;
-   `config.example.yaml` fixes one stale multi-mode sentence and points at the
-   deployment runbook.
+## Files changed
 
-Production code: **unchanged** (no additive constructor was needed — every
-fixture drives the exported `autopilot.NewSupervisor`/`Supervisor.Work`/
-`Supervisor.Close` boundary plus external process stubs).
+- `internal/autopilot/github.go`
+  - New `RebaseConflictError` (typed sentinel carrying `BaseBranch`,
+    `Conflicted []string`, `BeforeSHA`) returned by `rebaseIssueBranch` when
+    `git rebase origin/<base>` stops with unmerged paths
+    (`git diff --name-only --diff-filter=U`). The conflicted rebase state is
+    deliberately left in place; any other rebase failure still aborts and
+    returns the prior generic error.
+  - New `rebaseConflictPrompt`: names the conflicted files and the target
+    base; allows editing conflicts, `git add`, `git rebase --continue`
+    (repeatedly, for multi-commit sequences); forbids `git reset --hard`,
+    `git clean -fd`, `git checkout -f`, `git commit`, `git push`, and all
+    GitHub CLI; the only sanctioned failure exit is `git rebase --abort`.
+  - New `rebaseInProgress`: detects `rebase-merge`/`rebase-apply` state via
+    `git rev-parse --absolute-git-dir` + filesystem stat (robust for both
+    `rebase` and `cherry-pick`-style apply state, including worktrees).
+  - New `resolveRebaseConflict`: dispatches one `implement`-role Pi session
+    (writable tool set, regular implement profile) over the conflicted state,
+    then validates the checkout as authoritative: rebase not in progress,
+    clean tree, and `HEAD` no longer behind `origin/<base>` — otherwise it
+    aborts any leftover rebase state and fails the round. Never trusts the
+    model's self-report.
+  - `prepareIssueBranch` (implement phase): a conflicting rebase of a clean,
+    behind branch is now resolved via `resolveRebaseConflict` before the
+    implement stage starts; non-content failures and clean rebases keep the
+    existing behavior. No base-sync round is consumed here.
 
-## Acceptance criteria → implementation
+- `internal/autopilot/steps.go`
+  - Merge-phase base sync (`stepMerge`): `rebaseIssueBranch` errors are now
+    discriminated with `errors.As`:
+    - non-content failure → `recoverInterruptedRebase` + return the error
+      (unchanged behavior);
+    - content conflict → `resolveRebaseConflict`. The attempt consumes one
+      base-sync round whether it succeeds or fails (a failed attempt must
+      burn budget or the budget would only cap successful syncs). On
+      failure: round incremented, error `base sync conflict resolution
+      failed (round N/Max): ...`, phase stays `merge` (existing retry/block
+      semantics apply, including the exhaustion block with the manual-
+      resolution guidance). On success: `BaseSyncRounds` incremented,
+      `ReviewedFingerprint` cleared, handoff recorded as kind
+      `LLM conflict resolution`, `local_verify` transition, operator
+      notification.
+    - clean rebase → unchanged deterministic path (handoff kind
+      `deterministic`).
+  - The budget guard (`BaseSyncRounds >= MaxBaseSyncRounds`) is evaluated
+    before any dispatch, so an exhausted budget blocks without launching the
+    LLM.
 
-| AC | Implementation |
-|---|---|
-| CI includes a deterministic concurrency/race job | `.github/workflows/test.yml` `race` job: `go vet ./...`, `go test -race ./...`, `go build ./...` on `ubuntu-latest` (same triggers as the existing `check` job). |
-| CI runs the end-to-end fixtures | `integration` job: `go test -race ./test/endtoend/ -count=1` (`-count=1` defeats result caching; `git` install step guards runner images without it). Optional `smoke` job (manual dispatch, `continue-on-error`) builds + `version` on a real `ubuntu-24.04-arm` runner; degrades to a non-blocking skip when the label is unavailable. |
-| No cross-project state leakage, duplicate PRs, or unsafe merges (E2E) | `TestE2ESameIssueNumber`: two projects process issue **#1** concurrently in one Supervisor — same issue number, disjoint trees. Asserts: per-project `state.json` (issue number + repo scoped), worktree under each project's own dir, live session files, registry header in `Supervisor.Status()`, terminal durable handoff `local_verify→review` per project, immutable `merge_policy: manual`, and canonical `plan.md` reports carrying only the owning project's model output (stub `pi` echoes `--model` into the assistant text — sibling output in a report would be a cross-project leak). `TestE2ERestartTwoProjects`: after a restart, a completed handoff is honored (no plan replay — no `plan-*.jsonl` session for the recovered project) and a mid-`implement` project continues from its phase. |
-| Failures are classified and surfaced for the correct project (E2E) | `TestE2EProjectFailureIsolation`: project alpha's model is a stub that exits 1 with deterministic stderr `simulated provider failure`. Asserts alpha blocks on `plan` with that error in **its own** durable state while sibling beta (holding its live session) is untouched, then beta runs independently to its own terminal state with a clean plan report (no trace of alpha's failure). `TestE2ETwoInstancesOneToken` covers the coordination half: standalone fail-closed (`unsafe concurrent control` refusal for a second supervisor over the same state root) and distributed fencing — instance 2 is blocked with `fenced: issue #42 lease held by <owner>` **before** any work (no checkout, no session, no artifacts), the lease owner never changes, instance 1 releases all leases on `Close`, and the fenced instance stays blocked (no silent standalone degradation). |
-| Concurrency is deterministic (E2E) | `TestE2ETwoBackendsConcurrent`: two projects bound to two distinct `openai-compatible` backends (loopback `httptest` `/models` stubs double as the pre-flight target) hold their slots **simultaneously** — `Supervisor.Status()` pool section shows exactly two `held=1/1` backends — proving the pool serializes per backend, not across backends. `TestE2ECapacityOneQueue`: one shared capacity-1 backend — exactly one live session at a time, the queued project starts only when the holder releases (FIFO handoff), winner strictly past `plan` while the loser holds. Stub hold/live files (`PI_STUB_HOLD_DIR`/`PI_STUB_LIVE`) make the overlap window observable and release-deterministic. |
-| Migration behavior proven end-to-end (E2E) | `TestE2ELegacyMigration`: a pre-#18 root (`state.json`, `artifacts/`, `worktrees/`, `sessions/`, `pi/`, `config-manual-reset.json`) with exactly one enabled project migrates into `<root>/<id>/` with a byte-for-byte `state.json.bak-*` root backup (legacy `pi/` moves with the project; the root `pi/agent` regenerated by `SyncManagedPi` is expected and asserted); a second start is idempotent (no extra backup); corrupt root `state.json` fails explicitly (`unreadable`, file left in place, nothing moved, no project tree); ambiguous root (two enabled projects) fails explicitly (`ambiguous`, nothing moved, root entries intact). |
-| Documented multi-project deployment path (Raspberry controller + Mac Studio inference + optional second server) | `docs/multi-project-deploy.md` (new): topology diagram and rules (one supervisor per host owns the whole registry; one bot token per gateway without coordination; remote oMLX inference with fail-closed pre-flight, no silent local fallback; env-reference keys only), safe pilot config (`auto_merge: false` default), capacity/concurrency knob table, doctor pre-flight, rollback. `docs/multi-project.md`: capacity semantics (per-backend / per-project / global caps, FIFO + priority scheduling, `0 = unenforced`, `nil` pool no-op) + coverage pointer. `config.example.yaml`: stale "ONE project at a time" sentence corrected to the current Supervisor contract + deployment pointer. `README.md`: runbook link. |
-| Operator smoke checklist covers the Linux ARM64 + remote oMLX workflow | `docs/smoke-test-checklist.md` section 15 "Multi-project smoke": controller pre-flight (`GOOS/GOARCH=linux/arm64`, doctor endpoint `OK`, `auto_merge: false`, env-reference key), registry/isolation checks (`/projects`, same-issue-number disjoint trees, scoped notifications), failure isolation + restart (no handoff replay, no duplicate PR), concurrency (`held=<n>/<max>` never exceeds the cap), optional distributed second server (single poller, single issue processor, fenced instance does zero work until `/retry`). |
+- `internal/autopilot/autopilot_test.go`
+  - Replaced `TestBaseSyncDetectsBehindHeadRebasesAndAbortsConflicts` with
+    `TestBaseSyncDetectsBehindHeadRebasesAndLeavesConflictsForLLM` (conflict
+    path now asserts the typed error + conflicted state left in place; clean
+    path assertions preserved).
+  - New unit tests (stub `pi`/`gh` shell scripts on `PATH`; real `git` over a
+    temporary bare origin):
+    - `TestRebaseConflictPromptNamesFilesAndForbidsDestructiveCommands`
+    - `TestResolveRebaseConflictSuccess` (resolved file keeps both sides;
+      rebase finished; branch ahead)
+    - `TestResolveRebaseConflictAbortIsFailedRound` (LLM aborts → failed
+      round, branch restored to pre-rebase SHA)
+    - `TestResolveRebaseConflictLeftInProgressIsFailedRound` (LLM leaves
+      rebase in progress → Go aborts it, round fails)
+    - `TestResolveRebaseConflictUsesImplementProfileAndWritableTools`
+      (invocation evidence: implement provider/model, writable `--tools`)
+    - `TestPrepareIssueBranchResolvesConflictBeforeImplement`
+    - `TestMergePhaseConflictResolutionTransitionsToLocalVerify` (full
+      merge step: stub gh PR OPEN at pre-rebase SHA, stub pi resolves;
+      asserts `local_verify` transition, one round consumed, reviewed
+      fingerprint cleared, durable handoff `merge → local_verify` with the
+      conflict report)
+    - `TestMergePhaseConflictBudgetExhaustedBlocks` (exhausted budget blocks
+      with the manual-resolution guidance and never dispatches the LLM)
+    - `TestMergePhaseFailedConflictResolutionBurnsBudget` (failed attempt
+      still consumes the round; phase stays `merge`; branch restored)
 
-## Changed files
+- `internal/autopilot/coordination_test.go` (rework fix — see below)
+  - `TestTelegramPollExcludesSecondInstance`: joined the two `telegram.Poll`
+    goroutines (done channels, waited after `cancel()`) before the test
+    returns. Test-only teardown fix for a pre-existing race; no production
+    code or test assertions changed.
 
-New:
-- `test/endtoend/e2e_test.go` — stub `pi` (JSONL `message_end` + `agent_settled`,
-  assistant text echoes `--model`, `PI_STUB_LIVE` live markers,
-  `PI_STUB_HOLD_DIR` release/done hold semantics, `stub-fail` model exit-1) and
-  stub `gh` (`repo view` echoes `nameWithOwner` + default branch; `repo clone`
-  clones `$PI_STUB_ORIGIN`; everything else fails loudly) + seven fixtures:
-  `TestE2ESameIssueNumber`, `TestE2ETwoBackendsConcurrent`,
-  `TestE2ECapacityOneQueue`, `TestE2EProjectFailureIsolation`,
-  `TestE2ERestartTwoProjects`, `TestE2ELegacyMigration`,
-  `TestE2ETwoInstancesOneToken`. Helpers: bounded `waitUntil`, durable-state
-  readers, lease-store inspection, git bare-origin/checkout seeding.
-- `docs/multi-project-deploy.md` — documented deployment runbook (issue #25).
+- `test/endtoend/e2e_test.go`
+  - Shared stubs extended (opt-in, existing fixtures unaffected):
+    - stub `pi`: when `PI_STUB_RESOLVE_CONFLICT` is set and the session
+      prompt (the argument after `--`) asks to resolve the rebase conflict,
+      the stub plays the implementation LLM (writes the merged file,
+      `git add`, `GIT_EDITOR=true git rebase --continue`).
+    - stub `gh`: `pr view` answered from `PI_STUB_PR_HEAD` /
+      `PI_STUB_PR_CLOSES` env (OPEN, non-draft, base `main`, standalone
+      `Closes #N` body).
+  - New `TestE2EConflictResolution` (plan §4.5): full supervisor run from a
+    seeded `merge` phase (auto policy, OPEN PR at the pre-rebase SHA, feature
+    branch one commit behind a conflicting main move). Asserts: the pipeline
+    settles on the deterministic `review` block; exactly one base-sync round
+    consumed; terminal handoff `local_verify → review` (auto); a merge-phase
+    attempt report records `LLM conflict resolution`; an `implement-`
+    session was recorded; the local branch now contains `origin/main`, HEAD
+    moved, and the resolved file keeps both sides. (The remote branch is
+    updated by the publication stage, which this deterministic fixture never
+    reaches — review blocks without a DECISION line.)
 
-Modified:
-- `.github/workflows/test.yml` — `race`, `integration`, optional `smoke` jobs
-  (existing `check`, `cross`, `cross-arm64` untouched).
-- `config.example.yaml` — multi-project section: corrected supervisor sentence,
-  deployment pointer (comments only; YAML payload unchanged).
-- `docs/multi-project.md` — `priority` note now states the pool FIFO tie-break;
-  new "Inference Capacity & Concurrency (issue #20)" and "Deployment &
-  Regression Coverage (issue #25)" sections.
-- `docs/smoke-test-checklist.md` — new section 15 (multi-project smoke for the
-  Raspberry + Mac Studio topology); checklist summary renumbered to 16.
-- `README.md` — runbook bullet linking `docs/multi-project-deploy.md`.
-- `implementation.md` — this file (replaces the stale issue #24 record).
+## Acceptance criteria mapping (plan.md)
 
-Production code (`internal/`, `cmd/`): **no changes.**
+- AC-1 (distinguish clean rebase vs content conflict): `rebaseIssueBranch`
+  returns `*RebaseConflictError` with the unmerged file list only when
+  `--diff-filter=U` is non-empty; conflicted state left in place; any other
+  failure aborts as before. Covered by
+  `TestBaseSyncDetectsBehindHeadRebasesAndLeavesConflictsForLLM`.
+- AC-2 (implementation-LLM dispatch with constrained prompt):
+  `resolveRebaseConflict` runs one `implement`-role session with
+  `rebaseConflictPrompt` (names files; forbids reset/clean/checkout -f,
+  commit, push, gh). Covered by `TestRebaseConflictPromptNamesFilesAndForbidsDestructiveCommands`
+  and `TestResolveRebaseConflictUsesImplementProfileAndWritableTools`.
+- AC-3 (round budget): the merge-phase attempt consumes `BaseSyncRounds` on
+  success or failure; exhaustion blocks before any dispatch with the
+  existing manual-resolution guidance. Covered by
+  `TestMergePhaseConflictResolutionTransitionsToLocalVerify`,
+  `TestMergePhaseFailedConflictResolutionBurnsBudget`,
+  `TestMergePhaseConflictBudgetExhaustedBlocks`.
+- AC-4 (successful resolution re-enters verification): transition to
+  `local_verify` with `ReviewedFingerprint` cleared; handoff kind
+  `LLM conflict resolution`; operator notification. Covered by the merge
+  phase test and the E2E fixture (terminal `local_verify → review` handoff).
+- AC-5 (Go is authoritative): post-session inspection — rebase in progress
+  → abort + fail; dirty tree → fail; still behind base → fail. Covered by
+  `TestResolveRebaseConflictAbortIsFailedRound`,
+  `TestResolveRebaseConflictLeftInProgressIsFailedRound`.
+- AC-6 (no elevated permissions / no new config): reuses the `implement`
+  profile and writable tool set; no config key added. Covered by
+  `TestResolveRebaseConflictUsesImplementProfileAndWritableTools` (asserts
+  the exact `--tools` list and the configured implement provider/model).
 
-## Local verification (all run from repository root)
+## Design decisions
 
-| Command | Result |
-|---------|--------|
-| `go vet ./...` | PASS |
-| `go test ./...` | PASS (ok cmd/pi-autopilot, internal/autopilot, internal/semver, test/endtoend) |
-| `go build ./...` | PASS |
-| `go test -race ./...` | PASS |
-| `go test -race ./test/endtoend/ -count=1` | PASS (7 fixtures, ~8s; repeated runs stable) |
+- **State-based conflict detection** (`git diff --name-only --diff-filter=U`
+  after a failed `git rebase`) rather than parsing stderr: deterministic,
+  locale-independent, and exact about which files are conflicted.
+- **`rebaseInProgress` via absolute git dir + stat**: `git rev-parse
+  --verify .git/rebase-merge` is unreliable for directory state and for
+  worktrees; stat on `rebase-merge`/`rebase-apply` under the resolved git
+  dir covers both rebase modes.
+- **Failed attempts burn the round budget**: without this, a poison conflict
+  could be retried forever (the budget would only cap successful syncs).
+- **Implement-phase conflicts resolve without round budget**:
+  `prepareIssueBranch` is a one-shot preparation step bounded by
+  `MaxStageRetries`, and consuming base-sync rounds there would double-count
+  work that the merge phase may redo.
+- **No push in the merge-phase conflict path**: matches the existing clean
+  base-sync behavior — the publication stage owns the force push of the
+  rebased head after re-verification.
 
-Skipped commands: none — every required command ran and passed.
+## Rework evidence: `go test ./...` failure in the prior local_verify run
 
-## Notes / deviations from the plan
+The previous local_verify run failed ONLY `go test ./...` (`FAIL
+github.com/javimartin/pi-autopilot/internal/autopilot`) while `go test -race
+./...` passed moments later. The verify log pinpoints a single
+non-assertion failure:
 
-- The plan allowed one additive production seam (`autopilot.NewAppForTest`).
-  It was **not** needed: the exported `NewSupervisor`/`Work`/`Close` boundary
-  plus external stub binaries cover every fixture deterministically.
-- The E2E package runs under both `go test ./...` and the dedicated
-  `go test ./test/endtoend/` path (no build tag): it is fast (~7s), hermetic,
-  and passing in both places is the desired double coverage. The plan's intent
-  ("dedicated CI job for the fixtures") is met by the `integration` job.
-- The deterministic stub review output carries no `DECISION` line, so every
-  fixture pipeline terminates at the stable `blocked`/`review` state; fixtures
-  assert on that terminal state (handoff `local_verify→review`, scoped
-  `last_error`) rather than on intermediate phases, keeping them race-free.
+```
+--- FAIL: TestTelegramPollExcludesSecondInstance (0.72s)
+    testing.go:1619: TempDir RemoveAll cleanup: unlinkat ...
+    /TestTelegramPollExcludesSecondInstance2322435206/003: directory not empty
+```
+
+Root cause: a pre-existing latent test race, unrelated to the issue-#44 code
+paths. The test starts two `telegram.Poll` goroutines and ends by cancelling
+the context without joining them. The holder poller runs a tight
+`pollLeaseOK → PollLease` loop that writes the `newFSStore` temp dir (tempdir
+`003` in the test's numbering, after `ghLogFixture`'s two); a lease write
+landing inside the `t.TempDir` RemoveAll window fails cleanup with
+ENOTEMPTY. The new issue-#44 tests add real-git/stub-pi load to the package
+run, shifting timing so the race manifested in that run.
+
+Fix: join both pollers after `cancel()` (done channels) before any assertion
+or test return — deterministic teardown. Verified with
+`go test -count=25 -run TestTelegramPollExcludesSecondInstance` (all green)
+plus repeated full-suite runs below.
+
+## Verification
+
+All commands run from the repository root of the issue worktree (branch
+`autopilot/issue-44`), before any commit/push (Go owns those):
+
+- `go vet ./...` — PASS
+- `go build ./...` — PASS
+- `go test ./...` — PASS, run twice with `-count=1` after the rework fix
+  (cmd/pi-autopilot, internal/autopilot, internal/semver, test/endtoend)
+- `go test -race ./...` — PASS
+- `go test -race ./test/endtoend/ -count=1` — PASS
+- `make build` / `make test` — PASS (the Makefile entrypoints the verify
+  phase resolves to)
+
+No listed command was skipped. No unrelated work was touched; the stale
+issue-#25 `implementation.md` was replaced with this report.
