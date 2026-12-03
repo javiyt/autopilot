@@ -503,6 +503,12 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 		// A final message cut off at the output token limit is incomplete
 		// stage output; accepting it would let a truncated report or a
 		// missing required marker pass as a finished stage.
+		// Deterministic execution kind (issue #22): truncation is not an OOM
+		// signal. Assigning the kind here stops the post-chain
+		// ClassifyFailure from running on this message: the memory/context
+		// regex matches "output token limit" and would misroute the stage to
+		// the OOM counter (which only a manual /retry resets).
+		result.FailureKind = "execution"
 		result.Err = errors.New("Pi final assistant message was cut off at the output token limit (stopReason=length); the stage output is incomplete")
 	} else if strings.TrimSpace(result.Text) == "" {
 		result.Err = errors.New("Pi returned no final assistant text")

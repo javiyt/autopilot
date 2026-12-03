@@ -1083,6 +1083,7 @@ func (a *App) beginIssue(issue Issue, queue []int) error {
 		s.BaseBranch, s.ReviewedFingerprint, s.PublishedFingerprint, s.PublishedSHA = "", "", "", ""
 		s.CIStartedAt = time.Time{}
 		s.CIRerunAt = time.Time{}
+		s.CIRunResetSHA = ""
 		// Per-issue remote-outage episode and OOM counter reset with every
 		// issue (issue #6): a new task starts with a clean outage state.
 		s.RemoteOutageSince = time.Time{}

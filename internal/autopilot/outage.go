@@ -146,7 +146,11 @@ func ClassifyStageError(err error, preflight *RemoteCheckResult) FailureClass {
 // with ClassifyFailure so mid-run provider errors surface correctly.
 func failureKindOf(err error) string {
 	text := err.Error()
-	for _, kind := range []string{"connection/transient", "memory/context", "process-killed (possible OOM)"} {
+	// "execution" is emitted deterministically by RunPi (e.g. a stopReason
+	// length truncation, issue #22). Recognize it here so the text is never
+	// re-derived through ClassifyFailure: the truncation message contains
+	// "token limit", which the memory/context regex would match.
+	for _, kind := range []string{"execution", "connection/transient", "memory/context", "process-killed (possible OOM)"} {
 		if strings.Contains(text, "("+kind+")") {
 			return kind
 		}

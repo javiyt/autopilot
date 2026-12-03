@@ -493,11 +493,12 @@ func (a *App) prForBranch(ctx context.Context, branch string) (int, error) {
 }
 
 type CheckSummary struct {
-	Pending     bool
-	Failed      bool
-	Success     bool
-	Details     string
-	FailedLinks []string
+	Pending      bool
+	Failed       bool
+	Success      bool
+	Details      string
+	FailedLinks  []string
+	PendingLinks []string
 }
 
 func ParseChecks(data []byte) (CheckSummary, error) {
@@ -530,6 +531,9 @@ func ParseChecks(data []byte) (CheckSummary, error) {
 		default:
 			status.Pending, status.Success = true, false
 			status.Details += c.Name + ": " + c.Bucket + "/" + c.State + "; "
+			if c.Link != "" {
+				status.PendingLinks = append(status.PendingLinks, c.Link)
+			}
 		}
 	}
 	return status, nil

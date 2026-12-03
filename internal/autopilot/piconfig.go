@@ -29,6 +29,10 @@ const piModelsSchema = "https://pi.dev/schemas/models.schema.json"
 
 type piModel struct {
 	ID string `json:"id"`
+	// MaxTokens is emitted when set (issue #22): without it Pi falls back to
+	// its 16384 default output cap and thinking-heavy stages end at
+	// stopReason=length.
+	MaxTokens int `json:"maxTokens,omitempty"`
 }
 
 type piProvider struct {
@@ -293,17 +297,29 @@ func BuildManagedModelsJSON(cfg Config) ([]byte, error) {
 		}
 		return prov
 	}
-	addModel := func(key, id string) {
+	// addModel registers one model under one provider key. The same model
+	// id may be registered by several roles; an unset cap (0) carries no
+	// opinion and merges with any explicit cap, but two role profiles that
+	// resolve to the same endpoint with different explicit caps is a config
+	// error (one endpoint serves one cap).
+	addModel := func(key, id string, maxTokens int) error {
 		prov := providers[key]
 		if prov == nil {
-			return
+			return nil
 		}
-		for _, m := range prov.Models {
-			if m.ID == id {
-				return
+		for i := range prov.Models {
+			if prov.Models[i].ID == id {
+				if maxTokens != 0 && prov.Models[i].MaxTokens != 0 && prov.Models[i].MaxTokens != maxTokens {
+					return fmt.Errorf("model %q under provider %q has conflicting max_tokens: %d vs %d", id, key, prov.Models[i].MaxTokens, maxTokens)
+				}
+				if maxTokens != 0 {
+					prov.Models[i].MaxTokens = maxTokens
+				}
+				return nil
 			}
 		}
-		prov.Models = append(prov.Models, piModel{ID: id})
+		prov.Models = append(prov.Models, piModel{ID: id, MaxTokens: maxTokens})
+		return nil
 	}
 
 	roles := sortedModelRoles(cfg)
@@ -329,7 +345,9 @@ func BuildManagedModelsJSON(cfg Config) ([]byte, error) {
 			continue
 		}
 		for key := range providers {
-			addModel(key, m)
+			if err := addModel(key, m, 0); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -364,7 +382,7 @@ func registerProfileInRegistry(
 	where string,
 	roleIDs map[string]bool,
 	ensure func(string) *piProvider,
-	addModel func(key, id string),
+	addModel func(key, id string, maxTokens int) error,
 ) error {
 	if p.Provider == "" {
 		return fmt.Errorf("models.%s.provider is required", where)
@@ -395,8 +413,7 @@ func registerProfileInRegistry(
 		prov.APIKey = cred.Ref
 	}
 	roleIDs[p.ID] = true
-	addModel(key, p.ID)
-	return nil
+	return addModel(key, p.ID, p.MaxTokens)
 }
 
 func (p *piProvider) hasModel(id string) bool {
