@@ -305,6 +305,52 @@ models:
 #   api_key: "${SEARXNG_API_KEY}"
 #   timeout_seconds: 120
 
+# ======================= WEB RESEARCH (OPTIONAL, DEFAULT OFF) =======================
+#
+# Native web research (issue #49): search + bounded fetch for read-only stage
+# sessions. Absent or enabled: false = today's behavior exactly.
+#
+# Unlike web_search (an npm/git-pinned third-party extension), this is a
+# SUPERVISOR-GENERATED entry: the JS entry is built-in (go:embed) and
+# installed by the supervisor under the managed agent dir with a hash manifest
+# (webresearch.json). No npm fetch, no third-party code, no MCP server, no
+# extra inference.
+#
+# When enabled:
+#   - `search.backend` is `searxng` in Phase 1 (4get/camofox are Phase 2).
+#   - `search.backend_url` is the SearXNG instance (http/https only).
+#   - `allowed_roles` may only name read-only roles (investigate, plan,
+#     verify, triage, chat); write-capable roles are rejected at config load.
+#   - Allowed roles get the generated entry via one explicit -e plus the
+#     `web_research` tool in --tools; the sidecar is loopback-only
+#     (127.0.0.1) and session-scoped; its bearer token travels ONLY in the
+#     Pi child environment (PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL / _TOKEN),
+#     never in argv.
+#   - Retrieval is https-only unless a host is listed in http_exceptions
+#     (exact host or host:port, loopback recommended); redirects are bounded,
+#     scheme downgrades are blocked, credentials never cross hosts, and
+#     fetched bodies are capped (fetch_max_bytes, default 1 MiB).
+#   - Failures are bounded and classified (fetch-timeout / fetch-tls-validation
+#     / fetch-status / fetch-blocked / search-timeout / search-auth /
+#     search-unavailable / budget-exhausted / provider-error) — never raw
+#     network output, never a panic.
+#   - Fetched/searched content is untrusted data via --append-system-prompt.
+#   - Standalone probes: ./pi-autopilot research search <query> and
+#     ./pi-autopilot research fetch <url> (require enabled: true).
+#
+# web_research:
+#   enabled: false
+#   allowed_roles: [investigate, plan]
+#   search:
+#     backend: searxng
+#     backend_url: http://searxng:8080
+#     api_key: "${SEARXNG_API_KEY}"   # env reference (preferred) or literal (child env only)
+#   max_results: 8          # 1..50, default 8
+#   fetch_max_bytes: 1048576  # 1024..10485760, default 1 MiB
+#   per_task_provider_budget: 5  # 1..100 provider calls per task, default 5
+#   timeout_seconds: 120    # 5..600, default 120
+#   http_exceptions: []     # e.g. ["127.0.0.1:8080"] — plain http allowlist
+
 # ======================= ALLOWED MODELS LIST (Telegram) =======================
 #
 # List of models that can be changed via Telegram (/use <role> <model>)

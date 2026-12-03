@@ -239,6 +239,13 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	if !readOnly {
 		tools = "read,grep,find,ls,bash,edit,write"
 	}
+	// Extension entries and data-only directives for roles granted an
+	// extension tool (issue #7 web_search, issue #49 web_research). A plain
+	// --tools list replaces the whole selection, so extra tools a loaded
+	// extension registers are never declared to the model.
+	var extEntries []string
+	var untrustedDirectives []string
+	var researchSidecar *webResearchSidecar
 	if cfg.WebSearchRoleAllowed(role) {
 		// Fail closed: the pinned extension must be installed and hash-
 		// verified before the session starts (runStageIn pre-flight re-syncs
@@ -250,7 +257,36 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 			return result
 		}
 		tools += "," + webSearchToolName
-		args = append(args, "-e", entry, "--append-system-prompt", webSearchUntrustedDirective)
+		extEntries = append(extEntries, entry)
+		untrustedDirectives = append(untrustedDirectives, webSearchUntrustedDirective)
+	}
+	if cfg.WebResearchRoleAllowed(role) {
+		// Fail closed (issue #49, AC-3): the supervisor-generated entry must
+		// exist and hash-verify; the loopback-only sidecar must be up before
+		// the session starts (runStageIn pre-flight re-syncs the entry).
+		entry, err := webResearchEntry(cfg)
+		if err != nil {
+			result.Err = fmt.Errorf("web research extension unavailable for role %s: %w", role, err)
+			result.FailureKind = "execution"
+			return result
+		}
+		sc, err := startWebResearchSidecar(cfg)
+		if err != nil {
+			result.Err = fmt.Errorf("web research sidecar unavailable for role %s: %w", role, err)
+			result.FailureKind = "execution"
+			return result
+		}
+		researchSidecar = sc
+		defer sc.shutdown()
+		tools += ",web_research"
+		extEntries = append(extEntries, entry)
+		untrustedDirectives = append(untrustedDirectives, webResearchUntrustedDirective)
+	}
+	for _, entry := range extEntries {
+		args = append(args, "-e", entry)
+	}
+	if len(untrustedDirectives) > 0 {
+		args = append(args, "--append-system-prompt", strings.Join(untrustedDirectives, "\n"))
 	}
 	args = append(args, "--tools", tools)
 	args = append(args, "--", prompt)
@@ -261,6 +297,15 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	// user's global ~/.pi/agent is never touched. Managed variables win over
 	// inherited environment values.
 	c.Env = piChildEnv(cfg)
+	// Native web research (issue #49): the generated entry reaches the
+	// supervisor sidecar through per-session loopback env vars only — a
+	// fresh random bearer token per session, never argv, disk, or logs.
+	if researchSidecar != nil {
+		c.Env = append(c.Env,
+			"PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL="+researchSidecar.url,
+			"PI_AUTOPILOT_WEBRESEARCH_SIDECAR_TOKEN="+researchSidecar.token,
+		)
+	}
 	stdout, err := c.StdoutPipe()
 	if err != nil {
 		result.Err = err

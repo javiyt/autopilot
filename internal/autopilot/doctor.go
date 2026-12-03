@@ -157,6 +157,32 @@ func ManagedDoctor(parent context.Context, cfg Config) (string, error) {
 		lines = append(lines, "web search extension: verified (sha256 "+h[:12]+"...)")
 		lines = append(lines, "web search key source: "+webSearchKeySource(cfg))
 	}
+	// Native web research state (issue #49): report the generated entry,
+	// the verified hash state and the key *source* only — never the key
+	// value. SyncManagedPi above already synced the managed install.
+	wr := cfg.WebResearch
+	if !wr.Enabled {
+		lines = append(lines, "web research: disabled")
+	} else {
+		wrManifest, wrEntry := webResearchPaths(cfg)
+		data, err := os.ReadFile(wrManifest)
+		if err != nil {
+			return "", fmt.Errorf("web research manifest missing (%s): re-run setup", wrManifest)
+		}
+		var wm webResearchManifest
+		expected := webResearchEntryHash()
+		if err := json.Unmarshal(data, &wm); err != nil || wm.Source != webResearchBuiltinSource || wm.SHA256 != expected {
+			return "", fmt.Errorf("web research manifest is stale or unreadable: re-run setup")
+		}
+		wh, err := hashDir(wrEntry)
+		if err != nil || wh != expected {
+			return "", fmt.Errorf("web research entry content no longer matches the pinned hash: re-run setup")
+		}
+		lines = append(lines, "web research: enabled (roles: "+strings.Join(wr.AllowedRoles, ", ")+")")
+		lines = append(lines, "web research entry: verified (sha256 "+wh[:12]+"...)")
+		lines = append(lines, "web research backend: "+wr.Search.Backend+" ("+wr.Search.BackendURL+")")
+		lines = append(lines, "web research key source: "+webResearchKeySource(cfg))
+	}
 	// Live remote endpoint/model check (issue #5): unreachable or
 	// auth-failed remote endpoints are a hard doctor failure so the operator
 	// gets a fix before a stage burns an attempt; a model missing from an

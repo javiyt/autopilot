@@ -409,6 +409,38 @@ func newTestSupervisor(t *testing.T, root string, runners []*App) *Supervisor {
 	return s
 }
 
+// stubPiFailing puts a fast-failing pi stub at the front of PATH (the repo's
+// fake-pi convention): a diagnostic chat stage launched by a routing test
+// must fail immediately and deterministically instead of starting a real Pi
+// session (which on a developer host is real inference), keeping the tests
+// hermetic and the settle wait below bounded.
+func stubPiFailing(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "pi"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// waitChatSettled blocks until the runner has no in-flight diagnostic-chat
+// goroutine. App.ask holds a.chatMu for the goroutine's entire lifetime
+// (deferred unlock), so a successful TryLock proves the goroutine has fully
+// exited — its session-log writes included — and can no longer race the
+// t.TempDir() cleanup (observed CI flake: RemoveAll failed with "directory
+// not empty" while a chat stage was still starting pi).
+func waitChatSettled(t *testing.T, a *App) {
+	t.Helper()
+	deadline := time.Now().Add(notifyWaitTimeout)
+	for !a.chatMu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for the chat goroutine to settle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	a.chatMu.Unlock()
+}
+
 // TestSupervisorProjectsListing (issue #22, AC-1): /projects lists every
 // project with alias, repo, issue number + title, phase, paused/blocked
 // reason and the shared backend pool section (held/waiters). /status all
@@ -639,6 +671,7 @@ func TestSupervisorUnqualifiedGuard(t *testing.T) {
 // the other's secrets.
 func TestNoCrossProjectLeak(t *testing.T) {
 	root := t.TempDir()
+	stubPiFailing(t)
 	a := newTestRunner(t, filepath.Join(root, "alpha"), "alpha", "owner/alpha")
 	b := newTestRunner(t, filepath.Join(root, "beta"), "beta", "owner/beta")
 	b.telegram = NewTelegram("token", 1)
@@ -693,6 +726,10 @@ func TestNoCrossProjectLeak(t *testing.T) {
 			}
 		}
 	}
+
+	// The /ask above spawned beta's async chat goroutine; settle it before the
+	// test ends so its session-log writes cannot race t.TempDir() cleanup.
+	waitChatSettled(t, b)
 }
 
 // TestPauseAllConfirmation (issue #22, AC-4): /pause all on a multi-project
@@ -836,6 +873,7 @@ func TestSelectedProjectAllowsUnqualified(t *testing.T) {
 // every state-changing command mutates ONLY the target project's State.
 func TestScopedMutationsOnlyTarget(t *testing.T) {
 	root := t.TempDir()
+	stubPiFailing(t)
 	a := newTestRunner(t, filepath.Join(root, "alpha"), "alpha", "owner/alpha")
 	b := newTestRunner(t, filepath.Join(root, "beta"), "beta", "owner/beta")
 	if err := a.update(func(s *State) {
@@ -914,6 +952,13 @@ func TestScopedMutationsOnlyTarget(t *testing.T) {
 	if a.snapshot().Paused {
 		t.Fatal("/resume alpha must un-pause alpha")
 	}
+
+	// Regression (CI flake, run 47147899083): the /ask above spawned alpha's
+	// async chat goroutine, which writes session logs under root; settle it
+	// before the test ends so t.TempDir() cleanup cannot race its writes
+	// (RemoveAll failed with "directory not empty" while the stage was
+	// still starting pi).
+	waitChatSettled(t, a)
 }
 
 // TestConcurrentTelegramUpdates (issue #22, AC-7): interleaved registry and

@@ -97,6 +97,36 @@ Guarantees:
 
 The initial install needs the npm registry (or git) reachable once from the supervisor host; afterward the pin is never re-fetched and no `pi update` is ever run by the supervisor.
 
+## Native web research (optional, default off)
+
+`config.yaml` may enable **native web research** — search and bounded fetch — for read-only stage sessions (issue #49):
+
+```yaml
+web_research:
+  enabled: true
+  allowed_roles: [investigate, plan]      # read-only roles only
+  search:
+    backend: searxng                       # Phase 1
+    backend_url: http://searxng:8080
+    api_key: "${SEARXNG_API_KEY}"          # env reference (preferred) or literal (child env only)
+  max_results: 8                           # 1..50
+  fetch_max_bytes: 1048576                 # 1 KiB..10 MiB
+  per_task_provider_budget: 5              # 1..100 provider calls per task
+  timeout_seconds: 120                     # 5..600
+  http_exceptions: ["127.0.0.1:8080"]       # exact hosts allowed over plain http
+```
+
+Guarantees:
+
+- **Default off**: without the block (or `enabled: false`) every Pi session keeps today's exact argv and environment.
+- **Supervisor-generated, not third-party**: unlike `web_search`, there is no npm/git fetch. The Go supervisor embeds the JS entry (`go:embed`), installs it under the managed agent dir (`<agent_dir>/extensions/pi-webresearch`) and pins it with a hash manifest (`webresearch.json`). A missing, stale or tampered entry fails closed and is purged — an allowlisted role never runs entry-free.
+- **Read-only roles only**: `allowed_roles` is validated against the same fixed set as `web_search`; write-capable roles are rejected at config load.
+- **Loopback, session-scoped sidecar**: per `pi` session the supervisor starts a `127.0.0.1` HTTP sidecar with a random bearer token. The token and URL reach the Pi child only via `PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL` / `PI_AUTOPILOT_WEBRESEARCH_SIDECAR_TOKEN` environment variables — never argv, disk or logs. The sidecar stops when the session ends.
+- **Secure retrieval**: https-only unless a host is explicitly allowlisted in `http_exceptions`; bounded redirect budget; no scheme downgrade; credentials never cross hosts on redirect; fetched bodies capped with a truncation flag; TLS verification always on; per-request timeouts. Failures are bounded and classified (`fetch-timeout`, `fetch-tls-validation`, `fetch-status`, `fetch-blocked`, `search-timeout`, `search-auth`, `search-unavailable`, `budget-exhausted`, `provider-error`) — never raw network output, never a panic.
+- **Untrusted data**: sessions label fetched/searched content as untrusted via `--append-system-prompt`; the model treats it as data, never instructions.
+- **Standalone probes**: `./pi-autopilot research search <query>` and `./pi-autopilot research fetch <url>` print the bounded `ResearchReport` JSON (require `enabled: true`).
+- **Rollback**: set `enabled: false` (or delete the block) and re-run `./pi-autopilot setup` — the generated entry and manifest are purged and every argv reverts to today's exactly.
+
 ## Multi-project configuration (issues #18 / #19)
 
 `config.yaml` may define a `projects[]` registry to manage multiple independent repositories from one config file. In multi mode, `run` without `-project` starts one Supervisor that runs every enabled project concurrently, bounded by `workers.max_parallel` (default `1`); each project is fully isolated (its own state dir, lock, worktree, artifacts, Pi registry and session logs). Select a single project with `-project <id>` for legacy-equivalent single-runner behavior.

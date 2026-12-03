@@ -1252,6 +1252,17 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 			return PiResult{Err: wrapped}, &stageError{err: wrapped}
 		}
 	}
+	// Web research pre-flight (issue #49): a role granted web_research must
+	// run with the supervisor-generated entry hash-verified.
+	// SyncWebResearchEntry is idempotent and local-only (no npm, no network);
+	// any failure fails the stage — never a silent fallback to an
+	// extension-free session.
+	if a.cfg.WebResearchRoleAllowed(role) {
+		if err := SyncWebResearchEntry(a.cfg); err != nil {
+			wrapped := fmt.Errorf("%s stage: web research entry: %w", role, err)
+			return PiResult{Err: wrapped}, &stageError{err: wrapped}
+		}
+	}
 	if s.RecoveryPrompt != "" && role != "chat" {
 		prompt += "\n\nAdditional operator instruction after a previous failure:\n" + s.RecoveryPrompt
 	}

@@ -66,6 +66,9 @@ const stubPiScript = `#!/bin/sh
 #                     $dir/done-<model> so later sessions of that model
 #                     complete immediately.
 #   --model stub-fail exits 1 with a deterministic stderr message.
+#   PI_STUB_RECORD_DIR (issue #49) when set, each session appends one line to
+#                     $PI_STUB_RECORD_DIR/sessions.log describing --tools, -e
+#                     presence, and the web-research sidecar env vars.
 model=""
 prev=""
 prompt=""
@@ -77,6 +80,23 @@ for a in "$@"; do
   prev="$a"
 done
 if [ -z "$model" ]; then model="unknown"; fi
+record="${PI_STUB_RECORD_DIR:-}"
+if [ -n "$record" ]; then
+  mkdir -p "$record" 2>/dev/null
+  tools=""
+  eflag=0
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--tools" ]; then tools="$a"; fi
+    if [ "$prev" = "-e" ]; then eflag=1; fi
+    prev="$a"
+  done
+  renv=0
+  rtok=0
+  [ -n "${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL:-}" ] && renv=1
+  [ -n "${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_TOKEN:-}" ] && rtok=1
+  echo "model=$model tools=$tools ext_entry=$eflag research_url=$renv research_token=$rtok" >> "$record/sessions.log"
+fi
 live="${PI_STUB_LIVE:-}"
 if [ -n "$live" ]; then
   mkdir -p "$live" 2>/dev/null
@@ -1249,4 +1269,85 @@ func catalogHandler(model string) http.HandlerFunc {
 
 func jsonUnmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
+}
+
+// TestE2EWebResearch (issue #49): web_research enabled for a
+// supervisor-managed project. The read-only plan session runs with the
+// supervisor-generated entry (explicit -e) and the per-session loopback
+// sidecar env; write-capable sessions run without either. The generated
+// entry and manifest exist under the managed agent directory.
+func TestE2EWebResearch(t *testing.T) {
+	env := installStubs(t)
+	recordDir := t.TempDir()
+	t.Setenv("PI_STUB_RECORD_DIR", recordDir)
+	makeBareOrigin(t)
+	root := t.TempDir()
+	cfg := baseCfg(root,
+		projectWithModel("alpha", "fixture/repo-a", stubModelAlpha, nil),
+	)
+	cfg.WebResearch = autopilot.WebResearch{
+		Enabled:      true,
+		AllowedRoles: []string{"plan"},
+		Search:       autopilot.WebResearchSearch{Backend: "searxng", BackendURL: "http://127.0.0.1:8080"},
+	}
+	seedState(t, filepath.Join(root, "alpha"), 1, "plan", "fixture/repo-a")
+	startSupervisor(t, cfg)
+	env.releaseAll(t)
+	waitUntil(t, "project settles blocked on review", func() bool {
+		st := readState(t, filepath.Join(root, "alpha"))
+		return st.Phase == "blocked" && st.BlockedPhase == "review"
+	})
+
+	// Supervisor-generated entry + manifest under the managed agent dir.
+	agentDir := filepath.Join(root, "pi", "agent")
+	mustExist(t, filepath.Join(agentDir, "extensions", "pi-webresearch", "index.js"))
+	mustExist(t, filepath.Join(agentDir, "webresearch.json"))
+
+	// Per-session records: the research-allowed (plan) session carries the
+	// entry and sidecar env; write-capable sessions carry neither.
+	data, err := os.ReadFile(filepath.Join(recordDir, "sessions.log"))
+	if err != nil {
+		t.Fatalf("sessions log must exist: %v", err)
+	}
+	var sawAllowed, sawWrite bool
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		tools := sessionField(line, "tools=")
+		ext := sessionField(line, "ext_entry=")
+		u := sessionField(line, "research_url=")
+		tok := sessionField(line, "research_token=")
+		if tools == "" {
+			continue // e.g. doctor --list-models probes
+		}
+		if strings.Contains(tools, "web_research") {
+			if ext != "1" || u != "1" || tok != "1" {
+				t.Fatalf("research-allowed session must carry entry + sidecar env: %s", line)
+			}
+			sawAllowed = true
+		}
+		if strings.Contains(tools, "bash") {
+			if ext != "0" || u != "0" || tok != "0" {
+				t.Fatalf("write-capable session must carry no entry or sidecar env: %s", line)
+			}
+			sawWrite = true
+		}
+	}
+	if !sawAllowed {
+		t.Fatal("no research-allowed session was recorded")
+	}
+	if !sawWrite {
+		t.Fatal("no write-capable session was recorded")
+	}
+}
+
+// sessionField extracts key=value fields from a recorded session line.
+func sessionField(line, prefix string) string {
+	for _, f := range strings.Fields(line) {
+		if strings.HasPrefix(f, prefix) {
+			return strings.TrimPrefix(f, prefix)
+		}
+	}
+	return ""
 }
