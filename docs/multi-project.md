@@ -63,7 +63,7 @@ workers:
 | `repo` | string | **required** | `owner/name` format |
 | `milestone` | string | inherit global | `""` = inherit |
 | `label` | string | inherit global | `""` = inherit |
-| `priority` | int | 0 | `>= 0`; stored (priority-based scheduling is out of scope) |
+| `priority` | int | 0 | `>= 0`; tie-breaks the shared backend pool's waiter queue (higher first, then config-order project id) |
 | `enabled` | bool | `true` | `false` = paused; excluded from auto-selection |
 | `state_dir` | string | `<global state_dir>/<id>` | Relative to config dir |
 | `check_commands` | []string | inherit global | Empty list = inherit |
@@ -226,6 +226,50 @@ Supervisor migrates the legacy layout under the registry lock (AC-4):
   nothing is moved; move the legacy state into the owning project by hand.
 - The registry `supervisor.lock` stays at the global root (distinct from each
   per-project lock), so migration never collides with a runner's lock.
+
+## Inference Capacity & Concurrency (issue #20)
+
+The Supervisor owns ONE shared `BackendPool` for every project runner. Each Pi
+session acquires a cancellable lease on its backend endpoint (the
+`PiProviderKey`: provider + normalized host:port) before the child process
+starts; the lease is released on completion, failure, timeout, or
+interruption. Capacities are `0 = unenforced` by construction, and a `nil`
+pool is a complete no-op — a config that sets no capacities behaves exactly as
+pre-#20.
+
+| Knob | Scope | Default |
+|------|-------|---------|
+| `inference.backends[].max_concurrent_sessions` | per backend endpoint | `0` = unlimited |
+| `projects[].max_inference_sessions` | per project (its own Pi-session cap) | `0` = unlimited |
+| `workers.max_inference` | global cap across ALL backends | `0` = unlimited |
+| `workers.max_local_jobs` | registry-wide concurrent local check processes | `0` = unlimited |
+| `workers.max_parallel` | concurrent project runners | `1` |
+
+Scheduling is FIFO per backend, tie-broken by project `priority` (higher
+first), then config-order project id. Deterministic local check jobs are
+bounded separately by `workers.max_local_jobs`. The pool is in-memory only;
+crash cleanup relies on child command cancellation. `/projects` and
+`/status all` render the pool section (`<backend>: held=<n>/<max>
+[waiters=<k>]`) without credentials.
+
+## Deployment & Regression Coverage (issue #25)
+
+- **Documented deployment path** (Raspberry Pi controller + Mac Studio remote
+  oMLX inference + optional coordinated second server), with the safe pilot
+  config (`auto_merge: false`), capacity sizing, pre-flight and smoke steps:
+  [multi-project-deploy.md](multi-project-deploy.md). Operator smoke
+  checklist: [smoke-test-checklist.md](smoke-test-checklist.md) (multi-project
+  section).
+- **Deterministic end-to-end fixtures**: `test/endtoend` (run with
+  `go test -race ./test/endtoend/ -count=1`, also covered by the `race` and
+  `integration` CI jobs in `.github/workflows/test.yml`). In-process
+  Supervisor runs against stub `pi`/`gh` binaries and loopback remote-endpoint
+  stubs — no network, no inference servers, no tokens — proving: same issue
+  number in two projects never shares state/artifacts; two backends are held
+  concurrently while a capacity-1 backend serializes; one project's failure
+  stays scoped; a restart recovers each project independently (no handoff
+  replay); legacy roots migrate (or fail explicitly) per the rules above; two
+  distributed instances serialize one issue with fencing before any work.
 
 ## Supervisor Contract (issue #19)
 

@@ -119,6 +119,14 @@ type Config struct {
 	ProjectInProgress string                  `yaml:"project_in_progress"`
 	Models            map[string]ModelProfile `yaml:"models"`
 	WebSearch         WebSearch               `yaml:"web_search"`
+	// WebResearch is the native supervisor-owned web research feature
+	// (issue #49): a supervisor-generated Pi extension (no npm) registers a
+	// `web_research` tool whose calls are marshaled to a loopback-only Go
+	// sidecar that performs search/fetch with bounded, classified failures.
+	// Default-off (enabled: false; zero value => byte-identical sessions).
+	// Only read-only roles may be granted (validateWebResearch rejects
+	// write-capable roles — same set as web_search).
+	WebResearch WebResearch `yaml:"web_research"`
 	AllowedModels     []string                `yaml:"allowed_models"`
 	TelegramChatID    int64                   `yaml:"telegram_chat_id"`
 	AuthorizedUserID  int64                   `yaml:"authorized_user_id,omitempty"`
@@ -236,6 +244,9 @@ func ReadConfig(path string) (Config, error) {
 		cfg.Models[role] = profile
 	}
 	cfg.WebSearch.rawAPIKey = cfg.WebSearch.APIKey
+	// Credential for the native web research backend (issue #49): same
+	// ${VAR} raw-capture pattern as web_search.api_key.
+	cfg.WebResearch.Search.rawAPIKey = cfg.WebResearch.Search.APIKey
 	// Capture raw api_key for project model profiles and inference backends
 	for i, p := range cfg.Projects {
 		for role, profile := range p.Models {
@@ -402,6 +413,13 @@ func ReadConfig(path string) (Config, error) {
 	if cfg.WebSearch.Enabled && cfg.WebSearch.TimeoutSeconds == 0 {
 		cfg.WebSearch.TimeoutSeconds = defaultWebSearchTimeout
 	}
+	// Native web research policy (issue #49): a disabled block is always
+	// valid (byte-identity); an enabled one must carry a read-only role
+	// grant and a valid phase-1 backend. Defaults apply when unset.
+	if err := validateWebResearch(cfg.WebResearch); err != nil {
+		return cfg, err
+	}
+	applyWebResearchDefaults(&cfg)
 	if len(cfg.AllowedModels) == 0 {
 		return cfg, errors.New("allowed_models must have at least one model")
 	}
@@ -509,6 +527,15 @@ func (c Config) ExpandEnvironmentVariables() Config {
 	ws.BackendURL = expandEnv(ws.BackendURL)
 	ws.APIKey = expandEnv(ws.APIKey)
 	cfg.WebSearch = ws
+
+	wb := cfg.WebResearch
+	wb.Search.Backend = expandEnv(wb.Search.Backend)
+	wb.Search.BackendURL = expandEnv(wb.Search.BackendURL)
+	wb.Search.APIKey = expandEnv(wb.Search.APIKey)
+	for i := range wb.HTTPExceptions {
+		wb.HTTPExceptions[i] = expandEnv(wb.HTTPExceptions[i])
+	}
+	cfg.WebResearch = wb
 
 	// Expand project fields (issue #18)
 	for i, p := range cfg.Projects {

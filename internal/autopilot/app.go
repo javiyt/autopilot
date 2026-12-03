@@ -224,7 +224,9 @@ func (a *App) notify(message string) {
 	if a.telegram == nil {
 		return
 	}
+	pendingNotifies.Add(1)
 	go func() {
+		defer pendingNotifies.Add(-1)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := sendTelegram(a.telegram, ctx, msg); err != nil {
@@ -1248,6 +1250,17 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	if a.cfg.WebSearchRoleAllowed(role) {
 		if err := SyncWebSearchExtension(ctx, a.cfg); err != nil {
 			wrapped := fmt.Errorf("%s stage: web search extension: %w", role, err)
+			return PiResult{Err: wrapped}, &stageError{err: wrapped}
+		}
+	}
+	// Web research pre-flight (issue #49): a role granted web_research must
+	// run with the supervisor-generated entry hash-verified.
+	// SyncWebResearchEntry is idempotent and local-only (no npm, no network);
+	// any failure fails the stage — never a silent fallback to an
+	// extension-free session.
+	if a.cfg.WebResearchRoleAllowed(role) {
+		if err := SyncWebResearchEntry(a.cfg); err != nil {
+			wrapped := fmt.Errorf("%s stage: web research entry: %w", role, err)
 			return PiResult{Err: wrapped}, &stageError{err: wrapped}
 		}
 	}

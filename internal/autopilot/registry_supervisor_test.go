@@ -483,14 +483,14 @@ func TestSupervisorProjectsListsArchived(t *testing.T) {
 
 	// Nothing archived yet: no archived section (byte-identical to #22 output).
 	s.route(ctx, 1, "/projects")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	if m := safeIndex(msgs, 0); strings.Contains(m, "Archived:") {
 		t.Fatalf("no archived section when nothing is archived: %q", m)
 	}
 
 	s.route(ctx, 1, "/stop alpha")
 	s.route(ctx, 1, "/projects")
-	msgs = sink.waitForExact(3, 3*time.Second)
+	msgs = sink.waitForExact(3, notifyWaitTimeout)
 	projectsMsg := findOnce(t, msgs[1:], "Projects (1):")
 	for _, want := range []string{"beta (owner/beta):", "Archived: alpha (/start <id> resumes)"} {
 		if !strings.Contains(projectsMsg, want) {
@@ -500,7 +500,7 @@ func TestSupervisorProjectsListsArchived(t *testing.T) {
 
 	// /status all carries the same section.
 	s.route(ctx, 1, "/status all")
-	msgs = sink.waitForExact(4, 3*time.Second)
+	msgs = sink.waitForExact(4, notifyWaitTimeout)
 	if m := findOnce(t, msgs[3:], "Archived: alpha"); m == "" {
 		t.Fatal("/status all must list archived projects")
 	}

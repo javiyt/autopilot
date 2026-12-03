@@ -82,6 +82,13 @@ func (t *Telegram) request(ctx context.Context, method string, payload any, dest
 // seam when the next test swaps (or restores) it, so the seam must be atomic.
 var telegramSend atomic.Value // func(*Telegram, context.Context, string) error
 
+// pendingNotifies counts notification deliveries from spawn to completion
+// (App.notify and Supervisor.notify each spawn a goroutine). Test boundaries
+// drain it so a delivery started by one test never lands in the send seam a
+// later test swapped in (observed flake under CI load: a late supervisor
+// notification shifted a capture sink's message indices).
+var pendingNotifies atomic.Int64
+
 func init() {
 	telegramSend.Store(func(t *Telegram, ctx context.Context, message string) error {
 		return t.Send(ctx, message)

@@ -155,7 +155,17 @@ func (a *App) prepareIssueBranch(ctx context.Context, issue Issue) error {
 			return err
 		} else if behind > 0 {
 			if _, err := a.rebaseIssueBranch(ctx); err != nil {
-				return err
+				var conflict *RebaseConflictError
+				if !errors.As(err, &conflict) {
+					return err
+				}
+				// Content conflict (issue #44): the implement stage runs in this
+				// same checkout, so resolve the conflict before the model starts
+				// instead of after. No base-sync round is consumed here: this is
+				// a one-shot preparation step bounded by the stage-retry budget.
+				if _, err := a.resolveRebaseConflict(ctx, a.snapshot(), conflict); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -194,10 +204,27 @@ func (a *App) baseAheadCount(ctx context.Context, ref string) (int, error) {
 	return n, nil
 }
 
+// RebaseConflictError is returned by rebaseIssueBranch when the rebase onto
+// the moved base stops at a content conflict (as opposed to a dirty-tree or
+// git infrastructure failure). Unlike a plain rebase failure, the conflicted
+// rebase state is left in place: the implementation LLM is dispatched over it
+// to resolve the conflict (issue #44), and the caller aborts it when the
+// fallback is declined or exceeds the round budget.
+type RebaseConflictError struct {
+	BaseBranch string   // base branch the rebase targeted (without origin/)
+	Conflicted []string // files with unmerged content
+	BeforeSHA  string   // HEAD before the rebase started
+}
+
+func (e *RebaseConflictError) Error() string {
+	return fmt.Sprintf("rebase onto origin/%s hit a content conflict in: %s; dispatching the implementation LLM to resolve it", e.BaseBranch, strings.Join(e.Conflicted, ", "))
+}
+
 // rebaseIssueBranch rewrites the dedicated issue branch on top of the moved
 // base. Go owns this mutation: this supervisor created and pushes the branch
-// exclusively. A content conflict aborts the rebase and names the files:
-// nothing deterministic can resolve it, so the stage blocks with evidence.
+// exclusively. A content conflict is returned as *RebaseConflictError with the
+// conflicted rebase state LEFT IN PLACE for the implementation LLM (issue
+// #44); any other failure aborts the rebase and names the evidence.
 func (a *App) rebaseIssueBranch(ctx context.Context) (string, error) {
 	base := a.snapshot().BaseBranch
 	if base == "" {
@@ -217,18 +244,124 @@ func (a *App) rebaseIssueBranch(ctx context.Context) (string, error) {
 	before = strings.TrimSpace(before)
 	if _, err = command(ctx, a.checkout, "git", append(gitServiceIdentity, "rebase", "origin/"+base)...); err != nil {
 		conflicted, _ := command(ctx, a.checkout, "git", "diff", "--name-only", "--diff-filter=U")
-		files := strings.Join(strings.Fields(conflicted), ", ")
-		if files == "" {
-			files = "unknown"
+		if files := strings.Fields(conflicted); len(files) > 0 {
+			// Content conflict: leave the conflicted rebase state in place so
+			// the implementation LLM can resolve it (issue #44). The caller owns
+			// the abort when the fallback is unavailable or fails.
+			return "", &RebaseConflictError{BaseBranch: base, Conflicted: files, BeforeSHA: before}
 		}
 		command(ctx, a.checkout, "git", "rebase", "--abort")
-		return "", fmt.Errorf("rebase onto origin/%s failed and was aborted; conflicting files: %s; resolve the base move with /fix or manually", base, files)
+		return "", fmt.Errorf("rebase onto origin/%s failed and was aborted; resolve the base move with /fix or manually", base)
 	}
 	after, err := command(ctx, a.checkout, "git", "rev-parse", "HEAD")
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("rebased %s -> %s onto origin/%s", before, strings.TrimSpace(after), base), nil
+}
+
+// rebaseConflictPrompt composes the fixed prompt for the implementation LLM
+// that resolves the content conflict left in the rebase state by
+// rebaseIssueBranch (issue #44, AC-2). It names the conflicted files, forbids
+// the destructive git commands, and allows exactly the resolving tool set. Go
+// owns the outcome: it inspects the rebase state after the session, never the
+// model's self-report.
+func rebaseConflictPrompt(base string, conflicted []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are in a Git repository with a rebase in progress. The rebase of the\ncurrent branch onto origin/%s has stopped at a content conflict.\n\nConflicted files:\n", base)
+	for _, f := range conflicted {
+		fmt.Fprintf(&b, "  %s\n", f)
+	}
+	b.WriteString(`
+Your task: resolve the rebase conflict.
+
+Rules:
+- Read each conflicted file. The conflict markers (<<<<<<< / ======= / >>>>>>>)
+  show "ours" (the issue branch's version) and "theirs" (the base branch's
+  version). Preserve BOTH sides' behavior: merge the changes so that no
+  functionality from either side is silently dropped.
+- You may edit the conflicted files to produce a correct resolution.
+- After editing, stage each resolved file with: git add <file>
+- Then complete the rebase with: git rebase --continue
+  (Git may stop at additional commits; resolve each one the same way until
+  the rebase finishes.)
+- FORBIDDEN: git reset --hard, git clean -fd, git checkout -f. These destroy
+  work. If you cannot produce a correct resolution, the ONLY acceptable exit
+  is: git rebase --abort
+- Do NOT create or delete files outside the conflicted set.
+- Do NOT run git commit, git push, or any GitHub CLI command.
+
+If you successfully complete the rebase (git rebase --continue finishes
+without error), respond with a brief summary of what you resolved in each
+file. If you abort, state that the rebase was aborted and why.
+`)
+	return b.String()
+}
+
+// rebaseInProgress reports whether a rebase is currently in progress in the
+// checkout: git keeps a rebase-merge or rebase-apply state directory in the
+// git dir until the rebase completes or is aborted.
+func (a *App) rebaseInProgress(ctx context.Context) (bool, error) {
+	gitDir, err := command(ctx, a.checkout, "git", "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return false, err
+	}
+	gitDir = strings.TrimSpace(gitDir)
+	for _, marker := range []string{"rebase-merge", "rebase-apply"} {
+		if _, err := os.Stat(filepath.Join(gitDir, marker)); err == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// resolveRebaseConflict dispatches one implement-role Pi session over the
+// conflicted rebase state left by rebaseIssueBranch (issue #44, AC-2/AC-5).
+// The model resolves the conflict and continues the rebase; Go then inspects
+// the checkout as the authoritative outcome: a completed rebase with a clean,
+// up-to-date branch is success; an aborted, still-in-progress, or behind
+// rebase is a failed round (the caller applies the existing retry/block
+// budget semantics). No elevated permissions: the same implement profile and
+// tool set as the regular implement stage.
+func (a *App) resolveRebaseConflict(ctx context.Context, s State, conflict *RebaseConflictError) (string, error) {
+	if _, err := a.runStage(ctx, s, "implement", rebaseConflictPrompt(conflict.BaseBranch, conflict.Conflicted), false); err != nil {
+		a.recoverInterruptedRebase(ctx)
+		return "", fmt.Errorf("implementation LLM session failed during conflict resolution: %w", err)
+	}
+	inProgress, err := a.rebaseInProgress(ctx)
+	if err != nil {
+		return "", err
+	}
+	if inProgress {
+		// The LLM left the rebase in progress (crash or unfinished):
+		// aborting restores the pre-rebase branch so the round can retry.
+		a.recoverInterruptedRebase(ctx)
+		return "", fmt.Errorf("implementation LLM left the rebase in progress; aborted it and the round failed")
+	}
+	status, err := command(ctx, a.checkout, "git", "status", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(status) != "" {
+		// Uncommitted leftovers from the LLM session are not a completed
+		// rebase; clear any rebase state and fail the round.
+		a.recoverInterruptedRebase(ctx)
+		return "", fmt.Errorf("implementation LLM ended with uncommitted changes; the round failed")
+	}
+	behind, err := a.baseAheadCount(ctx, "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if behind > 0 {
+		// The LLM aborted the rebase or resolved it incompletely: the branch
+		// is still behind the moved base, so the round failed.
+		return "", fmt.Errorf("implementation LLM did not complete the rebase (branch still %d commit(s) behind origin/%s); the round failed", behind, conflict.BaseBranch)
+	}
+	after, err := command(ctx, a.checkout, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("conflict resolved by implementation LLM: rebased %s -> %s onto origin/%s", conflict.BeforeSHA, strings.TrimSpace(after), conflict.BaseBranch), nil
 }
 
 func branchFor(number int) string { return "autopilot/issue-" + strconv.Itoa(number) }

@@ -18,6 +18,11 @@ type captureSink struct {
 	msgs []string
 }
 
+// notifyWaitTimeout bounds capture polls over async notify deliveries. It
+// matches the 15s delivery context in App.notify/Supervisor.notify with head
+// room for scheduler latency on loaded CI runners (3s expired in CI).
+const notifyWaitTimeout = 15 * time.Second
+
 func newCaptureSink() *captureSink { return &captureSink{} }
 
 func (c *captureSink) send(_ *Telegram, _ context.Context, msg string) error {
@@ -55,13 +60,32 @@ func (c *captureSink) waitForExact(n int, timeout time.Duration) []string {
 	}
 }
 
+// drainNotifications waits until no in-flight notify goroutine remains
+// (pendingNotifies covers spawn-to-completion), so a delivery started by this
+// test — or by an earlier one that has not been scheduled yet — never lands in
+// a later test's swapped-in seam. Bounded: a stuck delivery is a real bug.
+func drainNotifications(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for pendingNotifies.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out draining %d in-flight notification(s)", pendingNotifies.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // withCapturedTelegram swaps the package-level telegramSend seam (atomic) for
 // the sink and restores the previous implementation when the test (or
-// subtest) finishes.
+// subtest) finishes. The cleanup drains in-flight deliveries FIRST so late
+// notifications land in this test's sink, never the next test's.
 func withCapturedTelegram(t *testing.T, sink *captureSink) {
 	t.Helper()
 	prev := swapTelegramSend(sink.send)
-	t.Cleanup(func() { _ = swapTelegramSend(prev) })
+	t.Cleanup(func() {
+		drainNotifications(t)
+		_ = swapTelegramSend(prev)
+	})
 }
 
 // legacyHelpText is the single-project /help reply (byte-identical contract,
@@ -104,12 +128,12 @@ func TestUnauthorizedCannotEnumerate(t *testing.T) {
 	// Authorized user calling the runner directly: registry-wide commands are
 	// refused with a redirect (the Supervisor route owns them), no guessing.
 	a.HandleTelegram(ctx, 42, "/projects")
-	msgs = sink.waitForExact(len(unauthorized)+1, 3*time.Second)
+	msgs = sink.waitForExact(len(unauthorized)+1, notifyWaitTimeout)
 	if !strings.Contains(msgs[len(unauthorized)], "registry-wide") {
 		t.Fatalf("direct /projects on a runner must redirect to the supervisor: %q", msgs[len(unauthorized)])
 	}
 	a.HandleTelegram(ctx, 42, "/pause all")
-	msgs = sink.waitForExact(len(unauthorized)+2, 3*time.Second)
+	msgs = sink.waitForExact(len(unauthorized)+2, notifyWaitTimeout)
 	if !strings.Contains(msgs[len(unauthorized)+1], "registry-wide") {
 		t.Fatalf("direct /pause all on a runner must redirect, not pause: %q", msgs[len(unauthorized)+1])
 	}
@@ -132,7 +156,7 @@ func TestHelpLegacyByteIdentical(t *testing.T) {
 	sink := newCaptureSink()
 	withCapturedTelegram(t, sink)
 	a.HandleTelegram(context.Background(), 1, "/help")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	if len(msgs) != 1 || msgs[0] != legacyHelpText {
 		t.Fatalf("legacy /help must be byte-identical:\n got: %q\nwant: %q", safeIndex(msgs, 0), legacyHelpText)
 	}
@@ -148,7 +172,7 @@ func TestHelpMultiListsRegistryCommands(t *testing.T) {
 	sink := newCaptureSink()
 	withCapturedTelegram(t, sink)
 	a.HandleTelegram(context.Background(), 1, "/help")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	h := safeIndex(msgs, 0)
 	if !strings.HasPrefix(h, "alpha | owner/alpha | "+legacyHelpText) {
 		t.Fatalf("multi /help must keep the legacy command list behind the scope prefix:\n%q", h)
@@ -171,7 +195,7 @@ func TestSupervisorHelpMulti(t *testing.T) {
 	sink := newCaptureSink()
 	withCapturedTelegram(t, sink)
 	s.route(context.Background(), 1, "/help")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	h := safeIndex(msgs, 0)
 	for _, want := range []string{
 		"supervisor |", "/projects", "/status all", "/select <id>", "/pause all", "/resume all",

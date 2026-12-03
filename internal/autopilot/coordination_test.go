@@ -354,11 +354,16 @@ func TestTelegramPollExcludesSecondInstance(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
-	go appA.telegram.Poll(ctx, appA) // holder: polls
-	go appB.telegram.Poll(ctx, appB) // non-holder: must NOT poll
+	doneA, doneB := make(chan struct{}), make(chan struct{})
+	go func() { defer close(doneA); appA.telegram.Poll(ctx, appA) }() // holder: polls
+	go func() { defer close(doneB); appB.telegram.Poll(ctx, appB) }() // non-holder: must NOT poll
 
 	time.Sleep(700 * time.Millisecond)
 	cancel()
+	<-doneA // join both pollers BEFORE the test ends: the holder's tight
+	<-doneB // pollLeaseOK -> PollLease loop writes the store dir, and an
+	        // unjoined write racing t.TempDir cleanup fails the run with
+	        // "directory not empty".
 	calls := getUpdatesCalls.Load()
 	if calls == 0 {
 		t.Fatal("the lease holder must poll getUpdates")

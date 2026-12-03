@@ -896,23 +896,48 @@ func (a *App) step(ctx context.Context, s State) error {
 				return fmt.Errorf("base branch moved %d commit(s) beyond PR head %s after %d sync rounds; resolve the base move manually or with /fix", behind, p.HeadRefOid, s.BaseSyncRounds)
 			}
 			syncNote := "local branch already contains the moved base (crash after a previous sync); re-publishing it"
+			reportKind := "deterministic"
 			if localBehind, localErr := a.baseAheadCount(ctx, "HEAD"); localErr != nil {
 				return localErr
 			} else if localBehind > 0 {
-				if note, rebaseErr := a.rebaseIssueBranch(ctx); rebaseErr != nil {
+				note, rebaseErr := a.rebaseIssueBranch(ctx)
+				var conflict *RebaseConflictError
+				switch {
+				case rebaseErr != nil && !errors.As(rebaseErr, &conflict):
+					// Non-content failure (dirty tree, git error): preserve
+					// today's behavior — clear any stale rebase state and fail
+					// the round.
+					a.recoverInterruptedRebase(ctx)
 					return rebaseErr
-				} else {
+				case rebaseErr != nil:
+					// Content conflict (issue #44): hand the conflicted rebase
+					// state to the implementation LLM. The attempt consumes one
+					// base-sync round whether it succeeds or fails: a failed
+					// attempt must burn budget too, or the budget would only cap
+					// successful syncs.
+					note, err := a.resolveRebaseConflict(ctx, s, conflict)
+					if err != nil {
+						if updateErr := a.update(func(st *State) { st.BaseSyncRounds++ }); updateErr != nil {
+							return updateErr
+						}
+						s = a.snapshot()
+						return fmt.Errorf("base sync conflict resolution failed (round %d/%d): %w", s.BaseSyncRounds, a.cfg.MaxBaseSyncRounds, err)
+					}
+					syncNote = note
+					reportKind = "LLM conflict resolution"
+				default:
 					syncNote = note
 				}
 			}
 			if err := a.update(func(st *State) { st.BaseSyncRounds++; st.ReviewedFingerprint = "" }); err != nil {
 				return err
 			}
-			report := fmt.Sprintf("# Merge: base sync (deterministic)\n\nPR #%d head %s is behind origin/%s by %d commit(s).\n%s\nRound %d/%d. Re-running local checks, independent review, publication and CI on the updated head before any merge attempt.\n", s.PRNumber, p.HeadRefOid, s.BaseBranch, behind, syncNote, s.BaseSyncRounds+1, a.cfg.MaxBaseSyncRounds)
+			s = a.snapshot()
+			report := fmt.Sprintf("# Merge: base sync (%s)\n\nPR #%d head %s is behind origin/%s by %d commit(s).\n%s\nRound %d/%d. Re-running local checks, independent review, publication and CI on the updated head before any merge attempt.\n", reportKind, s.PRNumber, p.HeadRefOid, s.BaseBranch, behind, syncNote, s.BaseSyncRounds, a.cfg.MaxBaseSyncRounds)
 			if err := a.recordHandoff(ctx, s, "merge", "local_verify", report); err != nil {
 				return err
 			}
-			a.notify(fmt.Sprintf("Issue #%d: base branch moved after publication; updated the PR branch and re-running verification (base sync %d/%d).", issue.Number, s.BaseSyncRounds+1, a.cfg.MaxBaseSyncRounds))
+			a.notify(fmt.Sprintf("Issue #%d: base branch moved after publication; updated the PR branch and re-running verification (base sync %d/%d).", issue.Number, s.BaseSyncRounds, a.cfg.MaxBaseSyncRounds))
 			return a.transition("local_verify")
 		}
 		// The merge gate also goes BLOCKED while a required check has never
