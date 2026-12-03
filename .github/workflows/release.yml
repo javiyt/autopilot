@@ -297,7 +297,7 @@ jobs:
         # STAGING tag only: no version tag exists until every gate below
         # passes (reject unverified images, AC-4). BuildKit SBOM + SLSA
         # provenance are pushed as OCI artifacts alongside the image layers.
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Containerfile
