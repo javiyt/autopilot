@@ -1291,7 +1291,9 @@ func (s *Supervisor) notify(message string) {
 	if s.telegram == nil {
 		return
 	}
+	pendingNotifies.Add(1)
 	go func() {
+		defer pendingNotifies.Add(-1)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := sendTelegram(s.telegram, ctx, msg); err != nil {

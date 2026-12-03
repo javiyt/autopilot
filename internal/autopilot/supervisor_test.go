@@ -30,6 +30,9 @@ func newTestRunner(t *testing.T, dir, id, repo string) *App {
 		multiMode:    true,
 		pollTelegram: false,
 	}
+	// Drain in-flight async notify deliveries at the test boundary so one
+	// test's notifications never land in a later test's capture sink.
+	t.Cleanup(func() { drainNotifications(t) })
 	return a
 }
 
@@ -402,6 +405,7 @@ func newTestSupervisor(t *testing.T, root string, runners []*App) *Supervisor {
 		statePath: filepath.Join(root, "supervisor.json"),
 		telegram:  NewTelegram("token", 1),
 	}
+	t.Cleanup(func() { drainNotifications(t) })
 	return s
 }
 
@@ -445,7 +449,7 @@ func TestSupervisorProjectsListing(t *testing.T) {
 	withCapturedTelegram(t, sink)
 
 	s.route(context.Background(), 1, "/projects")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	listing := safeIndex(msgs, 0)
 	for _, want := range []string{
 		"supervisor | ",
@@ -489,7 +493,7 @@ func TestSupervisorStatusAll(t *testing.T) {
 	withCapturedTelegram(t, sink)
 
 	s.route(context.Background(), 1, "/status all")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	got := safeIndex(msgs, 0)
 	want := "supervisor | " + s.Status()
 	if got != want {
@@ -525,14 +529,14 @@ func TestSupervisorSelect(t *testing.T) {
 	// command on the cumulative sink count so each index is deterministic.
 
 	s.route(ctx, 1, "/select alpha")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	if !strings.Contains(safeIndex(msgs, 0), "Default project set to alpha") {
 		t.Fatalf("/select alpha must confirm the selection: %q", safeIndex(msgs, 0))
 	}
 
 	// Unqualified /pause now targets alpha only.
 	s.route(ctx, 1, "/pause")
-	msgs = sink.waitForExact(2, 3*time.Second)
+	msgs = sink.waitForExact(2, notifyWaitTimeout)
 	if !strings.HasPrefix(safeIndex(msgs, 1), "alpha | owner/alpha | ") {
 		t.Fatalf("selected /pause must reply from alpha: %q", safeIndex(msgs, 1))
 	}
@@ -542,24 +546,24 @@ func TestSupervisorSelect(t *testing.T) {
 
 	// /select beta retargets the cursor; unqualified /status now targets beta.
 	s.route(ctx, 1, "/select beta")
-	msgs = sink.waitForExact(3, 3*time.Second)
+	msgs = sink.waitForExact(3, notifyWaitTimeout)
 	if !strings.Contains(safeIndex(msgs, 2), "Default project set to beta") {
 		t.Fatalf("/select beta must confirm the retarget: %q", safeIndex(msgs, 2))
 	}
 	s.route(ctx, 1, "/status")
-	msgs = sink.waitForExact(4, 3*time.Second)
+	msgs = sink.waitForExact(4, notifyWaitTimeout)
 	if !strings.HasPrefix(safeIndex(msgs, 3), "beta | owner/beta | ") {
 		t.Fatalf("selected /status must reply from beta: %q", safeIndex(msgs, 3))
 	}
 
 	// Unknown id: refused with the valid list, selection unchanged (still beta).
 	s.route(ctx, 1, "/select gamma")
-	msgs = sink.waitForExact(5, 3*time.Second)
+	msgs = sink.waitForExact(5, notifyWaitTimeout)
 	if !strings.Contains(safeIndex(msgs, 4), `Unknown project "gamma" (valid: alpha, beta)`) {
 		t.Fatalf("/select gamma must refuse with the valid ids: %q", safeIndex(msgs, 4))
 	}
 	s.route(ctx, 1, "/pause")
-	msgs = sink.waitForExact(6, 3*time.Second)
+	msgs = sink.waitForExact(6, notifyWaitTimeout)
 	if !strings.HasPrefix(safeIndex(msgs, 5), "beta | owner/beta | ") {
 		t.Fatalf("selection must survive a refused /select: %q", safeIndex(msgs, 5))
 	}
@@ -569,7 +573,7 @@ func TestSupervisorSelect(t *testing.T) {
 
 	// Bare /select reports the current selection.
 	s.route(ctx, 1, "/select")
-	msgs = sink.waitForExact(7, 3*time.Second)
+	msgs = sink.waitForExact(7, notifyWaitTimeout)
 	if !strings.Contains(safeIndex(msgs, 6), "Default project: beta") {
 		t.Fatalf("bare /select must report the current selection: %q", safeIndex(msgs, 6))
 	}
@@ -598,7 +602,7 @@ func TestSupervisorUnqualifiedGuard(t *testing.T) {
 	// sink count so each index is deterministic.
 	for i, cmd := range stateChanging {
 		s.route(ctx, 1, cmd)
-		msgs := sink.waitForExact(i+1, 3*time.Second)
+		msgs := sink.waitForExact(i+1, notifyWaitTimeout)
 		m := safeIndex(msgs, i)
 		if !strings.Contains(m, cmd+" can change a project's state") {
 			t.Errorf("%s must be rejected with the state-changing guard: %q", cmd, m)
@@ -612,7 +616,7 @@ func TestSupervisorUnqualifiedGuard(t *testing.T) {
 	}
 	// Read-only unqualified command: the generic hint, not the state guard.
 	s.route(ctx, 1, "/status")
-	msgs := sink.waitForExact(len(stateChanging)+1, 3*time.Second)
+	msgs := sink.waitForExact(len(stateChanging)+1, notifyWaitTimeout)
 	if m := safeIndex(msgs, len(stateChanging)); !strings.Contains(m, "Multiple projects running") {
 		t.Errorf("unqualified read-only command must get the routing hint: %q", m)
 	}
@@ -666,7 +670,7 @@ func TestNoCrossProjectLeak(t *testing.T) {
 	s.route(ctx, 1, "/fix rewrite the parser beta")
 	s.route(ctx, 1, "/status beta")
 	s.route(ctx, 1, "/ask what is wrong beta")
-	msgs := sink.waitForExact(3, 3*time.Second)
+	msgs := sink.waitForExact(3, notifyWaitTimeout)
 
 	// Beta actually received its own recovery prompt; alpha is untouched.
 	bPost := b.snapshot()
@@ -707,7 +711,7 @@ func TestPauseAllConfirmation(t *testing.T) {
 	step := func(msg string, n int, wantSub string) string {
 		t.Helper()
 		s.route(ctx, 1, msg)
-		msgs := sink.waitForExact(n, 3*time.Second)
+		msgs := sink.waitForExact(n, notifyWaitTimeout)
 		got := safeIndex(msgs, n-1)
 		if !strings.Contains(got, wantSub) {
 			t.Fatalf("%q must produce %q, got %q", msg, wantSub, got)
@@ -725,7 +729,7 @@ func TestPauseAllConfirmation(t *testing.T) {
 	step("confirm resume all", 3, `Nothing to confirm (no pending "resume all"`)
 	// Different user: refused.
 	s.route(ctx, 2, "confirm pause all")
-	msgs := sink.waitForExact(4, 3*time.Second)
+	msgs := sink.waitForExact(4, notifyWaitTimeout)
 	if !strings.Contains(safeIndex(msgs, 3), "Nothing to confirm") {
 		t.Fatalf("a different user must not confirm: %q", safeIndex(msgs, 3))
 	}
@@ -754,7 +758,7 @@ func TestPauseAllSingleProject(t *testing.T) {
 	withCapturedTelegram(t, sink)
 
 	s.route(context.Background(), 1, "/pause all")
-	msgs := sink.waitForExact(1, 3*time.Second)
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
 	got := safeIndex(msgs, 0)
 	if !a.snapshot().Paused {
 		t.Fatal("/pause all must pause the single runner immediately")
@@ -767,7 +771,7 @@ func TestPauseAllSingleProject(t *testing.T) {
 	}
 
 	s.route(context.Background(), 1, "/resume all")
-	msgs = sink.waitForExact(2, 3*time.Second)
+	msgs = sink.waitForExact(2, notifyWaitTimeout)
 	if a.snapshot().Paused {
 		t.Fatal("/resume all must un-pause the single runner")
 	}
@@ -961,7 +965,7 @@ func TestConcurrentTelegramUpdates(t *testing.T) {
 	wg.Wait()
 
 	total := wantStatus + wantPause + wantSelect
-	msgs := sink.waitForExact(total, 5*time.Second)
+	msgs := sink.waitForExact(total, notifyWaitTimeout)
 	if len(msgs) != total {
 		t.Fatalf("lost or duplicated updates: got %d messages, want %d", len(msgs), total)
 	}

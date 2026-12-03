@@ -769,14 +769,18 @@ func TestE2EProjectFailureIsolation(t *testing.T) {
 		return st.Phase == "blocked" && st.BlockedPhase == "plan" &&
 			strings.Contains(st.LastError, "simulated provider failure")
 	})
-	// Beta is unaffected: still in plan, holding its session, no error.
+	// Beta is unaffected: it acquires its own live session (polled — spawn
+	// latency under CI load is not bounded by alpha's block) and its durable
+	// state shows no error from alpha's failure. Once beta's marker is visible
+	// its first session is held in the stub, so the phase assertion below is
+	// stable until the release.
 	betaDir := filepath.Join(root, "beta")
+	waitUntil(t, "beta holds its own live session after alpha failed", func() bool {
+		m := liveMarkers(t, env.liveDir)
+		return hasMarker(m, stubModelBeta) && !hasMarker(m, stubFailModel)
+	})
 	if st := readState(t, betaDir); st.Phase != "plan" || st.LastError != "" {
 		t.Fatalf("beta state touched by alpha's failure: phase=%s last_error=%q", st.Phase, st.LastError)
-	}
-	m := liveMarkers(t, env.liveDir)
-	if !hasMarker(m, stubModelBeta) || hasMarker(m, stubFailModel) {
-		t.Fatalf("expected only beta's live session while alpha failed: %v", m)
 	}
 
 	// Beta completes its pipeline once released; it settles on the same
