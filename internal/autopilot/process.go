@@ -411,6 +411,27 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 			}
 		}
 	}()
+	// Drain the pipes BEFORE Wait: os/exec's Wait closes the parent ends of
+	// StdoutPipe/StderrPipe as soon as the child exits, discarding stream data
+	// the reader goroutines have not consumed yet. Under CI load that lost the
+	// agent_settled event ("Pi ended without a successful agent_settled event")
+	// and stderr text (failures misclassified as "execution"). A pipe only
+	// returns EOF after the child exits and its write ends close, so draining
+	// to EOF guarantees a complete stream. If the context is already done
+	// (timeout, cancel, loop abort) the session is failing anyway: Wait below
+	// returns and its pipe close unblocks the readers.
+	if ctx.Err() == nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	if ctx.Err() == nil {
+		select {
+		case <-stderrDone:
+		case <-ctx.Done():
+		}
+	}
 	waitErr := c.Wait()
 	<-done
 	<-stderrDone

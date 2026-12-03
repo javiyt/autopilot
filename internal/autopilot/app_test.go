@@ -26,7 +26,7 @@ func TestNotificationScopePrefixes(t *testing.T) {
 		withCapturedTelegram(t, sink)
 
 		a.notify("stage finished")
-		msgs := sink.waitForExact(1, 3*time.Second)
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
 		want := "alpha | owner/alpha | issue #5 (implement) | stage finished"
 		if got := safeIndex(msgs, 0); got != want {
 			t.Fatalf("multi notification must carry alias, repo, issue and phase:\n got %q\nwant %q", got, want)
@@ -39,7 +39,7 @@ func TestNotificationScopePrefixes(t *testing.T) {
 		withCapturedTelegram(t, sink)
 
 		a.notify("hello")
-		msgs := sink.waitForExact(1, 3*time.Second)
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
 		want := "alpha | owner/alpha | hello"
 		if got := safeIndex(msgs, 0); got != want {
 			t.Fatalf("no-issue notification scope must be alias + repo:\n got %q\nwant %q", got, want)
@@ -53,7 +53,7 @@ func TestNotificationScopePrefixes(t *testing.T) {
 		withCapturedTelegram(t, sink)
 
 		a.notify("hello")
-		msgs := sink.waitForExact(1, 3*time.Second)
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
 		if got := safeIndex(msgs, 0); got != "hello" {
 			t.Fatalf("legacy notification must be byte-identical, got %q", got)
 		}

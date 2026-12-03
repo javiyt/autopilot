@@ -224,7 +224,9 @@ func (a *App) notify(message string) {
 	if a.telegram == nil {
 		return
 	}
+	pendingNotifies.Add(1)
 	go func() {
+		defer pendingNotifies.Add(-1)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := sendTelegram(a.telegram, ctx, msg); err != nil {

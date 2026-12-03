@@ -3,6 +3,7 @@ package autopilot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -336,62 +337,134 @@ func TestMergeAuthorityMustBeExplicitAndImmutable(t *testing.T) {
 	}
 }
 
-func TestBaseSyncDetectsBehindHeadRebasesAndAbortsConflicts(t *testing.T) {
-	dir := t.TempDir()
-	ctx := context.Background()
-	git := func(d string, args ...string) {
-		t.Helper()
-		if out, err := command(ctx, d, "git", args...); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
+// gitIn runs a git command in dir, failing the test on error.
+func gitIn(t *testing.T, ctx context.Context, dir string, args ...string) {
+	t.Helper()
+	if out, err := command(ctx, dir, "git", args...); err != nil {
+		t.Fatalf("git %v: %v %s", args, err, out)
 	}
-	commit := func(d, message, file, content string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(d, file), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-		git(d, "add", "--all")
-		git(d, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message)
-	}
-	// fixture builds a bare origin plus a work clone where main moves ahead of
-	// the published feature head. conflictMain=true makes main rewrite the same
-	// content the feature branch changed, so the rebase conflicts.
-	fixture := func(root string, conflictMain bool) (work string, featureBefore string) {
-		t.Helper()
-		git(root, "init", "--quiet", "--bare", filepath.Join(root, "origin.git"))
-		work = filepath.Join(root, "work")
-		if err := os.MkdirAll(work, 0700); err != nil {
-			t.Fatal(err)
-		}
-		git(work, "init", "--quiet", "-b", "main")
-		git(work, "remote", "add", "origin", filepath.Join(root, "origin.git"))
-		commit(work, "initial", "file.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
-		git(work, "push", "origin", "main")
-		git(work, "switch", "-c", branchFor(160))
-		commit(work, "feature change", "file.txt", "one\nfeature two\nthree\nfour\nfive\nsix\n")
-		git(work, "push", "origin", branchFor(160))
-		out, err := command(ctx, work, "git", "rev-parse", "HEAD")
-		if err != nil {
-			t.Fatal(err)
-		}
-		featureBefore = strings.TrimSpace(out)
-		git(work, "switch", "main")
-		if conflictMain {
-			commit(work, "main move", "file.txt", "one\nmain two\nthree\nfour\nfive\nsix\n")
-		} else {
-			commit(work, "main move", "file.txt", "one\ntwo\nthree\nfour\nfive\nsix\nmain seven\n")
-		}
-		git(work, "push", "origin", "main")
-		return work, featureBefore
-	}
+}
 
-	// Conflict path: main rewrote the line the feature branch changed. The
-	// deterministic rebase must abort and name the file.
-	conflictRoot := filepath.Join(dir, "conflict")
-	if err := os.MkdirAll(conflictRoot, 0700); err != nil {
+// commitIn writes file with content and commits it under a fixed identity.
+func commitIn(t *testing.T, ctx context.Context, dir, message, file, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
-	work, featureBefore := fixture(conflictRoot, true)
+	gitIn(t, ctx, dir, "add", "--all")
+	gitIn(t, ctx, dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message)
+}
+
+// baseSyncFixture builds a bare origin plus a work clone where main moves
+// ahead of the published feature head (branchFor(44)). conflictMain makes
+// main rewrite the same content the feature branch changed, so the rebase
+// onto origin/main conflicts; otherwise it appends a different region.
+func baseSyncFixture(t *testing.T, ctx context.Context, root string, conflictMain bool) (work, featureBefore string) {
+	t.Helper()
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, ctx, root, "init", "--quiet", "--bare", filepath.Join(root, "origin.git"))
+	work = filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, ctx, work, "init", "--quiet", "-b", "main")
+	gitIn(t, ctx, work, "remote", "add", "origin", filepath.Join(root, "origin.git"))
+	commitIn(t, ctx, work, "initial", "file.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+	gitIn(t, ctx, work, "push", "origin", "main")
+	gitIn(t, ctx, work, "switch", "-c", branchFor(44))
+	commitIn(t, ctx, work, "feature change", "file.txt", "one\nfeature two\nthree\nfour\nfive\nsix\n")
+	gitIn(t, ctx, work, "push", "origin", branchFor(44))
+	out, err := command(ctx, work, "git", "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureBefore = strings.TrimSpace(out)
+	gitIn(t, ctx, work, "switch", "main")
+	if conflictMain {
+		commitIn(t, ctx, work, "main move", "file.txt", "one\nmain two\nthree\nfour\nfive\nsix\n")
+	} else {
+		commitIn(t, ctx, work, "main move", "file.txt", "one\ntwo\nthree\nfour\nfive\nsix\nmain seven\n")
+	}
+	gitIn(t, ctx, work, "push", "origin", "main")
+	return work, featureBefore
+}
+
+// stubPi installs a shell-script pi binary at the front of PATH. Its body
+// runs in the session's working directory (the checkout), then the stub
+// emits the JSONL events RunPi requires for a successful, settled session.
+func stubPi(t *testing.T, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" + body + "\n" +
+		`printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"stub done"}]}}' '{"type":"agent_settled","aborted":false}'`
+	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// stubGH installs a shell-script gh binary at the front of PATH answering
+// `pr view --json` with a fixed OPEN, non-draft PR at headOID on baseBranch
+// whose body closes issueNumber; every other subcommand fails loudly.
+func stubGH(t *testing.T, headOID, baseBranch string, issueNumber int) {
+	t.Helper()
+	dir := t.TempDir()
+	jsonLine := fmt.Sprintf(`{"state":"OPEN","isDraft":false,"headRefOid":"%s","baseRefName":"%s","body":"Title\n\nCloses #%d\n","reviewDecision":"","mergeStateStatus":"DIRTY","mergedAt":null,"mergeCommit":null}`, headOID, baseBranch, issueNumber)
+	script := "#!/bin/sh\n" + fmt.Sprintf(`case "$1 $2" in
+  "pr view")
+    cat <<'EOF'
+%s
+EOF
+    ;;
+  *)
+    echo "stub gh: unhandled: $*" >&2
+    exit 1
+    ;;
+esac
+`, jsonLine)
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// rebaseConflictResolveScript is the stub-pi body that simulates the
+// implementation LLM resolving the fixture conflict: it writes the merged
+// file (both sides preserved), stages it, and continues the rebase.
+const rebaseConflictResolveScript = `printf 'one\nfeature two\nmain two\nthree\nfour\nfive\nsix\n' > file.txt
+git add file.txt
+GIT_EDITOR=true git -c user.name=pi-autopilot -c user.email=pi-autopilot@localhost rebase --continue`
+
+// conflictedRebaseFixture returns an App over the conflict fixture with the
+// rebase already stopped at the content conflict (rebaseIssueBranch was run
+// and returned *RebaseConflictError).
+func conflictedRebaseFixture(t *testing.T, ctx context.Context) (a *App, work, featureBefore string, conflict *RebaseConflictError) {
+	t.Helper()
+	dir := t.TempDir()
+	work, featureBefore = baseSyncFixture(t, ctx, filepath.Join(dir, "root"), true)
+	cfg := testConfig(t.TempDir())
+	a = &App{cfg: cfg, checkout: work, statePath: filepath.Join(cfg.StateDir, "state.json"), state: DefaultState(cfg)}
+	a.state.BaseBranch = "main"
+	a.state.Issue = Issue{Number: 44, Title: "base sync conflict"}
+	gitIn(t, ctx, work, "switch", branchFor(44))
+	_, err := a.rebaseIssueBranch(ctx)
+	if err == nil || !errors.As(err, &conflict) {
+		t.Fatalf("expected *RebaseConflictError from rebaseIssueBranch, got %T: %v", err, err)
+	}
+	return a, work, featureBefore, conflict
+}
+
+func TestBaseSyncDetectsBehindHeadRebasesAndLeavesConflictsForLLM(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Conflict path: main rewrote the line the feature branch changed. The
+	// deterministic rebase must return a typed conflict error and leave the
+	// conflicted rebase state in place for the implementation LLM (issue #44)
+	// instead of aborting it.
+	work, featureBefore := baseSyncFixture(t, ctx, filepath.Join(dir, "conflict"), true)
 	cfg := testConfig(t.TempDir())
 	a := &App{cfg: cfg, checkout: work, statePath: filepath.Join(cfg.StateDir, "state.json"), state: DefaultState(cfg)}
 	a.state.BaseBranch = "main"
@@ -402,12 +475,22 @@ func TestBaseSyncDetectsBehindHeadRebasesAndAbortsConflicts(t *testing.T) {
 	if behind, err := a.baseAheadCount(ctx, "HEAD"); err != nil || behind != 0 {
 		t.Fatalf("main HEAD must not be behind main, got %d err=%v", behind, err)
 	}
-	git(work, "switch", branchFor(160))
-	if _, err := a.rebaseIssueBranch(ctx); err == nil {
+	gitIn(t, ctx, work, "switch", branchFor(44))
+	_, err := a.rebaseIssueBranch(ctx)
+	var conflict *RebaseConflictError
+	if err == nil {
 		t.Fatal("rebase with a content conflict must fail")
-	} else if !strings.Contains(err.Error(), "conflicting files: file.txt") {
-		t.Fatalf("conflict evidence missing file name: %v", err)
 	}
+	if !errors.As(err, &conflict) {
+		t.Fatalf("content conflict must return *RebaseConflictError, got %T: %v", err, err)
+	}
+	if conflict.BaseBranch != "main" || len(conflict.Conflicted) != 1 || conflict.Conflicted[0] != "file.txt" || conflict.BeforeSHA != featureBefore {
+		t.Fatalf("conflict evidence wrong: %+v (featureBefore=%s)", conflict, featureBefore)
+	}
+	if inProgress, err := a.rebaseInProgress(ctx); err != nil || !inProgress {
+		t.Fatalf("conflicted rebase must be left in place for the implementation LLM (not aborted): inProgress=%t err=%v", inProgress, err)
+	}
+	a.recoverInterruptedRebase(ctx)
 	status, _ := command(ctx, work, "git", "status", "--porcelain")
 	headAfterConflict, _ := command(ctx, work, "git", "rev-parse", "HEAD")
 	if strings.TrimSpace(status) != "" || strings.TrimSpace(headAfterConflict) != featureBefore {
@@ -417,16 +500,10 @@ func TestBaseSyncDetectsBehindHeadRebasesAndAbortsConflicts(t *testing.T) {
 	// Clean path: main moved a different region. The rebase succeeds, the
 	// lease-protected force push updates the rewritten remote branch, and
 	// prepareIssueBranch rebases a clean behind branch automatically.
-	cleanRoot := filepath.Join(dir, "clean")
-	if err := os.MkdirAll(cleanRoot, 0700); err != nil {
-		t.Fatal(err)
-	}
-	cleanWork, _ := fixture(cleanRoot, false)
+	cleanWork, _ := baseSyncFixture(t, ctx, filepath.Join(dir, "clean"), false)
 	a.checkout = cleanWork
 	a.state.BaseBranch = "main"
-	if _, err := command(ctx, cleanWork, "git", "switch", branchFor(160)); err != nil {
-		t.Fatal(err)
-	}
+	gitIn(t, ctx, cleanWork, "switch", branchFor(44))
 	note, err := a.rebaseIssueBranch(ctx)
 	if err != nil {
 		t.Fatalf("clean rebase failed: %v", err)
@@ -437,10 +514,10 @@ func TestBaseSyncDetectsBehindHeadRebasesAndAbortsConflicts(t *testing.T) {
 	if behind, err := a.baseAheadCount(ctx, "HEAD"); err != nil || behind != 0 {
 		t.Fatalf("rebased HEAD must contain the moved base, got %d err=%v", behind, err)
 	}
-	if err := a.pushIssueBranch(ctx, branchFor(160)); err != nil {
+	if err := a.pushIssueBranch(ctx, branchFor(44)); err != nil {
 		t.Fatalf("force-with-lease push of the rebased branch failed: %v", err)
 	}
-	remoteHead, err := command(ctx, cleanWork, "git", "rev-parse", "origin/"+branchFor(160))
+	remoteHead, err := command(ctx, cleanWork, "git", "rev-parse", "origin/"+branchFor(44))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,15 +528,273 @@ func TestBaseSyncDetectsBehindHeadRebasesAndAbortsConflicts(t *testing.T) {
 	if strings.TrimSpace(remoteHead) != strings.TrimSpace(localHead) {
 		t.Fatalf("remote feature not updated by force push: %s vs %s", remoteHead, localHead)
 	}
-	git(cleanWork, "switch", "main")
-	commit(cleanWork, "main moves again", "other.txt", "other\n")
-	git(cleanWork, "push", "origin", "main")
-	git(cleanWork, "switch", branchFor(160))
-	if err := a.prepareIssueBranch(ctx, Issue{Number: 160}); err != nil {
+	gitIn(t, ctx, cleanWork, "switch", "main")
+	commitIn(t, ctx, cleanWork, "main moves again", "other.txt", "other\n")
+	gitIn(t, ctx, cleanWork, "push", "origin", "main")
+	gitIn(t, ctx, cleanWork, "switch", branchFor(44))
+	if err := a.prepareIssueBranch(ctx, Issue{Number: 44}); err != nil {
 		t.Fatalf("prepareIssueBranch must rebase a clean behind branch: %v", err)
 	}
 	if behind, err := a.baseAheadCount(ctx, "HEAD"); err != nil || behind != 0 {
 		t.Fatalf("prepareIssueBranch left the branch behind: %d err=%v", behind, err)
+	}
+}
+
+func TestRebaseConflictPromptNamesFilesAndForbidsDestructiveCommands(t *testing.T) {
+	prompt := rebaseConflictPrompt("main", []string{"src/a.go", "docs/b.md"})
+	for _, want := range []string{
+		"origin/main",
+		"src/a.go",
+		"docs/b.md",
+		"git reset --hard",
+		"git clean -fd",
+		"git checkout -f",
+		"git add",
+		"git rebase --continue",
+		"git rebase --abort",
+		"Do NOT run git commit, git push",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestResolveRebaseConflictSuccess(t *testing.T) {
+	ctx := context.Background()
+	a, work, featureBefore, conflict := conflictedRebaseFixture(t, ctx)
+	stubPi(t, rebaseConflictResolveScript)
+
+	note, err := a.resolveRebaseConflict(ctx, a.snapshot(), conflict)
+	if err != nil {
+		t.Fatalf("resolveRebaseConflict failed: %v", err)
+	}
+	if !strings.Contains(note, "conflict resolved by implementation LLM") || !strings.Contains(note, "onto origin/main") {
+		t.Fatalf("unexpected note: %q", note)
+	}
+	if inProgress, err := a.rebaseInProgress(ctx); err != nil || inProgress {
+		t.Fatalf("rebase must be finished after successful resolution: inProgress=%t err=%v", inProgress, err)
+	}
+	if behind, err := a.baseAheadCount(ctx, "HEAD"); err != nil || behind != 0 {
+		t.Fatalf("resolved branch must contain the moved base: behind=%d err=%v", behind, err)
+	}
+	if status, _ := command(ctx, work, "git", "status", "--porcelain"); strings.TrimSpace(status) != "" {
+		t.Fatalf("dirty tree after resolution: %q", status)
+	}
+	head, _ := command(ctx, work, "git", "rev-parse", "HEAD")
+	if strings.TrimSpace(head) == featureBefore {
+		t.Fatal("HEAD must have moved after the completed rebase")
+	}
+	content, _ := command(ctx, work, "git", "show", "HEAD:file.txt")
+	if !strings.Contains(content, "feature two") || !strings.Contains(content, "main two") {
+		t.Fatalf("resolved file must keep both sides: %q", content)
+	}
+}
+
+func TestResolveRebaseConflictAbortIsFailedRound(t *testing.T) {
+	ctx := context.Background()
+	a, work, featureBefore, conflict := conflictedRebaseFixture(t, ctx)
+	stubPi(t, "git rebase --abort")
+
+	if _, err := a.resolveRebaseConflict(ctx, a.snapshot(), conflict); err == nil {
+		t.Fatal("an LLM that aborts the rebase must fail the round")
+	} else if !strings.Contains(err.Error(), "did not complete the rebase") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if inProgress, _ := a.rebaseInProgress(ctx); inProgress {
+		t.Fatal("the rebase must be finished after a failed round")
+	}
+	head, _ := command(ctx, work, "git", "rev-parse", "HEAD")
+	if strings.TrimSpace(head) != featureBefore {
+		t.Fatalf("branch must be back at the pre-rebase SHA: %s vs %s", head, featureBefore)
+	}
+}
+
+func TestResolveRebaseConflictLeftInProgressIsFailedRound(t *testing.T) {
+	ctx := context.Background()
+	a, work, featureBefore, conflict := conflictedRebaseFixture(t, ctx)
+	stubPi(t, ":") // the model exits without touching the conflict
+
+	if _, err := a.resolveRebaseConflict(ctx, a.snapshot(), conflict); err == nil {
+		t.Fatal("a session that leaves the rebase in progress must fail the round")
+	} else if !strings.Contains(err.Error(), "left the rebase in progress") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Go owns the cleanup: the aborted rebase restores the pre-rebase branch.
+	if inProgress, _ := a.rebaseInProgress(ctx); inProgress {
+		t.Fatal("Go must abort a rebase the LLM left in progress")
+	}
+	head, _ := command(ctx, work, "git", "rev-parse", "HEAD")
+	if strings.TrimSpace(head) != featureBefore {
+		t.Fatalf("branch must be back at the pre-rebase SHA: %s vs %s", head, featureBefore)
+	}
+	if status, _ := command(ctx, work, "git", "status", "--porcelain"); strings.TrimSpace(status) != "" {
+		t.Fatalf("dirty tree after Go cleanup: %q", status)
+	}
+}
+
+func TestResolveRebaseConflictUsesImplementProfileAndWritableTools(t *testing.T) {
+	ctx := context.Background()
+	a, _, _, conflict := conflictedRebaseFixture(t, ctx)
+	argsPath := filepath.Join(t.TempDir(), "pi-args.txt")
+	t.Setenv("STUB_PI_ARGS", argsPath)
+	stubPi(t, `printf '%s\n' "$@" > "$STUB_PI_ARGS"`)
+
+	// The session fails (it does nothing), but the invocation evidence is the
+	// assertion target: implement profile, writable tool set, conflict prompt.
+	_, _ = a.resolveRebaseConflict(ctx, a.snapshot(), conflict)
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatalf("stub pi was not invoked: %v", err)
+	}
+	for _, want := range []string{
+		"--provider", "omlx",
+		"--model", "coder",
+		"--tools", "read,grep,find,ls,bash,edit,write",
+		"resolve the rebase conflict",
+	} {
+		if !strings.Contains(string(args), want) {
+			t.Errorf("pi invocation missing %q:\n%s", want, string(args))
+		}
+	}
+}
+
+func TestPrepareIssueBranchResolvesConflictBeforeImplement(t *testing.T) {
+	ctx := context.Background()
+	a, work, _, _ := conflictedRebaseFixture(t, ctx)
+	stubPi(t, rebaseConflictResolveScript)
+
+	if err := a.prepareIssueBranch(ctx, Issue{Number: 44}); err != nil {
+		t.Fatalf("prepareIssueBranch must resolve the conflict via the implementation LLM: %v", err)
+	}
+	if inProgress, _ := a.rebaseInProgress(ctx); inProgress {
+		t.Fatal("rebase must be finished after prepareIssueBranch")
+	}
+	if behind, err := a.baseAheadCount(ctx, "HEAD"); err != nil || behind != 0 {
+		t.Fatalf("prepareIssueBranch left the branch behind: %d err=%v", behind, err)
+	}
+	if status, _ := command(ctx, work, "git", "status", "--porcelain"); strings.TrimSpace(status) != "" {
+		t.Fatalf("dirty tree after conflict resolution: %q", status)
+	}
+}
+
+// mergePhaseApp wires an App for one step of the merge phase over the
+// conflict fixture: the PR is OPEN at featureBefore on main, published at
+// featureBefore, policy auto, and baseSyncRounds pre-set.
+func mergePhaseApp(t *testing.T, work, featureBefore string, baseSyncRounds int) *App {
+	t.Helper()
+	stateDir := t.TempDir()
+	cfg := testConfig(stateDir)
+	a := &App{cfg: cfg, checkout: work, statePath: filepath.Join(cfg.StateDir, "state.json"), state: DefaultState(cfg)}
+	a.state.BaseBranch = "main"
+	a.state.Issue = Issue{Number: 44, Title: "base sync conflict"}
+	a.state.MergePolicy = "auto"
+	a.state.Phase = "merge"
+	a.state.PRNumber = 1
+	a.state.PublishedSHA = featureBefore
+	a.state.BaseSyncRounds = baseSyncRounds
+	return a
+}
+
+func TestMergePhaseConflictResolutionTransitionsToLocalVerify(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	work, featureBefore := baseSyncFixture(t, ctx, filepath.Join(dir, "root"), true)
+	a := mergePhaseApp(t, work, featureBefore, 0)
+	gitIn(t, ctx, work, "switch", branchFor(44))
+	stubGH(t, featureBefore, "main", 44)
+	stubPi(t, rebaseConflictResolveScript)
+
+	if err := a.step(ctx, a.snapshot()); err != nil {
+		t.Fatalf("merge step must succeed after LLM conflict resolution: %v", err)
+	}
+	s := a.snapshot()
+	if s.Phase != "local_verify" {
+		t.Fatalf("a resolved conflict must transition to local_verify (full re-verification), got %q", s.Phase)
+	}
+	if s.BaseSyncRounds != 1 {
+		t.Fatalf("resolution must consume one base-sync round: %d", s.BaseSyncRounds)
+	}
+	if s.ReviewedFingerprint != "" {
+		t.Fatal("ReviewedFingerprint must be cleared so the resolved head is independently re-reviewed")
+	}
+	if behind, err := a.baseAheadCount(ctx, "HEAD"); err != nil || behind != 0 {
+		t.Fatalf("resolved branch must contain the moved base: behind=%d err=%v", behind, err)
+	}
+	handoff, err := a.latestHandoff(44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handoff.FromPhase != "merge" || handoff.ToPhase != "local_verify" {
+		t.Fatalf("handoff must record merge->local_verify: %+v", handoff)
+	}
+	report := a.readArtifact(44, handoff.ReportFile)
+	if !strings.Contains(report, "LLM conflict resolution") || !strings.Contains(report, "Round 1/3") {
+		t.Fatalf("handoff report missing evidence: %q", report)
+	}
+}
+
+func TestMergePhaseConflictBudgetExhaustedBlocks(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	work, featureBefore := baseSyncFixture(t, ctx, filepath.Join(dir, "root"), true)
+	a := mergePhaseApp(t, work, featureBefore, 0)
+	a.state.BaseSyncRounds = a.cfg.MaxBaseSyncRounds
+	gitIn(t, ctx, work, "switch", branchFor(44))
+	stubGH(t, featureBefore, "main", 44)
+	// If the budget guard regresses, pi would launch: a marker proves it did not.
+	piMarker := filepath.Join(t.TempDir(), "invoked")
+	t.Setenv("STUB_PI_MARKER", piMarker)
+	stubPi(t, `touch "$STUB_PI_MARKER"`)
+
+	err := a.step(ctx, a.snapshot())
+	if err == nil {
+		t.Fatal("an exhausted base-sync budget must block the merge phase")
+	}
+	if !strings.Contains(err.Error(), "resolve the base move manually or with /fix") {
+		t.Fatalf("block message must keep the manual-resolution guidance: %v", err)
+	}
+	if _, err := os.Stat(piMarker); !os.IsNotExist(err) {
+		t.Fatal("the implementation LLM must not be dispatched when the base-sync budget is exhausted")
+	}
+	if inProgress, _ := a.rebaseInProgress(ctx); inProgress {
+		t.Fatal("a budget-exhausted block must not leave a rebase in progress")
+	}
+	head, _ := command(ctx, work, "git", "rev-parse", "HEAD")
+	if strings.TrimSpace(head) != featureBefore {
+		t.Fatalf("the branch must be untouched: %s", head)
+	}
+}
+
+func TestMergePhaseFailedConflictResolutionBurnsBudget(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	work, featureBefore := baseSyncFixture(t, ctx, filepath.Join(dir, "root"), true)
+	a := mergePhaseApp(t, work, featureBefore, 0)
+	gitIn(t, ctx, work, "switch", branchFor(44))
+	stubGH(t, featureBefore, "main", 44)
+	stubPi(t, "git rebase --abort") // the LLM gives up
+
+	err := a.step(ctx, a.snapshot())
+	if err == nil {
+		t.Fatal("a failed LLM resolution must fail the merge round")
+	}
+	if !strings.Contains(err.Error(), "base sync conflict resolution failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	s := a.snapshot()
+	if s.BaseSyncRounds != 1 {
+		t.Fatalf("a failed resolution attempt must still consume the round budget: %d", s.BaseSyncRounds)
+	}
+	if s.Phase != "merge" {
+		t.Fatalf("a failed round must stay in the merge phase (existing retry/block semantics), got %q", s.Phase)
+	}
+	if inProgress, _ := a.rebaseInProgress(ctx); inProgress {
+		t.Fatal("a failed round must not leave a rebase in progress")
+	}
+	head, _ := command(ctx, work, "git", "rev-parse", "HEAD")
+	if strings.TrimSpace(head) != featureBefore {
+		t.Fatalf("the branch must be back at the pre-rebase SHA: %s", head)
 	}
 }
 

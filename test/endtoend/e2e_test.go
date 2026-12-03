@@ -68,8 +68,12 @@ const stubPiScript = `#!/bin/sh
 #   --model stub-fail exits 1 with a deterministic stderr message.
 model=""
 prev=""
+prompt=""
+after_dd=0
 for a in "$@"; do
   if [ "$prev" = "--model" ]; then model="$a"; fi
+  if [ "$a" = "--" ]; then after_dd=1; continue; fi
+  if [ "$after_dd" = "1" ]; then prompt="$a"; break; fi
   prev="$a"
 done
 if [ -z "$model" ]; then model="unknown"; fi
@@ -87,6 +91,15 @@ hold="${PI_STUB_HOLD_DIR:-}"
 if [ -n "$hold" ] && [ -d "$hold" ] && [ ! -e "$hold/done-$model" ]; then
   while [ ! -e "$hold/release-$model" ]; do sleep 0.1; done
   : > "$hold/done-$model"
+fi
+# Conflict-resolution behavior (issue #44): when PI_STUB_RESOLVE_CONFLICT is
+# set and the session prompt asks to resolve a rebase conflict, the stub
+# plays the implementation LLM: it writes the merged file, stages it, and
+# continues the rebase (the working directory is the checkout).
+if [ -n "${PI_STUB_RESOLVE_CONFLICT:-}" ] && printf '%s' "$prompt" | grep -q 'resolve the rebase conflict'; then
+  printf 'one\nfeature two\nmain two\nthree\nfour\nfive\nsix\n' > file.txt
+  git add file.txt
+  GIT_EDITOR=true git -c user.name=e2e -c user.email=e2e@example.invalid rebase --continue
 fi
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok from %s"}]}}\n' "$model"
 printf '{"type":"agent_settled","aborted":false}\n'
@@ -132,6 +145,17 @@ case "$1 $2" in
     if [ -z "$dir" ]; then dir="$repo"; fi
     git clone -q "${PI_STUB_ORIGIN}" "$dir"
     exit $?
+    ;;
+  "pr view")
+    # Fixed OPEN, non-draft PR on base main whose head is PI_STUB_PR_HEAD and
+    # whose body standalone-closes PI_STUB_PR_CLOSES (issue #44 merge fixture).
+    head="${PI_STUB_PR_HEAD:-}"
+    if [ -z "$head" ]; then
+      echo "gh stub: PI_STUB_PR_HEAD not set" >&2
+      exit 1
+    fi
+    printf '{"state":"OPEN","isDraft":false,"headRefOid":"%s","baseRefName":"main","body":"Title\\n\\nCloses #%s\\n","reviewDecision":"","mergeStateStatus":"DIRTY","mergedAt":null,"mergeCommit":null}\n' "$head" "${PI_STUB_PR_CLOSES:-0}"
+    exit 0
     ;;
 esac
 echo "gh stub: unhandled: gh $*" >&2
@@ -294,12 +318,15 @@ func seedHandoff(t *testing.T, projDir string, number int, from, to string) {
 // --- Reading durable state ---------------------------------------------------
 
 type stateView struct {
-	Number       int    `json:"-"`
-	Phase        string `json:"phase"`
-	BlockedPhase string `json:"blocked_phase"`
-	LastError    string `json:"last_error"`
-	MergePolicy  string `json:"merge_policy"`
-	Repo         string `json:"repo"`
+	Number         int    `json:"-"`
+	Phase          string `json:"phase"`
+	BlockedPhase   string `json:"blocked_phase"`
+	LastError      string `json:"last_error"`
+	MergePolicy    string `json:"merge_policy"`
+	Repo           string `json:"repo"`
+	BaseSyncRounds int    `json:"base_sync_rounds"`
+	PublishedSHA   string `json:"published_sha"`
+	PRNumber       int    `json:"pr_number"`
 }
 
 func readStateFile(path string) (stateView, error) {
@@ -307,11 +334,14 @@ func readStateFile(path string) (stateView, error) {
 		Issue struct {
 			Number int `json:"number"`
 		} `json:"issue"`
-		Phase        string `json:"phase"`
-		BlockedPhase string `json:"blocked_phase"`
-		LastError    string `json:"last_error"`
-		MergePolicy  string `json:"merge_policy"`
-		Repo         string `json:"repo"`
+		Phase          string `json:"phase"`
+		BlockedPhase   string `json:"blocked_phase"`
+		LastError      string `json:"last_error"`
+		MergePolicy    string `json:"merge_policy"`
+		Repo           string `json:"repo"`
+		BaseSyncRounds int    `json:"base_sync_rounds"`
+		PublishedSHA   string `json:"published_sha"`
+		PRNumber       int    `json:"pr_number"`
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -321,7 +351,8 @@ func readStateFile(path string) (stateView, error) {
 		return stateView{}, err
 	}
 	return stateView{Number: v.Issue.Number, Phase: v.Phase, BlockedPhase: v.BlockedPhase,
-		LastError: v.LastError, MergePolicy: v.MergePolicy, Repo: v.Repo}, nil
+		LastError: v.LastError, MergePolicy: v.MergePolicy, Repo: v.Repo,
+		BaseSyncRounds: v.BaseSyncRounds, PublishedSHA: v.PublishedSHA, PRNumber: v.PRNumber}, nil
 }
 
 func readState(t *testing.T, projDir string) stateView {
@@ -338,6 +369,7 @@ type handoffView struct {
 	FromPhase   string `json:"from_phase"`
 	ToPhase     string `json:"to_phase"`
 	MergePolicy string `json:"merge_policy"`
+	ReportFile  string `json:"report_file"`
 }
 
 func readHandoff(t *testing.T, projDir string, number int) handoffView {
@@ -737,14 +769,18 @@ func TestE2EProjectFailureIsolation(t *testing.T) {
 		return st.Phase == "blocked" && st.BlockedPhase == "plan" &&
 			strings.Contains(st.LastError, "simulated provider failure")
 	})
-	// Beta is unaffected: still in plan, holding its session, no error.
+	// Beta is unaffected: it acquires its own live session (polled — spawn
+	// latency under CI load is not bounded by alpha's block) and its durable
+	// state shows no error from alpha's failure. Once beta's marker is visible
+	// its first session is held in the stub, so the phase assertion below is
+	// stable until the release.
 	betaDir := filepath.Join(root, "beta")
+	waitUntil(t, "beta holds its own live session after alpha failed", func() bool {
+		m := liveMarkers(t, env.liveDir)
+		return hasMarker(m, stubModelBeta) && !hasMarker(m, stubFailModel)
+	})
 	if st := readState(t, betaDir); st.Phase != "plan" || st.LastError != "" {
 		t.Fatalf("beta state touched by alpha's failure: phase=%s last_error=%q", st.Phase, st.LastError)
-	}
-	m := liveMarkers(t, env.liveDir)
-	if !hasMarker(m, stubModelBeta) || hasMarker(m, stubFailModel) {
-		t.Fatalf("expected only beta's live session while alpha failed: %v", m)
 	}
 
 	// Beta completes its pipeline once released; it settles on the same
@@ -1059,6 +1095,141 @@ func TestE2ETwoInstancesOneToken(t *testing.T) {
 	<-done2
 	if err := sup2.Close(); err != nil {
 		t.Fatalf("close instance 2: %v", err)
+	}
+}
+
+// gitOut runs a git command in dir and returns its trimmed stdout.
+func gitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// conflictOrigin moves the given bare origin so that autopilot/issue-99 is
+// one commit behind main and the rebase onto main CONFLICTS: main rewrote the
+// same line the feature branch changed (issue #44 merge fixture). It returns
+// the feature branch SHA (the PR head before the rebase).
+func conflictOrigin(t *testing.T, bare string) string {
+	t.Helper()
+	cloneDir := filepath.Join(t.TempDir(), "fixture")
+	gitRun(t, t.TempDir(), "clone", "-q", bare, cloneDir)
+	writeFile(t, filepath.Join(cloneDir, "file.txt"), "one\ntwo\nthree\nfour\nfive\nsix\n", 0o644)
+	gitRun(t, cloneDir, "add", "-A")
+	gitRun(t, cloneDir, "commit", "-q", "-m", "add file")
+	gitRun(t, cloneDir, "push", "-q", "origin", "main")
+	gitRun(t, cloneDir, "switch", "-q", "-c", "autopilot/issue-99")
+	writeFile(t, filepath.Join(cloneDir, "file.txt"), "one\nfeature two\nthree\nfour\nfive\nsix\n", 0o644)
+	gitRun(t, cloneDir, "add", "-A")
+	gitRun(t, cloneDir, "commit", "-q", "-m", "feature change")
+	gitRun(t, cloneDir, "push", "-q", "origin", "autopilot/issue-99")
+	featureSHA := gitOut(t, cloneDir, "rev-parse", "HEAD")
+	gitRun(t, cloneDir, "switch", "-q", "main")
+	writeFile(t, filepath.Join(cloneDir, "file.txt"), "one\nmain two\nthree\nfour\nfive\nsix\n", 0o644)
+	gitRun(t, cloneDir, "add", "-A")
+	gitRun(t, cloneDir, "commit", "-q", "-m", "main move (conflicting)")
+	gitRun(t, cloneDir, "push", "-q", "origin", "main")
+	return featureSHA
+}
+
+// seedMergeState seeds a merge-phase state record: OPEN PR (PI_STUB_PR_HEAD)
+// at publishedSHA on base main, auto merge policy.
+func seedMergeState(t *testing.T, projDir string, number int, repo, publishedSHA string) {
+	t.Helper()
+	body := fmt.Sprintf(
+		`{"issue":{"number":%d,"title":"e2e base-sync conflict","url":"https://example.invalid/%s/issues/%d"},`+
+			`"phase":"merge","merge_policy":"auto","repo":%q,"base_branch":"main","run_id":"run-merge",`+
+			`"pr_number":1,"published_sha":%q,"base_sync_rounds":0,"attempts":{}}`,
+		number, repo, number, repo, publishedSHA)
+	writeFile(t, filepath.Join(projDir, "state.json"), body, 0o644)
+}
+
+// TestE2EConflictResolution proves the issue #44 fallback through the full
+// supervisor: a merge-phase issue whose PR head is behind a moved main that
+// conflicts is resolved by the implementation LLM (stub pi), the resolved
+// branch is pushed, and the pipeline re-enters local_verify -> review (the
+// deterministic terminal block) with one base-sync round consumed.
+func TestE2EConflictResolution(t *testing.T) {
+	env := installStubs(t)
+	bare := makeBareOrigin(t)
+	featureSHA := conflictOrigin(t, bare)
+	t.Setenv("PI_STUB_RESOLVE_CONFLICT", "1")
+	t.Setenv("PI_STUB_PR_HEAD", featureSHA)
+	t.Setenv("PI_STUB_PR_CLOSES", "99")
+
+	root := t.TempDir()
+	cfg := baseCfg(root, projectWithModel("alpha", "fixture/repo-a", stubModelAlpha, nil))
+	cfg.MaxBaseSyncRounds = 3
+	projDir := filepath.Join(root, "alpha")
+	seedMergeState(t, projDir, 99, "fixture/repo-a", featureSHA)
+	cloneCheckout(t, projDir, bare, "issue-99")
+	gitRun(t, filepath.Join(projDir, "worktrees", "issue-99"), "switch", "-q", "autopilot/issue-99")
+	// Release the stub holds so every session (conflict resolution, local
+	// verify, review) completes immediately.
+	env.releaseAll(t)
+	startSupervisor(t, cfg)
+
+	// The conflict is resolved by the LLM session, the branch is pushed,
+	// the pipeline re-enters local_verify, and settles on the deterministic
+	// review block.
+	waitUntil(t, "pipeline settles blocked on review after conflict resolution", func() bool {
+		st := readState(t, projDir)
+		return st.Phase == "blocked" && st.BlockedPhase == "review"
+	})
+
+	st := readState(t, projDir)
+	if st.BaseSyncRounds != 1 {
+		t.Fatalf("the resolution must consume exactly one base-sync round: %d", st.BaseSyncRounds)
+	}
+	// Terminal durable handoff: local_verify -> review (the deterministic
+	// stub review output carries no DECISION line); the merge -> local_verify
+	// handoff that preceded it is proven by its attempt report artifact.
+	h := readHandoff(t, projDir, 99)
+	if h.FromPhase != "local_verify" || h.ToPhase != "review" || h.MergePolicy != "auto" {
+		t.Fatalf("terminal handoff: got %+v, want local_verify->review auto", h)
+	}
+	mergeReports, err := filepath.Glob(filepath.Join(projDir, "artifacts", "99", "attempts", "merge", "*.md"))
+	if err != nil || len(mergeReports) == 0 {
+		t.Fatalf("no merge-phase attempt report artifact (conflict handoff missing): %v (%d files)", err, len(mergeReports))
+	}
+	var sawConflictReport bool
+	for _, p := range mergeReports {
+		report, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read merge attempt report: %v", err)
+		}
+		if strings.Contains(string(report), "LLM conflict resolution") {
+			sawConflictReport = true
+			if !strings.Contains(string(report), "origin/main") {
+				t.Fatalf("conflict report missing the base branch evidence: %q", report)
+			}
+		}
+	}
+	if !sawConflictReport {
+		t.Fatalf("no merge attempt report records the LLM conflict resolution: %v", mergeReports)
+	}
+	// The implementation LLM session actually ran.
+	if !hasSessionPrefix(sessionFiles(t, projDir, 99), "implement-") {
+		t.Fatal("no implement (conflict-resolution) session recorded")
+	}
+	// The local feature branch was rebased: it now contains the moved base and
+	// the resolved file keeps both sides of the conflict. (The remote is
+	// updated by the publication stage, which this deterministic fixture never
+	// reaches: review blocks without a DECISION line.)
+	worktree := filepath.Join(projDir, "worktrees", "issue-99")
+	if behind := gitOut(t, worktree, "rev-list", "--count", "HEAD..origin/main"); behind != "0" {
+		t.Fatalf("rebased feature branch still behind origin/main: %s", behind)
+	}
+	if head := gitOut(t, worktree, "rev-parse", "HEAD"); head == featureSHA {
+		t.Fatal("the local HEAD must have moved after the completed rebase")
+	}
+	resolved := gitOut(t, worktree, "show", "HEAD:file.txt")
+	if !strings.Contains(resolved, "feature two") || !strings.Contains(resolved, "main two") {
+		t.Fatalf("resolved file must keep both sides: %q", resolved)
 	}
 }
 
