@@ -15,6 +15,55 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
       - run: go build ./...
+  race:
+    # Deterministic race/concurrency gate (issue #25, AC-1): the full unit
+    # suite under the race detector, including the multi-project supervisor,
+    # backend pool, coordination lease and registry concurrency tests.
+    name: Race detector
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./...
+  integration:
+    # End-to-end fixtures (issue #25, AC-2): deterministic in-process
+    # multi-project pipelines against stub pi/gh binaries and loopback remote
+    # endpoints (no network, no inference servers, no tokens). Re-run with
+    # -count=1 so cached results never mask a regression.
+    name: End-to-end fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install git (checkout runner image may lack it)
+        run: |
+          if ! command -v git >/dev/null 2>&1; then
+            sudo apt-get update -y && sudo apt-get install -y git
+          fi
+      - run: go test -race ./test/endtoend/ -count=1
+  smoke:
+    # Optional operator smoke on a real linux/arm64 runner (issue #25, AC-6):
+    # builds and version-checks the ARM64 binary when GitHub's ARM64 runners
+    # are available to the repository. continue-on-error keeps the free tier
+    # green when the runner label is unavailable; the cross-arm64 job above
+    # remains the hard cross-build gate.
+    name: ARM64 runner smoke (optional)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go build -o /tmp/pi-autopilot ./cmd/pi-autopilot
+      - run: /tmp/pi-autopilot version
   cross:
     name: Cross-build
     runs-on: ubuntu-latest

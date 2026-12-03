@@ -213,6 +213,12 @@ as the source of truth for behavior:
 - **[Deployment playbook](docs/deployment-playbook.md)** — Raspberry Pi + Mac
   Studio end-to-end setup: native systemd and rootless Podman Quadlet paths,
   install → upgrade → rollback → reboot recovery, native↔container switchover.
+- **[Multi-project deployment](docs/multi-project-deploy.md)** — the documented
+  multi-project pilot: Raspberry Pi controller + Mac Studio remote oMLX
+  inference, safe pilot config (`auto_merge: false`), capacity knobs, optional
+  coordinated second server (schema and semantics:
+  [multi-project.md](docs/multi-project.md), coordination:
+  [multi-instance.md](docs/multi-instance.md)).
 - **[Security & recovery runbook](docs/security-runbook.md)** — hardening,
   secret management/rotation, backup/restore, outage recovery, incident
   response.
