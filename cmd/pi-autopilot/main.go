@@ -48,7 +48,7 @@ func versionReport() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|container|bump|version|projectRegistry> -config /path/config.yaml [options]")
+	fmt.Fprintln(os.Stderr, "Usage: pi-autopilot <run|triage|status|doctor|setup|discover-chat|service|container|bump|version|projectRegistry|research> -config /path/config.yaml [options]")
 	fmt.Fprintln(os.Stderr, "  run: optional -once to process one issue then exit")
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
@@ -60,6 +60,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  bump: bump SemVer version for new main commit")
 	fmt.Fprintln(os.Stderr, "  version: print the version, source commit, and GOOS/GOARCH (zero dependencies, no config)")
 	fmt.Fprintln(os.Stderr, "  projectRegistry <add|start|stop|remove|list|inspect> [args]: manage the runtime project registry without restarting (issue #23); takes the supervisor lock; -json for machine-readable output")
+	fmt.Fprintln(os.Stderr, "  research <search|fetch> <query|url>: run the native web research stack standalone (issue #49, AC-7); requires web_research.enabled: true; -json output")
 	fmt.Fprintln(os.Stderr, "  -project <id>: select a project from a multi-project config (issue #18)")
 }
 
@@ -506,6 +507,37 @@ func main() {
 		}
 		fmt.Println("Managed Pi installation synced.")
 		fmt.Println(strings.TrimSpace(out))
+	case "research":
+		// Native web research direct entrypoint (issue #49, AC-7):
+		// `pi-autopilot research search <query>` and `research fetch <url>`
+		// exercise the Go research stack (router + provider + secure fetch)
+		// standalone — no Pi session, no sidecar, no Telegram. Fails closed
+		// when the feature is disabled (default-off contract, AC-1).
+		if !cfg.WebResearch.Enabled {
+			log.Fatal("web_research is disabled in config.yaml (set web_research.enabled: true to use research commands)")
+		}
+		argv := flags.Args()
+		var (
+			report *autopilot.ResearchReport
+			rErr   error
+		)
+		switch {
+		case len(argv) == 2 && argv[0] == "search":
+			report, rErr = autopilot.ResearchSearch(ctx, cfg, argv[1])
+		case len(argv) == 2 && argv[0] == "fetch":
+			report, rErr = autopilot.ResearchFetch(ctx, cfg, argv[1])
+		default:
+			usage()
+			os.Exit(2)
+		}
+		if rErr != nil {
+			log.Fatal(rErr)
+		}
+		data, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(string(data))
 	case "run":
 		if token == "" {
 			log.Fatal("PI_AUTOPILOT_TELEGRAM_TOKEN is required for supervised unattended mode")
