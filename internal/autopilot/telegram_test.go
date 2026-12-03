@@ -90,7 +90,7 @@ func withCapturedTelegram(t *testing.T, sink *captureSink) {
 
 // legacyHelpText is the single-project /help reply (byte-identical contract,
 // issue #22 AC-9): multi-project mode may append to it, never rewrite it.
-const legacyHelpText = "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
+const legacyHelpText = "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
 
 // TestUnauthorizedCannotEnumerate (issue #22, AC-3): with an authorized-user
 // gate set, an unauthorized caller gets exactly one access-denied reply per
@@ -199,7 +199,7 @@ func TestSupervisorHelpMulti(t *testing.T) {
 	h := safeIndex(msgs, 0)
 	for _, want := range []string{
 		"supervisor |", "/projects", "/status all", "/select <id>", "/pause all", "/resume all",
-		"/status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /exit", "LAST",
+		"/status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /close, /reinvestigate, /exit", "LAST",
 	} {
 		if !strings.Contains(h, want) {
 			t.Errorf("supervisor /help missing %q:\n%q", want, h)
@@ -213,4 +213,101 @@ func safeIndex(s []string, i int) string {
 		return ""
 	}
 	return s[i]
+}
+
+// TestAlreadyDoneDecisionCommands: when the investigation reports the work is
+// ALREADY DONE (PendingClose parked on blocked/investigate), /close and
+// /reinvestigate are the operator's choices. /reinvestigate bare re-runs with
+// the same model; /reinvestigate <number> uses a one-shot override; an
+// invalid number leaves the pending decision intact; /retry hints at the
+// decision commands; before any pending decision both commands are refused
+// without touching state.
+func TestAlreadyDoneDecisionCommands(t *testing.T) {
+	a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+	a.cfg.AllowedModels = []string{"model-a", "model-b"}
+	a.telegram = NewTelegram("token", 1)
+	sink := newCaptureSink()
+	withCapturedTelegram(t, sink)
+	ctx := context.Background()
+
+	// No pending decision: both commands are refused, state untouched.
+	a.HandleTelegram(ctx, 1, "/close")
+	msgs := sink.waitForExact(1, notifyWaitTimeout)
+	if !strings.Contains(safeIndex(msgs, 0), "Nothing to close") {
+		t.Fatalf("/close without a pending decision must be refused: %q", safeIndex(msgs, 0))
+	}
+	a.HandleTelegram(ctx, 1, "/reinvestigate")
+	msgs = sink.waitForExact(2, notifyWaitTimeout)
+	if !strings.Contains(safeIndex(msgs, 1), "Nothing to re-investigate") {
+		t.Fatalf("/reinvestigate without a pending decision must be refused: %q", safeIndex(msgs, 1))
+	}
+
+	// Park the decision as enterCloseDecision does.
+	park := func() {
+		if err := a.update(func(st *State) {
+			st.Issue = Issue{Number: 50, Title: "already done", URL: "https://github.com/owner/alpha/issues/50"}
+			st.Phase, st.BlockedPhase = "blocked", "investigate"
+			st.PendingClose = true
+			st.RecoveryPrompt = ""
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	park()
+
+	// Bare /reinvestigate: same model, fresh run, recovery prompt set.
+	a.HandleTelegram(ctx, 1, "/reinvestigate")
+	msgs = sink.waitForExact(3, notifyWaitTimeout)
+	s := a.snapshot()
+	if s.Phase != "investigate" || s.PendingClose || s.BlockedPhase != "" || s.RecoveryPrompt == "" {
+		t.Fatalf("bare /reinvestigate must restart investigate with the recovery prompt: phase=%s pending=%v blocked=%q prompt=%q",
+			s.Phase, s.PendingClose, s.BlockedPhase, s.RecoveryPrompt)
+	}
+	if s.Attempts["investigate"] != 0 {
+		t.Fatalf("/reinvestigate must not carry over retry attempts: %d", s.Attempts["investigate"])
+	}
+	if s.RoleModels["investigate"] != "" {
+		t.Fatalf("bare /reinvestigate must keep the same model: %q", s.RoleModels["investigate"])
+	}
+	if !strings.Contains(safeIndex(msgs, 2), "same model") {
+		t.Fatalf("bare /reinvestigate reply must say same model: %q", safeIndex(msgs, 2))
+	}
+
+	// /reinvestigate 2: one-shot override for a different model.
+	park()
+	a.HandleTelegram(ctx, 1, "/reinvestigate 2")
+	msgs = sink.waitForExact(4, notifyWaitTimeout)
+	s = a.snapshot()
+	if s.Phase != "investigate" || s.PendingClose || s.RoleModels["investigate"] != "model-b" {
+		t.Fatalf("/reinvestigate 2 must set the one-shot model override: phase=%s pending=%v role=%q",
+			s.Phase, s.PendingClose, s.RoleModels["investigate"])
+	}
+	if !strings.Contains(safeIndex(msgs, 3), "model-b") {
+		t.Fatalf("/reinvestigate 2 reply must name the model: %q", safeIndex(msgs, 3))
+	}
+
+	// Invalid model number: pending decision stays intact, no phase change.
+	park()
+	a.HandleTelegram(ctx, 1, "/reinvestigate xyz")
+	msgs = sink.waitForExact(5, notifyWaitTimeout)
+	s = a.snapshot()
+	if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose {
+		t.Fatalf("invalid model number must leave the pending decision intact: phase=%s blocked=%q pending=%v",
+			s.Phase, s.BlockedPhase, s.PendingClose)
+	}
+	if !strings.Contains(safeIndex(msgs, 4), "Invalid model number") {
+		t.Fatalf("invalid model number reply must be usage guidance: %q", safeIndex(msgs, 4))
+	}
+
+	// /retry on the pending decision restarts the phase and hints at the
+	// decision commands.
+	a.HandleTelegram(ctx, 1, "/retry")
+	msgs = sink.waitForExact(6, notifyWaitTimeout)
+	s = a.snapshot()
+	if s.Phase != "investigate" {
+		t.Fatalf("/retry must restart the blocked phase: phase=%s", s.Phase)
+	}
+	if !strings.Contains(safeIndex(msgs, 5), "/close") || !strings.Contains(safeIndex(msgs, 5), "/reinvestigate") {
+		t.Fatalf("/retry reply must hint at the decision commands: %q", safeIndex(msgs, 5))
+	}
 }

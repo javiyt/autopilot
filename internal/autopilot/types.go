@@ -126,12 +126,12 @@ type Config struct {
 	// Default-off (enabled: false; zero value => byte-identical sessions).
 	// Only read-only roles may be granted (validateWebResearch rejects
 	// write-capable roles — same set as web_search).
-	WebResearch WebResearch `yaml:"web_research"`
-	AllowedModels     []string                `yaml:"allowed_models"`
-	TelegramChatID    int64                   `yaml:"telegram_chat_id"`
-	AuthorizedUserID  int64                   `yaml:"authorized_user_id,omitempty"`
-	ManualRepo        string                  `yaml:"manual_repo,omitempty"`
-	ManualMilestone   string                  `yaml:"manual_milestone,omitempty"`
+	WebResearch      WebResearch `yaml:"web_research"`
+	AllowedModels    []string    `yaml:"allowed_models"`
+	TelegramChatID   int64       `yaml:"telegram_chat_id"`
+	AuthorizedUserID int64       `yaml:"authorized_user_id,omitempty"`
+	ManualRepo       string      `yaml:"manual_repo,omitempty"`
+	ManualMilestone  string      `yaml:"manual_milestone,omitempty"`
 	// RequiredCheckGraceMinutes bounds how long unreported required checks
 	// (issue #42) may be tolerated after CI start before remediation acts.
 	RequiredCheckGraceMinutes int `yaml:"required_check_grace_minutes"`
@@ -810,11 +810,17 @@ type State struct {
 	RunID string `json:"run_id,omitempty"`
 	// Repo and Milestone persist the target of a /begin so a supervisor
 	// restarted with an empty configured repo resumes the same repository.
-	Repo           string            `json:"repo,omitempty"`
-	Milestone      string            `json:"milestone,omitempty"`
-	Queue          []int             `json:"queue,omitempty"`
-	NoWorkNotified bool              `json:"no_work_notified,omitempty"`
-	BlockedPhase   string            `json:"blocked_phase,omitempty"`
+	Repo           string `json:"repo,omitempty"`
+	Milestone      string `json:"milestone,omitempty"`
+	Queue          []int  `json:"queue,omitempty"`
+	NoWorkNotified bool   `json:"no_work_notified,omitempty"`
+	BlockedPhase   string `json:"blocked_phase,omitempty"`
+	// PendingClose is true when the investigation reported the issue's work
+	// as already complete (STATUS: ALREADY_DONE) and the operator decision is
+	// pending: /close (close the issue with an investigation comment) or
+	// /reinvestigate [model number] (re-run the investigation, same or a
+	// different model). It is additive: old state files load false.
+	PendingClose   bool              `json:"pending_close,omitempty"`
 	Attempts       map[string]int    `json:"attempts"`
 	RoleModels     map[string]string `json:"role_models"`
 	OverridesV2    bool              `json:"model_overrides_v2"`

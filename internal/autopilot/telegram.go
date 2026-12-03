@@ -260,7 +260,7 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Starting manual work on repo=%s, milestone=%s. The next issue(s) with label=%q will be processed.", repo, milestone, a.cfg.Label))
 	case "/help":
-		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
+		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
 		if a.multiMode {
 			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all, /add <alias> <owner/repo>, /stop <id>, /start <id>, /remove <id> [purge], /inspect <id>."
 		}
@@ -330,6 +330,10 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			reply(err.Error())
 			return
 		}
+		if s.PendingClose {
+			reply("Retrying the blocked phase (same model). For an already-done issue you can also send /close (close with an investigation comment) or /reinvestigate [model number] (a different model).")
+			return
+		}
 		reply("Retrying the blocked phase. If it needs a model, a fresh Pi session will be launched; deterministic gates remain enforced.")
 	case "/fix":
 		if rest == "" {
@@ -388,6 +392,64 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			return
 		}
 		reply(fmt.Sprintf("Issue #%d skipped. Changes remain saved in the local checkout and logs.", s.Issue.Number))
+	case "/close":
+		s := a.snapshot()
+		if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose || s.Issue.Number == 0 {
+			reply("Nothing to close: /close is only available after an investigation reports the issue's work is ALREADY DONE and the decision is pending.")
+			return
+		}
+		if a.stageRunning.Load() {
+			reply("Wait for the running Pi session to finish before closing.")
+			return
+		}
+		if err := a.closeCompletedIssue(ctx, s); err != nil {
+			reply(err.Error())
+			return
+		}
+	case "/reinvestigate":
+		s := a.snapshot()
+		if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose || s.Issue.Number == 0 {
+			reply("Nothing to re-investigate: /reinvestigate is only available after an investigation reports the issue's work is ALREADY DONE and the decision is pending. Use /retry for a plain retry.")
+			return
+		}
+		if a.stageRunning.Load() {
+			reply("Wait for the running Pi session to finish before re-investigating.")
+			return
+		}
+		model := ""
+		if rest != "" {
+			index, err := strconv.Atoi(rest)
+			if err != nil || index < 1 || index > len(a.cfg.AllowedModels) {
+				reply("Invalid model number. Bare /reinvestigate re-runs the investigation with the SAME model; /reinvestigate <number> picks a DIFFERENT one (see /models).")
+				return
+			}
+			model = a.cfg.AllowedModels[index-1]
+		}
+		// The recovery prompt is appended by runStageIn to the fresh
+		// investigate session: it must find concrete remaining work or report
+		// ALREADY_DONE again — it may not invent missing work.
+		reinvestigatePrompt := "A previous investigation of this issue concluded it is already complete (STATUS: ALREADY_DONE). The operator asked you to investigate again and find what may be missing. Read the previous report at the context.md artifact and the raw evidence files, then re-verify EVERY acceptance criterion against the current base branch and repository source: look for unimplemented parts, absent or failing tests, partial implementations, and work that only appears complete. Report STATUS: READY with the remaining concrete work when something is genuinely missing; STATUS: ALREADY_DONE again when the work is truly complete; STATUS: BLOCKED only when acceptance criteria cannot be derived from the evidence."
+		if err := a.update(func(st *State) {
+			if model != "" {
+				// One-shot override: consumed by the next investigate session.
+				st.RoleModels["investigate"] = model
+			}
+			st.Phase, st.BlockedPhase = "investigate", ""
+			st.PendingClose = false
+			st.Attempts["investigate"] = 0
+			st.OOMCount = 0
+			st.Paused, st.ChatMode = false, false
+			st.LastError = ""
+			st.RecoveryPrompt = reinvestigatePrompt
+		}); err != nil {
+			reply(err.Error())
+			return
+		}
+		if model != "" {
+			reply(fmt.Sprintf("Re-investigating issue #%d with %s (one-shot). The new session must find concrete remaining work or report ALREADY_DONE again.", s.Issue.Number, model))
+		} else {
+			reply(fmt.Sprintf("Re-investigating issue #%d with the same model. The new session must find concrete remaining work or report ALREADY_DONE again.", s.Issue.Number))
+		}
 	case "/reset":
 		if err := a.resetManualConfig(); err != nil {
 			reply(err.Error())

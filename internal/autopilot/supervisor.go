@@ -1038,12 +1038,14 @@ func commandName(text string) string {
 // AC-2): each one mutates a project's state, so an unqualified invocation is
 // rejected with usage guidance instead of routed.
 var stateChangingCommands = map[string]bool{
-	"/pause":  true,
-	"/resume": true,
-	"/retry":  true,
-	"/skip":   true,
-	"/fix":    true,
-	"/reset":  true,
+	"/pause":         true,
+	"/resume":        true,
+	"/retry":         true,
+	"/skip":          true,
+	"/fix":           true,
+	"/reset":         true,
+	"/close":         true,
+	"/reinvestigate": true,
 }
 
 // globalConfirmTTL bounds how long a /pause all confirmation stays valid
@@ -1252,7 +1254,7 @@ func supervisorHelp() string {
 /start <id>: resume an archived project (no restart)
 /remove <id> [purge]: archive a project; purge deletes its state tree after confirmation
 /inspect <id>: show one project's durable registry record (state, origin, definition)
-<command> <id>: run /status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /exit on one project — the project id goes LAST
+<command> <id>: run /status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /close, /reinvestigate, /exit on one project — the project id goes LAST
 Unqualified commands only run after /select <id>. /begin is not available in multi-project mode (except a single-project registry).`
 }
 
