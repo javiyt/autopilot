@@ -129,6 +129,72 @@ func TestCheckLinksForCIRecovery(t *testing.T) {
 	}
 }
 
+func TestPendingLinksForStuckReplay(t *testing.T) {
+	checks, err := ParseChecks([]byte(`[
+		{"name":"Build","bucket":"pass","state":"SUCCESS","link":"https://github.com/owner/repo/actions/runs/1/job/2"},
+		{"name":"Quadlet host smoke (issue","bucket":"pending","state":"IN_PROGRESS","link":"https://github.com/owner/repo/actions/runs/47152378983/job/144417042706"}
+	]`))
+	if err != nil || !checks.Pending || checks.Success {
+		t.Fatalf("bad summary: %+v %v", checks, err)
+	}
+	if len(checks.PendingLinks) != 1 || !strings.Contains(checks.PendingLinks[0], "47152378983") {
+		t.Fatalf("missing pending run link: %+v", checks)
+	}
+	if len(checks.FailedLinks) != 0 {
+		t.Fatalf("failed links leaked from other buckets: %+v", checks)
+	}
+}
+
+func TestRemediateStuckPendingCI(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	logPath := filepath.Join(dir, "gh-calls.log")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\necho \"$@\" >> \""+logPath+"\"\nprintf 'ok\n'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := testConfig(dir)
+	a := &App{cfg: cfg, statePath: filepath.Join(dir, "state.json")}
+	a.state = State{
+		Phase:        "ci",
+		PublishedSHA: "abc123",
+		Attempts:     map[string]int{},
+		StageRuns:    map[string]int{},
+		CIReruns:     map[string]int{},
+		CIStartedAt:  time.Now().UTC().Add(-31 * time.Minute),
+	}
+	checks := CheckSummary{Pending: true, PendingLinks: []string{
+		"https://github.com/owner/repo/actions/runs/47152378983/job/144417042706",
+	}}
+	ok, note, err := a.remediateStuckPendingCI(context.Background(), a.snapshot(), checks)
+	if err != nil || !ok {
+		t.Fatalf("remediation failed: ok=%v note=%q err=%v", ok, note, err)
+	}
+	s := a.snapshot()
+	if s.CIRunResetSHA != "abc123" || s.CIReruns["47152378983"] != 1 ||
+		s.CIStartedAt.IsZero() || s.CIRerunAt.IsZero() {
+		t.Fatalf("bad state after remediation: %+v", s)
+	}
+	// A second replay for the same head is refused: one per published head.
+	ok, note, err = a.remediateStuckPendingCI(context.Background(), a.snapshot(), checks)
+	if err != nil || ok || !strings.Contains(note, "already used") {
+		t.Fatalf("second replay must be refused: ok=%v note=%q err=%v", ok, note, err)
+	}
+	// Pending without any run link: nothing deterministic to replay.
+	ok, note, err = a.remediateStuckPendingCI(context.Background(), a.snapshot(), CheckSummary{Pending: true})
+	if err != nil || ok || !strings.Contains(note, "no actions run link") {
+		t.Fatalf("no-link case wrong: ok=%v note=%q err=%v", ok, note, err)
+	}
+	calls, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(calls), "run cancel 47152378983") || !strings.Contains(string(calls), "run rerun 47152378983") {
+		t.Fatalf("gh cancel/rerun calls missing: %s", calls)
+	}
+}
+
 func TestSavedStateSurvivesRestartAndTelegramFix(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(dir)
@@ -206,6 +272,15 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 	}
 	if !strings.Contains(res.Err.Error(), "output token limit") {
 		t.Fatalf("error must name the truncation: %v", res.Err)
+	}
+	// Truncation is an execution failure, never an OOM signal (issue #22):
+	// the kind is assigned deterministically instead of being re-matched by
+	// ClassifyFailure, whose memory/context regex matches "token limit".
+	if res.FailureKind != "execution" {
+		t.Fatalf("FailureKind = %q, want execution (truncation must not hit the OOM counter)", res.FailureKind)
+	}
+	if !strings.Contains(res.Err.Error(), "(execution)") {
+		t.Fatalf("error must embed the execution kind marker: %v", res.Err)
 	}
 }
 

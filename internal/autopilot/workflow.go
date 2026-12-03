@@ -294,6 +294,11 @@ func (a *App) diffFingerprint(ctx context.Context) (string, error) {
 				return "", err
 			}
 			content = []byte("symlink:" + link)
+		} else if info.IsDir() {
+			content, err = dirContent(ctx, full)
+			if err != nil {
+				return "", err
+			}
 		} else if info.Mode().IsRegular() {
 			content, err = os.ReadFile(full)
 			if err != nil {
@@ -306,6 +311,53 @@ func (a *App) diffFingerprint(ctx context.Context) (string, error) {
 		_, _ = fmt.Fprintf(hash, "%s\x00%x\n", name, perFile)
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// dirContent fingerprints a directory entry of the changed set. Embedded
+// git repositories (git ls-files --others lists them with a trailing slash,
+// and a tracked gitlink resolves to a directory) are fingerprinted by their
+// recorded HEAD plus dirty and untracked state; plain directories are hashed
+// file by file. The .git metadata of an embedded repository is never read.
+func dirContent(ctx context.Context, root string) ([]byte, error) {
+	if _, err := os.Lstat(filepath.Join(root, ".git")); err == nil {
+		head, headErr := command(ctx, root, "git", "rev-parse", "HEAD")
+		if headErr != nil {
+			head = "<unborn>"
+		}
+		status, err := command(ctx, root, "git", "status", "--porcelain=v1")
+		if err != nil {
+			return nil, fmt.Errorf("embedded repository %s: %w", root, err)
+		}
+		others, err := command(ctx, root, "git", "ls-files", "--others", "--exclude-standard")
+		if err != nil {
+			return nil, fmt.Errorf("embedded repository %s: %w", root, err)
+		}
+		return []byte("embedded-git\n" + strings.TrimSpace(head) + "\n" + status + "\n" + others + "\n"), nil
+	}
+	var b strings.Builder
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path != root && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		rel, _ := filepath.Rel(root, path)
+		perFile := sha256.Sum256(data)
+		fmt.Fprintf(&b, "%s\x00%x\n", rel, perFile)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []byte(b.String()), nil
 }
 
 // prBody composes the pull-request description: a Markdown body written by the
@@ -396,6 +448,80 @@ func (a *App) ciFailureEvidence(ctx context.Context, s State, checks CheckSummar
 		}
 	}
 	return strings.Join(reports, "\n"), rerun, nil
+}
+
+// remediateStuckPendingCI cancels and replays the workflow run(s) behind a
+// check still pending AFTER the full CI wait window. A dead runner (self-
+// hosted box powered off, crashed job) leaves its job IN_PROGRESS forever;
+// without this pass the deterministic gate can only block, and /retry is
+// useless because the persisted wait clock is already expired. Budget: one
+// replay per published head, persisted BEFORE any remote mutation (same
+// crash-safety rule as ciFailureEvidence). Returns (remediated, note, err).
+func (a *App) remediateStuckPendingCI(ctx context.Context, s State, checks CheckSummary) (bool, string, error) {
+	if !checks.Pending {
+		return false, "", nil
+	}
+	ids := map[string]bool{}
+	for _, link := range checks.PendingLinks {
+		if m := actionsRunLink.FindStringSubmatch(link); len(m) == 2 {
+			ids[m[1]] = true
+		}
+	}
+	if len(ids) == 0 {
+		return false, "pending check(s) have no actions run link; nothing to replay", nil
+	}
+	if s.CIRunResetSHA == s.PublishedSHA {
+		return false, "stuck-run replay already used for this head", nil
+	}
+	if err := a.update(func(st *State) {
+		st.CIRunResetSHA = s.PublishedSHA
+		// Mark the replayed runs so ciFailureEvidence cannot replay the same
+		// run id a second time while the rerun settles.
+		for id := range ids {
+			st.CIReruns[id]++
+		}
+	}); err != nil {
+		return false, "", err
+	}
+	// Coordination fence (issue #24): cancel/rerun are GitHub mutations.
+	if err := a.fenceGate(ctx); err != nil {
+		return false, "", fmt.Errorf("stuck-CI replay refused (fenced): %w", err)
+	}
+	noteIDs := make([]string, 0, len(ids))
+	for id := range ids {
+		// An in-flight run (dead runner holding the job) must be cancelled
+		// before it can be rerun; a run already out of the in-flight state
+		// reports "not in progress" and is fine to rerun directly.
+		if _, err := a.gh(ctx, "run", "cancel", id); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "not in progress") {
+			return false, "", fmt.Errorf("cancel of stuck run %s failed: %w", id, err)
+		}
+		// GitHub settles the cancel between the cancel and the rerun.
+		if err := wait(ctx, 5*time.Second); err != nil {
+			return false, "", err
+		}
+		var rerunErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			if _, rerunErr = a.gh(ctx, "run", "rerun", id); rerunErr == nil {
+				break
+			}
+			if err := wait(ctx, 5*time.Second); err != nil {
+				return false, "", err
+			}
+		}
+		if rerunErr != nil {
+			return false, "", fmt.Errorf("rerun of stuck run %s denied: %w", id, rerunErr)
+		}
+		noteIDs = append(noteIDs, id)
+	}
+	sort.Strings(noteIDs)
+	if err := a.update(func(st *State) {
+		st.CIStartedAt = time.Now().UTC() // fresh full wait window for the replay
+		st.CIRerunAt = time.Now().UTC()   // covered by the post-rerun failure grace
+	}); err != nil {
+		return false, "", err
+	}
+	return true, fmt.Sprintf("cancelled and replayed stuck workflow run(s) %s once; wait window re-armed", strings.Join(noteIDs, ", ")), nil
 }
 
 func (a *App) setProjectInProgress(ctx context.Context, issue Issue) {

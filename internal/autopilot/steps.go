@@ -827,6 +827,23 @@ func (a *App) step(ctx context.Context, s State) error {
 					return err
 				}
 			} else if time.Since(s.CIStartedAt) > time.Duration(a.cfg.CIWaitMinutes)*time.Minute {
+				// A check still pending at the window end is a GitHub-side hang
+				// (a dead runner leaves its job IN_PROGRESS forever): replay the
+				// stuck run once per head before giving up. No green inference.
+				remediated, note, err := a.remediateStuckPendingCI(ctx, s, checks)
+				if err != nil {
+					return err
+				}
+				if remediated {
+					report += "\nStuck-check remediation: " + note + "\n"
+					if err := a.storeArtifact(issue.Number, "ci-current.md", report); err != nil {
+						return err
+					}
+					return wait(ctx, time.Duration(a.cfg.PollSeconds)*time.Second)
+				}
+				if note != "" {
+					return fmt.Errorf("CI pending/missing beyond the configured wait; no green inference from absent/skipped jobs (%s)", note)
+				}
 				return errors.New("CI pending/missing beyond the configured wait; no green inference from absent/skipped jobs")
 			}
 			return wait(ctx, time.Duration(a.cfg.PollSeconds)*time.Second)

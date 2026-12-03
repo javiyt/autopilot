@@ -21,6 +21,11 @@ type ModelProfile struct {
 	Provider string `yaml:"provider"`
 	ID       string `yaml:"id"`
 	Thinking string `yaml:"thinking"`
+	// MaxTokens is the optional per-model output-token cap (issue #22).
+	// When set it is emitted into the managed Pi registry, overriding Pi's
+	// 16384 default so stages with long thinking turns are not cut off at
+	// stopReason=length. Zero (absent) keeps the default.
+	MaxTokens int `yaml:"max_tokens"`
 	// Backend references a named inference backend from inference.backends.
 	// When set, provider/base_url/api_key are filled from the backend entry.
 	// A profile cannot mix backend with an explicit provider or base_url.
@@ -345,6 +350,9 @@ func ReadConfig(path string) (Config, error) {
 		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
 		default:
 			return cfg, fmt.Errorf("models.%s.thinking is invalid: %q", role, profile.Thinking)
+		}
+		if profile.MaxTokens < 0 {
+			return cfg, fmt.Errorf("models.%s.max_tokens must not be negative", role)
 		}
 		// Fallback validation (issue #21, AC-2).
 		if profile.Fallback != nil {
@@ -809,6 +817,10 @@ type State struct {
 	StageRuns            map[string]int `json:"stage_runs,omitempty"`
 	CIReruns             map[string]int `json:"ci_reruns,omitempty"`
 	CIRerunAt            time.Time      `json:"ci_rerun_at,omitempty"`
+	// CIRunResetSHA is the published head for which the stuck-run replay
+	// (cancel + rerun of a check IN_PROGRESS beyond the wait window) already
+	// happened: one replay per head, then the wait window blocks again.
+	CIRunResetSHA string `json:"ci_run_reset_sha,omitempty"`
 	// RequiredCheckDispatches records the required-check contexts already
 	// dispatched this issue run (issue #42: one dispatch per context).
 	RequiredCheckDispatches map[string]time.Time `json:"required_check_dispatches,omitempty"`
