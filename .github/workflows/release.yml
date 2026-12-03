@@ -95,7 +95,7 @@ jobs:
 
       - name: Upload release notes
         if: steps.bump.outputs.version != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: .github/releases/*.md
@@ -242,7 +242,7 @@ jobs:
           subject-digest: ${{ steps.compute-sha256.outputs.tarball_sha256 }}
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
@@ -362,7 +362,7 @@ jobs:
           echo "Trivy summary: $SUMMARY"
 
       - name: Upload Trivy report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: image-trivy
           path: trivy-report.json
@@ -454,7 +454,7 @@ jobs:
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
 
       - name: Upload image metadata
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: image-info
           path: image-info.txt
