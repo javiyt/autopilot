@@ -223,7 +223,67 @@ To verify the error paths work as documented:
 2. Expected: the stage blocks with a message naming the limit.
 3. `/retry` — resets the counter and retries in a fresh Pi session.
 
-## 15. Checklist summary
+## 15. Multi-project smoke (issue #25) — Raspberry controller + Mac Studio oMLX
+
+Run this on the documented deployment topology (controller: Raspberry Pi
+linux/arm64; inference: Mac Studio remote oMLX; optional coordinated second
+server). Full topology and safe pilot config: `docs/multi-project-deploy.md`.
+
+### 15.1 Controller pre-flight
+
+- [ ] `./pi-autopilot version` reports `GOOS=linux GOARCH=arm64`.
+- [ ] `./pi-autopilot doctor -config config.yaml` exits 0: `git`/`gh`/`pi`
+  present, `GitHub: authenticated`, every role model `(registered)`, and every
+  remote endpoint `OK` (doctor probes `GET {base}/models` on the Mac Studio
+  endpoint; an unreachable endpoint or rejected credential fails with an
+  actionable message — a down Mac blocks the stage, never a silent local
+  fallback).
+- [ ] `auto_merge: false` for every pilot project (PRs land open for manual
+  review); the Mac key is an env reference (`${OMLX_API_KEY}`), never a
+  literal in `config.yaml`.
+
+### 15.2 Registry and isolation
+
+- [ ] `/projects` lists every enabled project (alias, repo, issue, phase) and
+  the shared backend pool section.
+- [ ] Two projects with the SAME issue number process independently: each
+  project's `state.json`, artifacts, sessions and worktree live only under its
+  own tree (`<state_dir>/<id>/`); no sibling path ever appears in the other
+  project's artifacts.
+- [ ] Telegram notifications are project-scoped
+  (`<alias> | <repo> | issue #<n> (<phase>) | …`); registry commands
+  (`/projects`, `/status all`, `/pause all`) work.
+
+### 15.3 Failure isolation and restart
+
+- [ ] Stop the Mac inference endpoint while project A runs: A blocks with the
+  scoped endpoint error in its OWN state; project B keeps working.
+- [ ] Bring the endpoint back: A resumes in a fresh session (or `/retry`).
+- [ ] Restart the controller service: every project resumes from its own
+  durable state; completed handoffs are not replayed (no re-run of a finished
+  stage); no duplicate PR for any in-flight issue.
+
+### 15.4 Concurrency (when `workers.max_parallel > 1`)
+
+- [ ] With `max_concurrent_sessions` set on the Mac backend, `/projects` shows
+  `held=<n>/<max>` never exceeding the cap; queued projects wait in FIFO order
+  (priority tie-break) and start when a slot frees.
+
+### 15.5 Optional second server (distributed coordination only)
+
+- [ ] `coordination.mode: distributed` with the shared `fs` store on a mount
+  both hosts can flock; `doctor` reports store reachability and the issued
+  identity on both hosts.
+- [ ] Exactly one instance polls the bot token; one repository/issue is
+  processed by at most one instance at a time.
+- [ ] A fenced instance performs no repository work (no checkout, no session,
+  no artifact) until an operator `/retry` re-acquires the lease; a dead holder
+  is fenced and replaced only after lease expiry — runbook:
+  `docs/multi-instance.md`.
+- [ ] Without coordination, a second host uses a distinct bot token and its own
+  projects — never the same token.
+
+## 16. Checklist summary
 
 | # | Check | Pass |
 |---|---|---|

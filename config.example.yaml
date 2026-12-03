@@ -355,8 +355,15 @@ telegram_chat_id: 0
 # ======================= MULTI-PROJECT REGISTRY (issue #18) =======================
 #
 # The projects[] registry lets one config.yaml define multiple independent
-# projects. ONE supervisor process runs ONE project at a time (select with
-# -project <id>, or auto-select when exactly one project is enabled).
+# projects. ONE supervisor process runs the WHOLE registry: `run` without
+# -project starts a Supervisor with one runner per enabled project, bounded
+# by workers.max_parallel (default 1). Use -project <id> to narrow to a
+# single runner (legacy-equivalent behavior).
+#
+# Documented deployment (issue #25): Raspberry Pi controller + Mac Studio
+# inference (remote oMLX) + optional second coordinated server —
+# docs/multi-project-deploy.md (topology, safe pilot config, capacity knobs,
+# pre-flight and smoke checklist).
 #
 # Schema version (optional; absent = 1; only 1 is supported):
 # version: 1
