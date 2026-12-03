@@ -489,6 +489,9 @@ func finalizeFallbackProfile(parent *ModelProfile, role string, cfg *Config) err
 	default:
 		return fmt.Errorf("models.%s.fallback.thinking is invalid: %q", role, fb.Thinking)
 	}
+	if fb.MaxTokens < 0 {
+		return fmt.Errorf("models.%s.fallback.max_tokens must not be negative", role)
+	}
 	// Reject a fallback that resolves to the same PiProviderKey+model as the
 	// primary (no silent no-op fallback, AC-2).
 	primaryKey := PiProviderKey(*parent)

@@ -569,3 +569,58 @@ func TestSetupSubcommandPipelineIdempotent(t *testing.T) {
 		t.Fatal("setup pipeline must be byte-identical on re-run")
 	}
 }
+
+// issue #22: an explicit max_tokens must be emitted into the managed Pi
+// registry (Pi defaults to 16384 when the field is absent), and two role
+// profiles that resolve to the same endpoint+model with different caps are a
+// config error.
+func TestBuildManagedModelsJSONMaxTokens(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	base := func() Config {
+		cfg := testConfig(stateDir)
+		cfg.AllowedModels = []string{}
+		return cfg
+	}
+
+	// Default: no max_tokens → field omitted from the generated registry.
+	provs := modelsFromBuild(t, base())
+	for key, p := range provs {
+		for _, m := range p.Models {
+			if m.MaxTokens != 0 {
+				t.Fatalf("provider %s model %s: MaxTokens = %d, want 0 (omitted by default)", key, m.ID, m.MaxTokens)
+			}
+		}
+	}
+
+	// Explicit cap is emitted for the role's model.
+	cfg := base()
+	cfg.Models["implement"] = ModelProfile{Provider: "omlx", ID: "planner", Thinking: "off", MaxTokens: 32768}
+	data, err := BuildManagedModelsJSON(cfg)
+	if err != nil {
+		t.Fatalf("BuildManagedModelsJSON: %v", err)
+	}
+	if !strings.Contains(string(data), `"maxTokens": 32768`) {
+		t.Fatalf("generated models.json must carry the explicit cap: %s", data)
+	}
+	provs = modelsFromBuild(t, cfg)
+	var found bool
+	for _, m := range provs["omlx"].Models {
+		if m.ID == "planner" {
+			found = true
+			if m.MaxTokens != 32768 {
+				t.Fatalf("planner MaxTokens = %d, want 32768", m.MaxTokens)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("planner model entry missing from managed omlx provider")
+	}
+
+	// Conflict: same endpoint+model with two different caps must fail.
+	cfg = base()
+	cfg.Models["investigate"] = ModelProfile{Provider: "omlx", ID: "planner", Thinking: "off", MaxTokens: 16384}
+	cfg.Models["implement"] = ModelProfile{Provider: "omlx", ID: "planner", Thinking: "off", MaxTokens: 32768}
+	if _, err := BuildManagedModelsJSON(cfg); err == nil {
+		t.Fatal("conflicting max_tokens for one endpoint+model must fail the build")
+	}
+}

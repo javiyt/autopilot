@@ -146,6 +146,7 @@ func TestClassifyStageError(t *testing.T) {
 		{"loop detected", errors.New("repetition loop detected: the assistant repeated a fixed sequence of turns"), nil, FailureExecution},
 		{"idle timeout", errors.New("Pi did not emit output within the idle timeout"), nil, FailureExecution},
 		{"stopReason error", errors.New("Pi final assistant message reported a failure"), nil, FailureExecution},
+		{"stopReason length is execution not OOM", errors.New("Pi final assistant message was cut off at the output token limit (stopReason=length); the stage output is incomplete (execution): provider stderr text"), nil, FailureExecution},
 		{"gate error", errors.New("review/fix pass limit reached"), nil, FailureExecution},
 		{"no final text", errors.New("Pi returned no final assistant text"), nil, FailureExecution},
 		{"raw connection refused text", errors.New("dial tcp 192.168.1.5:8000: connect: connection refused"), nil, FailureRemoteOutage},
