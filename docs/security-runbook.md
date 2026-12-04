@@ -69,6 +69,49 @@ pull with `podman login ghcr.io` (any user with access to the repository).
 4. Verify: `./pi-autopilot doctor -config config.yaml` — the endpoint probe
    uses the new key.
 
+### SearXNG web research key (`SEARXNG_API_KEY`)
+
+The native web research SearXNG backend (issues #49/#53) rotates exactly
+like a provider API key:
+
+1. Rotate the key on the SearXNG instance (or the credential source in
+   front of it).
+2. Update the `SEARXNG_API_KEY` environment variable referenced by
+   `web_research.search.api_key` (`"${SEARXNG_API_KEY}"` — never inline in
+   the YAML).
+3. Restart the service so the new env reaches the supervisor:
+   ```bash
+   ./pi-autopilot service restart
+   ```
+4. Verify: `./pi-autopilot doctor -config config.yaml` prints the key
+   **source** only (`env: SEARXNG_API_KEY`, or "literal in YAML (child env:
+   PI_AUTOPILOT_WEBRESEARCH_KEY_SEARXNG)" for a literal key) — never the
+   value.
+
+### Web research invariants (issue #53)
+
+- The search credential travels only as an `Authorization: Bearer …`
+  header on the configured backend host — never argv, disk, logs, or a
+  query string; it is stripped on any cross-host redirect.
+- Backend responses are capped at 4 MiB and must be `application/json`;
+  anything else (including HTML) fails closed as `search-unavailable`.
+  HTML is never executed or parsed.
+- Search failures are bounded and classified: `search-timeout`
+  (deadline/cancel), `search-auth` (401/403), `search-unavailable`
+  (unreachable, 429, non-JSON, unparseable body) — never raw network
+  output, never a panic.
+- **Deliberate asymmetry (documented, not a gap)**:
+  `web_research.search.backend_url` is operator-declared configuration
+  (validated at load as an absolute http(s) URL; the model can never
+  change it), so it is *not* run through the fetch-path SSRF gate.
+  Model-directed fetches keep the full gate (https-only unless
+  allowlisted, blocked private/link-local/ULA/CGNAT/unspecified ranges,
+  loopback-only exception, metadata never exceptionable). A plain-http
+  private/LAN backend is an explicit operator choice in the config; for
+  any SearXNG instance reachable beyond your LAN, set
+  `web_research.search.api_key` — an unauthenticated `format=json`
+  endpoint leaks search queries.
+
 ### Legacy inlined-token compromise
 
 If an earlier build inlined `PI_AUTOPILOT_TELEGRAM_TOKEN=` in the unit file:
