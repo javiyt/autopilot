@@ -335,6 +335,17 @@ models:
 #     (127.0.0.1) and session-scoped; its bearer token travels ONLY in the
 #     Pi child environment (PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL / _TOKEN),
 #     never in argv.
+#   - Routing & fallback (issue #54): providers are tried in a deterministic
+#     config order; a provider success (even empty) ends the chain. The next
+#     provider is consulted ONLY for the failure classes listed in
+#     `fallback` — the default (absent/empty) is fail-closed: any search
+#     failure stops the chain. Only `search-timeout` and `search-unavailable`
+#     are valid entries; `search-auth` and `search-canceled` are refused at
+#     config load (a rejected credential is not transient, and a canceled
+#     context makes any further attempt fail immediately), and unknown values
+#     reject the whole config. External fallback (phase-2 providers, #64/#65)
+#     is opt-in and bound by this same policy. Each attempt is recorded as
+#     bounded, content-free metadata in the report (`attempts`).
 #   - Retrieval is https-only unless a host is listed in http_exceptions
 #     (exact host or host:port, loopback recommended); every redirect hop is
 #     re-validated, scheme downgrades are blocked, credentials never cross
@@ -350,8 +361,8 @@ models:
 #     blocked range.
 #   - Failures are bounded and classified (fetch-timeout / fetch-canceled /
 #     fetch-tls-validation / fetch-status / fetch-blocked / search-timeout /
-#     search-auth / search-unavailable / budget-exhausted / provider-error)
-#     — never raw network output, never a panic.
+#     search-canceled / search-auth / search-unavailable / budget-exhausted /
+#     provider-error) — never raw network output, never a panic.
 #   - Fetched HTML gets dependency-free readable-text extraction
 #     (extracted_text in the report; other MIME types pass through
 #     unchanged); non-2xx responses carry no body content.
@@ -369,6 +380,13 @@ models:
 #   max_results: 8          # 1..50, default 8
 #   fetch_max_bytes: 1048576  # 1024..10485760, default 1 MiB
 #   per_task_provider_budget: 5  # 1..100 provider calls per task, default 5
+#   fallback: []            # issue #54: failure classes that trigger the
+#                           # next provider. Empty (default) = fail-closed:
+#                           # any search failure stops the chain. Valid:
+#                           # search-timeout, search-unavailable. Refused:
+#                           # search-auth, search-canceled (always terminal).
+#                           # External fallback (phase 2, #64/#65) is opt-in
+#                           # under this same policy.
 #   timeout_seconds: 120    # 5..600, default 120
 #   http_exceptions: []     # e.g. ["127.0.0.1:8080"] — plain http allowlist
 #                            # (exact host or host:port; loopback exception only,

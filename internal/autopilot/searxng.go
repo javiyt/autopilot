@@ -21,8 +21,9 @@ import (
 // credential, when configured, is sent ONLY as an Authorization header —
 // never argv, disk, or logs. Responses are bounded (4 MiB read cap) and must
 // be JSON; anything else is a bounded "search-unavailable" failure.
-// Failures are classified: timeout -> search-timeout, 401/403 -> search-auth,
-// everything else -> search-unavailable.
+// Failures are classified: timeout -> search-timeout, cancellation ->
+// search-canceled (issue #54, terminal), 401/403 -> search-auth, everything
+// else -> search-unavailable.
 
 const searxngResponseMaxBytes = 4 << 20 // 4 MiB response cap
 
@@ -161,7 +162,10 @@ func classifySearchError(err error) error {
 	if errors.As(err, &certErr) {
 		return newFailure(FailureSearchUnavailable, "searxng tls verification failed: %s", boundedError(err))
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
+		return newFailure(FailureSearchCanceled, "searxng request canceled")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return newFailure(FailureSearchTimeout, "searxng request timed out")
 	}
 	msg := err.Error()

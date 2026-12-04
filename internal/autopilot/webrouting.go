@@ -7,12 +7,16 @@ import (
 	"strings"
 )
 
-// Ordered provider routing (issue #49, issue #52).
+// Ordered provider routing (issue #49, issue #52, issue #54).
 //
 // The router runs providers sequentially in a deterministic, config-ordered
 // chain: the first provider that succeeds (even with an empty result list)
-// ends the chain; failures are recorded as bounded entries and the next
-// provider is tried. A per-task budget caps the number of provider calls per
+// ends the chain. Failures are recorded as bounded entries plus ordered
+// attempt metadata, and the next provider is tried ONLY under the explicit
+// fallback policy (issue #54): terminal classes (search-auth, search-canceled)
+// always stop the chain, and every other class proceeds only if the operator
+// listed it in web_research.fallback — the default (empty) policy is
+// fail-closed. A per-task budget caps the number of provider calls per
 // research task (each tool call is one task — the budget is consumed inside
 // Search, never on router state, so a long-lived sidecar router is safe
 // across many tool calls). There are no retries (AC-6).
@@ -23,6 +27,13 @@ type ResearchRouter struct {
 	fetcher    Fetcher
 	maxResults int
 	budget     int
+	// fallback holds the failure classes for which the chain proceeds to
+	// the next provider (issue #54, explicit fallback policy). Built once
+	// in NewResearchRouter from web_research.fallback (validated at config
+	// load); empty (the default) is fail-closed. Terminal classes are never
+	// honored from this map — Search stops on them before consulting the
+	// policy.
+	fallback map[ResearchFailureClass]struct{}
 }
 
 // NewResearchRouter builds a router from the (validated) web_research
@@ -44,6 +55,12 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 		maxResults: maxResults,
 		budget:     budget,
 		providers:  []SearchProvider{},
+		fallback:   make(map[ResearchFailureClass]struct{}, len(cfg.WebResearch.Fallback)),
+	}
+	// Explicit fallback policy (issue #54): only validated classes load
+	// here (validateWebResearch rejects the rest), so the map stays closed.
+	for _, c := range cfg.WebResearch.Fallback {
+		r.fallback[ResearchFailureClass(c)] = struct{}{}
 	}
 	if cfg.WebResearch.Enabled && cfg.WebResearch.Search.Backend == "searxng" {
 		p, err := NewSearXNGProvider(cfg.WebResearch.Search.BackendURL, cfg.WebResearch.Search.APIKey, cfg.WebResearchTimeout())
@@ -65,9 +82,19 @@ func (r *ResearchRouter) ProviderOrder() []string {
 	return names
 }
 
+// fallbackAllows reports whether the explicit policy (web_research.fallback)
+// permits proceeding to the next provider after a failure of this class.
+// The default (empty policy) is fail-closed: nothing falls through.
+func (r *ResearchRouter) fallbackAllows(cls ResearchFailureClass) bool {
+	_, ok := r.fallback[cls]
+	return ok
+}
+
 // Search runs the ordered provider chain for one task and returns a bounded
 // report. The report is always non-nil; err is non-nil when every provider
-// failed (the report then carries every bounded failure).
+// failed (the report then carries every bounded failure). Attempt metadata
+// (report.Attempts) records one bounded entry per provider consulted, in
+// chain order, plus one "ok" entry for the winning provider on success.
 func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchReport, error) {
 	report := &ResearchReport{Query: q.Query, Results: []SearchHit{}}
 	if strings.TrimSpace(q.Query) == "" {
@@ -94,16 +121,50 @@ func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchRe
 		hits, err := p.Search(ctx, q)
 		if err != nil {
 			lastErr = err
+			cls := failureClassOf(err)
 			report.Failures = append(report.Failures, ResearchFailure{
 				Provider: p.Name(),
-				Class:    string(failureClassOf(err)),
+				Class:    string(cls),
 				Message:  boundedError(err),
 			})
+			report.Attempts = append(report.Attempts, ResearchAttempt{
+				Provider: p.Name(),
+				Class:    string(cls),
+				At:       researchAttemptTime(),
+			})
+			// Terminal classes never fall through (issue #54): a canceled
+			// context makes any further attempt fail immediately, and a
+			// rejected credential is not transient — retrying other
+			// providers is blind retry, never a fallback. This is enforced
+			// regardless of the configured policy.
+			if cls == FailureSearchCanceled || cls == FailureSearchAuth {
+				break
+			}
+			// Explicit fallback policy: only classes the operator listed in
+			// web_research.fallback trigger the next provider; the default
+			// (empty) policy is fail-closed.
+			if !r.fallbackAllows(cls) {
+				break
+			}
 			continue
 		}
-		// Success (even empty) ends the chain — deterministic. Clamp to the
-		// configured bound (defense in depth over the provider's own cap).
-		report.Results = hits[:min(len(hits), r.maxResults)]
+		// Success (even empty) ends the chain — deterministic, never a
+		// fallback trigger. Drop URL-less hits and clamp to the configured
+		// bound (both defense in depth over the provider's own cap).
+		report.Provider = p.Name()
+		valid := make([]SearchHit, 0, len(hits))
+		for _, h := range hits {
+			if h.URL == "" {
+				continue
+			}
+			valid = append(valid, h)
+		}
+		report.Results = valid[:min(len(valid), r.maxResults)]
+		report.Attempts = append(report.Attempts, ResearchAttempt{
+			Provider: p.Name(),
+			Class:    researchAttemptOK,
+			At:       researchAttemptTime(),
+		})
 		return report, nil
 	}
 	if lastErr == nil {

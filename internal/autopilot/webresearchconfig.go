@@ -61,6 +61,17 @@ type WebResearch struct {
 	// PerTaskProviderBudget caps provider calls per research task (0 ->
 	// default 5; 1..100).
 	PerTaskProviderBudget int `yaml:"per_task_provider_budget"`
+	// Fallback is the explicit fallback policy (issue #54): the failure
+	// classes for which the provider chain proceeds to the next provider.
+	// Empty/absent (default) is fail-closed — any search failure stops the
+	// chain. Only search-timeout and search-unavailable are valid entries;
+	// search-auth and search-canceled are rejected (the chain always stops
+	// on them — credential rejection is not transient, and a canceled
+	// context makes any further attempt fail immediately), and any unknown
+	// value rejects the whole config at load (fail closed, never a silent
+	// no-op policy). External fallback to phase-2 providers (#64/#65) is
+	// bound by this same policy.
+	Fallback []string `yaml:"fallback"`
 	// TimeoutSeconds bounds each search/fetch request (0 -> default 120;
 	// 5..600).
 	TimeoutSeconds int `yaml:"timeout_seconds"`
@@ -129,6 +140,22 @@ func validateWebResearch(cfg WebResearch) error {
 	for _, exc := range cfg.HTTPExceptions {
 		if strings.TrimSpace(exc) == "" || strings.ContainsAny(exc, "/:?#@") {
 			return fmt.Errorf("web_research.http_exceptions: %q must be a bare host or host:port without scheme or path", exc)
+		}
+	}
+	// Explicit fallback policy (issue #54): validated enum. Only transient,
+	// provider-specific classes may trigger the next provider; terminal
+	// classes are recognized and refused by name, unknown values are
+	// rejected (the whole config fails to load — no silent no-op).
+	for _, f := range cfg.Fallback {
+		switch f {
+		case string(FailureSearchTimeout), string(FailureSearchUnavailable):
+			// operator opt-in: the chain proceeds on these classes
+		case string(FailureSearchAuth):
+			return fmt.Errorf("web_research.fallback: %q is not configurable — a rejected credential is not transient; the chain always stops on it", f)
+		case string(FailureSearchCanceled):
+			return fmt.Errorf("web_research.fallback: %q is not configurable — a canceled context makes any further attempt fail immediately; the chain always stops on it", f)
+		default:
+			return fmt.Errorf("web_research.fallback: unknown class %q (valid values: %s, %s)", f, FailureSearchTimeout, FailureSearchUnavailable)
 		}
 	}
 	return nil

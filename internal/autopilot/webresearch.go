@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // Native web research (issue #49) — bounded report contract.
@@ -45,6 +46,12 @@ const (
 	// FailureSearchUnavailable: the search backend was unreachable, returned
 	// a non-2xx status, or returned a non-JSON / unparseable body.
 	FailureSearchUnavailable ResearchFailureClass = "search-unavailable"
+	// FailureSearchCanceled: the caller's context was canceled while a
+	// search was in flight (issue #54, AC-1 — distinct from search-timeout).
+	// Terminal: the chain always aborts on this class; a canceled context
+	// makes any further attempt fail immediately, so falling through is pure
+	// waste and is never a fallback trigger.
+	FailureSearchCanceled ResearchFailureClass = "search-canceled"
 	// FailureBudget: the per-task provider budget was exhausted.
 	FailureBudget ResearchFailureClass = "budget-exhausted"
 	// FailureProviderError: anything else bounded (DNS, redirect policy on a
@@ -95,17 +102,48 @@ type ResearchFailure struct {
 	Message  string `json:"message"`
 }
 
+// ResearchAttempt is one bounded, content-free entry of the router's attempt
+// metadata (issue #54): which provider was consulted, how the attempt ended
+// (a failure class, or "ok" for a successful attempt), and when (RFC3339
+// UTC). Entries carry provider / class / at ONLY — never query text or
+// fetched content — and are recorded in deterministic chain order.
+type ResearchAttempt struct {
+	Provider string `json:"provider"`
+	Class    string `json:"class"`
+	At       string `json:"at"`
+}
+
 // ResearchReport is the bounded output of a research request (search or
 // fetch). Results / Docs / Failures are populated per outcome; the report is
 // always bounded and never carries raw provider internals.
+//
+// Issue #54 added two additive omitempty fields (the wire contract for
+// pre-#54 payloads is unchanged — they unmarshal to zero values):
+//
+//   - Provider: the provider that produced a successful search (empty for
+//     fetch reports and failed searches).
+//   - Attempts: the ordered, bounded attempt metadata (one entry per
+//     provider consulted, plus one "ok" entry on success).
 type ResearchReport struct {
 	Action   string            `json:"action,omitempty"`
 	Query    string            `json:"query,omitempty"`
 	URL      string            `json:"url,omitempty"`
+	Provider string            `json:"provider,omitempty"` // issue #54: winning search provider
 	Results  []SearchHit       `json:"results,omitempty"`
 	Docs     []FetchedDocument `json:"docs,omitempty"`
 	Failures []ResearchFailure `json:"failures,omitempty"`
+	Attempts []ResearchAttempt `json:"attempts,omitempty"` // issue #54: ordered attempt metadata
 }
+
+// researchAttemptTime returns the bounded attempt timestamp (RFC3339 UTC).
+// Tests assert structure/order/fields, never exact timestamps.
+func researchAttemptTime() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+// researchAttemptOK is the class recorded in ResearchAttempt for a
+// successful provider attempt.
+const researchAttemptOK = "ok"
 
 // SearchProvider is a bounded search backend. Phase 1: SearXNG only.
 type SearchProvider interface {
