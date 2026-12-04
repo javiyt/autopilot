@@ -1,119 +1,122 @@
-# Implementation — Issue #54: feat: implement deterministic web provider routing and fallback
+# Implementation — Issue #55: feat: add native web search and fetch CLI commands
 
 STATUS: COMPLETE
 
 ## Scope
 
-Issue #54 completes the deterministic routing contract of the native web
-research stack (roadmap #49): ordered provider routing, the overall
-per-request deadline and per-provider timeouts, per-task budgets and
-failure classification already existed (phase 1/2 of the roadmap). This
-change implements the missing pieces the plan identifies:
+The native web research stack (roadmap #49) was already shipped by #49/#52/#53/#54:
+`ResearchSearch`/`ResearchFetch`, the secure fetcher, the SearXNG provider,
+deterministic routing with fallback, and the `research` CLI subcommand in
+`cmd/pi-autopilot/main.go`. The only missing piece for issue #55's acceptance
+criteria — "CLI tests cover both commands, malformed input, provider failure
+and output bounds; works alongside running supervisor on macOS/Linux" — was
+**CLI-level tests** for the `research` subcommand plus the documentation
+note. The plan (artifacts/55/plan.md) prescribes exactly that: extract the
+dispatch into a testable helper (the `runProjectRegistry` convention from
+issue #23) without changing CLI behavior, then add the five focused tests in
+`cmd/pi-autopilot/main_test.go`.
 
-1. **Explicit fallback policy** — new `web_research.fallback` config
-   (`[]string`, validated enum). The provider chain proceeds to the next
-   provider ONLY for the failure classes the operator listed; the default
-   (absent/empty) is **fail-closed** — any search failure stops the chain.
-   Only `search-timeout` and `search-unavailable` are valid entries;
-   `search-auth` and `search-canceled` are refused by name at config load
-   (the chain always stops on them), and any unknown value rejects the
-   whole config (no silent no-op policy).
-2. **Distinct cancellation class** — `search-canceled` (new
-   `ResearchFailureClass`), split out of `search-timeout` in
-   `classifySearchError` (`errors.Is(err, context.Canceled)`). It is
-   terminal at the router: the chain aborts regardless of the configured
-   policy — a canceled context makes any further attempt fail immediately,
-   so falling through is pure waste and is mechanically impossible to
-   configure around.
-3. **Provider auth vs target access denial** — `search-auth` (401/403 on
-   the *backend credential*) is terminal at the router even if a policy map
-   somehow contains it (config validation already refuses it); target
-   denials (fetch 4xx → `fetch-status`; search-backend 4xx →
-   `search-unavailable`) are not on the default policy, so they do not
-   trigger fallback by default.
-4. **Attempt metadata** — `ResearchReport` gains two additive `omitempty`
-   fields: `provider` (winning search provider) and `attempts`
-   (`[]ResearchAttempt{provider, class, at}` — provider name, classified
-   enum or `"ok"`, RFC3339 UTC timestamp; bounded, content-free, chain
-   order). Pre-#54 payloads round-trip to zero values (wire-compatible,
-   mirrors the #52 additive-field convention). The sidecar failure log line
-   gains `failures=%d attempts=%d` counts (no content).
-5. **Router defense in depth** — the success path now drops empty-URL hits
-   as well as clamping to `max_results` (the SearXNG provider already
-   drops them; the router re-checks the winning provider's hits).
+What this change does:
 
-Behavior delta for existing operators is nil in phase 1: exactly one
-provider is registered, so "stop at the first failure" is observationally
-identical to today's single-provider behavior. The delta only becomes
-real once a second provider exists (phase 2, #64/#65) — and then it is
-gated by this explicit policy.
+1. **Pure refactor of the `research` case in `main()`** — the dispatch moves
+   into `runResearch(ctx, cfg, args) (*autopilot.ResearchReport, error)` and
+   the default-off gate moves into `researchGateError(cfg) error` (pure
+   decision, `main()` keeps the `log.Fatal` mapping — the same seam as
+   `runMode`/`runProjectRegistry`). Behavior is byte-identical: same gate
+   message, same usage→`usage()`+`os.Exit(2)` mapping, same
+   `log.Fatal`→exit 1 for provider failures, same
+   `json.MarshalIndent(report, "", "  ")` stdout. Verified against the built
+   binary (see Verification).
+2. **Five focused CLI tests** in `cmd/pi-autopilot/main_test.go`
+   (`TestResearchCLISearch`, `TestResearchCLIFetch`,
+   `TestResearchCLIMalformed`, `TestResearchCLIProviderFailure`,
+   `TestResearchCLIOutputBounds`) — see Acceptance criteria.
+3. **Documentation** (AC-3): the README "Standalone probes" bullet now states
+   the output is pretty-printed JSON (2-space indent, `jq`-friendly) and the
+   failure contract (stderr + non-zero exit; 2 for usage, 1 for
+   provider/feature failures).
+
+The research CLI takes no supervisor locks and launches no worker (the issue
+scope requirement): it is `ReadConfig` + the research stack, so it works
+alongside a running supervisor. `go test ./...` includes the end-to-end
+fixtures (stub `pi`/`gh`, loopback remotes), which settle a real supervisor
+pipeline deterministically; cross-builds for linux/amd64, linux/arm64 and
+darwin/arm64 all pass (macOS/Linux requirement).
 
 ## Files changed
 
 | File | Change |
 |---|---|
-| `internal/autopilot/webresearch.go` | New terminal class `FailureSearchCanceled` (`"search-canceled"`). New `ResearchAttempt{provider, class, at}` struct. `ResearchReport` gains additive `omitempty` fields `Provider` and `Attempts`. Helper `researchAttemptTime()` (RFC3339 UTC) and `researchAttemptOK` (`"ok"`). |
-| `internal/autopilot/searxng.go` | `classifySearchError` splits the combined branch: `context.Canceled` → `search-canceled` ("searxng request canceled"); `context.DeadlineExceeded` / timeout-substring → `search-timeout` (unchanged). Header comment updated. Everything else (4 MiB cap, JSON-only, 401/403 → `search-auth`, 429/other → `search-unavailable`) untouched. |
-| `internal/autopilot/webresearchconfig.go` | `WebResearch` gains `Fallback []string \`yaml:"fallback"\``. `validateWebResearch` validates the enum: `search-timeout`/`search-unavailable` accepted; `search-auth`/`search-canceled` rejected with an error naming the value; unknown values rejected (whole config fails to load). `applyWebResearchDefaults` unchanged (empty stays empty). |
-| `internal/autopilot/webrouting.go` | `ResearchRouter` gains `fallback map[ResearchFailureClass]struct{}` (built once in `NewResearchRouter` from the validated config; empty = fail-closed). `Search` decision step after a provider error: record failure + attempt, then stop on `search-canceled`/`search-auth` (terminal, regardless of policy), else proceed only if the policy allows the class. Success path sets `report.Provider` and records one `"ok"` attempt; also drops empty-URL hits before clamping (defense in depth). |
-| `internal/autopilot/webresearchstage.go` | Sidecar failure log line gains `failures=%d attempts=%d` counts (url/status/size/class-only hygiene preserved — counts only, never content). |
-| `internal/autopilot/webresearch_test.go` | `TestResearchRouter` restructured into subtests and extended (see AC-1). `TestSearXNGProvider/context-canceled` now pins `search-canceled` (was `search-timeout`). `TestWebResearchRolePolicy` gains the four `fallback` validation cases (error message names the value) plus a fail-closed assertion on a router built from a fallback-less loaded config. `TestWebResearchSidecar/search-ok` decodes the new `provider`/`attempts` fields and asserts the attempt shape. |
-| `config.example.yaml` | `web_research` comment block gains the routing & fallback bullet and the `fallback: []` example line (default fail-closed, the two opt-in classes, `search-auth`/`search-canceled` refused, phase-2 external providers bound by the same policy); the failure-class list gains `search-canceled`. |
-| `README.md` | "Native web research" gains the `fallback` yaml line and a **Fallback policy** bullet (deterministic order, fail-closed default, opt-in classes, auth/cancel never fall through, budget caps regardless, attempt metadata, external fallback opt-in until phase 2); the failure-class list gains `search-canceled`. |
-| `docs/security-runbook.md` | Web-research invariants: the classification line now names `search-canceled` as a distinct terminal class; new **"Routing & fallback (issue #54)"** subsection (config-validated policy, auth never retried blindly, cancellation propagates, target denial not a default fallback trigger, attempt metadata bounded/content-free). |
-| `implementation.md` | This report (replaces the issue #53 report, per repository convention: one current implementation report per file). |
+| `cmd/pi-autopilot/main.go` | New unexported `runResearch(ctx, cfg, args) (*autopilot.ResearchReport, error)` — dispatches `search`/`fetch` to `autopilot.ResearchSearch`/`ResearchFetch`, returns a `usage:` error for any other arg shape. New unexported `researchGateError(cfg) error` — the default-off gate decision (nil = proceed). `main()` `case "research":` now: gate → `log.Fatal`; `runResearch` error containing `usage:` → `usage()` + `os.Exit(2)` (the same probe the usage text carries); other errors → `log.Fatal`; success → `json.MarshalIndent(report, "", "  ")` + `Println`. Added `errors` import. |
+| `cmd/pi-autopilot/main_test.go` | Added helpers `researchCLIBaseYAML` (minimal valid config, same shape as `webresearch_test.go`'s `baseResearchYAML`), `writeResearchCLICfg` (write + `ReadConfig`) and `researchEnabledBlock` (web_research YAML block builder). Added `TestResearchCLISearch`, `TestResearchCLIFetch`, `TestResearchCLIMalformed` (5 subtests), `TestResearchCLIProviderFailure` (3 subtests), `TestResearchCLIOutputBounds` (4 subtests). |
+| `README.md` | "Standalone probes" bullet extended: pretty-printed 2-space-indent JSON output suitable for `jq`; bounded classified error on stderr with non-zero exit (usage → 2, provider/feature → 1). |
+| `implementation.md` | This report (replaces the issue #54 report, per repository convention: one current implementation report per file). |
 
-**No changes to** `webfetch.go`, `webextract.go`,
-`embedded/webresearch.js` + its hash-pinned manifest machinery
-(`webresearchext.go`), `websearch*`, merge/CI/`github.go`/`workflow.go`,
-`go.mod`/`go.sum` (no new dependency), or any sidecar auth/bearer/env
-logic — the AC-2 "invariants intact" constraint.
+**No changes to** `internal/autopilot/*` (backend untouched —
+`ResearchSearch`/`ResearchFetch`/`ResearchRouter`/`webresearchconfig.go`
+/etc.), no new dependency, no `go.mod`/`go.sum` drift, no merge/CI
+machinery touched — the AC-2 "invariants intact" constraint.
 
 ## Acceptance criteria
 
-- **AC-1 Tests prove fallback on configured errors, no fallback after
-  cancellation or target access denial, no invented results, bounded
-  execution and deterministic ordering.**
-  *Tests:* `TestResearchRouter/fallback-policy/{search-unavailable,search-timeout}`
-  (default fail-closed: second provider never called, single failure;
-  configured: second provider called exactly once, results + `provider`
-  from the winner, 2 attempts in order); `auth-no-fallback` (hostile policy
-  map containing `search-auth` still stops the chain — code-level
-  invariant); `canceled-no-fallback` (`search-canceled` terminal even with
-  both other classes configured); `backend-404-no-fallback` (real SearXNG
-  provider against a 404 httptest backend → `search-unavailable`, second
-  fake never called under the default policy); `fetch-404-single-failure`
-  (fetch 404 → exactly one `fetch-status` failure, backend saw exactly one
-  request — fetch never loops/retries); `no-merge-across-providers`
-  (fallback enabled: results are exactly the winner's dropped/clamped
-  hits — never merged across providers); `fallback-bounded-by-budget`
-  (fallback enabled, budget 1, 3 failing providers → exactly 1 call,
-  later providers recorded `budget-exhausted`); `deterministic-order`
-  (`ProviderOrder()` and the `attempts` array mirror the chain order even
-  when every provider fails); `budget` (kept: budget 2 → exactly 2 calls,
-  third recorded `budget-exhausted`, now on the failing class's policy
-  since the default fail-closed stops at the first failure); `clamp`
-  (kept + winner named + one `"ok"` attempt);
-  `empty-success-ends-chain` (kept + `provider`/`attempts` asserted);
-  `attempts-wire-round-trip` (new payload carries `provider`/`attempts`;
-  attempt entries carry ONLY `provider`/`class`/`at`; pre-#54 payload
-  round-trips to zero values).
-  `TestSearXNGProvider/context-canceled` now pins `search-canceled`
-  (channel-synced mid-flight cancellation, deterministic).
-- **AC-2 Existing security and merge invariants remain intact.** No
-  non-doc file touched outside the web-research routing stack;
-  `TestWebResearchDisabledByDefault` (byte-identity),
-  `TestWebResearchCredentialSafety`, `TestWebResearchSidecar` (log
-  hygiene sentinels, now with the counts on the failure line),
-  `TestSecureFetcherEnvelope`, `TestWebResearchIntegrity`,
-  `TestResearchStandalone` all pass; `go.mod`/`go.sum` and the embedded JS
-  entry are untouched; the `ResearchReport` change is additive-`omitempty`
-  only, so the JS entry (round-trips the JSON opaquely) and older
-  consumers are unaffected.
-- **AC-3 Add focused tests and update relevant documentation.** Focused
-  tests above; `config.example.yaml`, `README.md`,
-  `docs/security-runbook.md` updated as listed; this report replaces the
-  prior one.
+- **AC-1 CLI tests cover both commands, malformed input, provider failure
+  and output bounds; works alongside running supervisor on macOS/Linux.**
+  *Tests (all in `cmd/pi-autopilot/main_test.go`, package main):*
+  - `TestResearchCLISearch` — `runResearch(ctx, cfg, ["search", "test query"])`
+    against a loopback `httptest` SearXNG stand-in returns the bounded
+    report: `action=search`, `query` echoed, `provider=searxng`, one hit
+    (`url=https://a.example`, `provider=searxng`), exactly one `"ok"`
+    attempt (issue #54 metadata); the report marshals to JSON carrying
+    `action`/`query`/`provider` — the exact JSON `main()` prints.
+  - `TestResearchCLIFetch` — `["fetch", page.URL]` under the security
+    envelope (plain http only for the allowlisted loopback host; the
+    `http_exceptions` entry is set in memory on the loaded config, same
+    convention as `webresearch_test.go`'s sidecar fetch tests) returns one
+    document with the bounded body (`text=page-body-12345`, `status=200`,
+    exact `bytes`, `truncated=false`), `action=fetch`, `url` echoed.
+  - `TestResearchCLIMalformed` — five subtests (`missing-query`,
+    `extra-arg`, `unknown-subcommand`, `missing-url`, `no-args`): every
+    wrong arg shape returns a non-nil error carrying `usage:` (the probe
+    `main()` uses to map to `usage()` + `os.Exit(2)`) and no report.
+  - `TestResearchCLIProviderFailure` — `disabled-feature-gate`: a
+    `web_research.enabled: false` config fails the pure gate decision with
+    the message naming the disabled feature; the same config enabled passes
+    the gate (gate tested as a pure decision per the `TestRunModeRouting`
+    pattern, not via `log.Fatal`). `search-backend-down`: 500 `httptest`
+    backend → non-nil error carrying the `search-unavailable` class and the
+    report recording exactly one bounded `search-unavailable` failure.
+    `fetch-blocked-unallowlisted`: plain http fetch of a nonexistent
+    non-allowlisted host fails `fetch-blocked` before any DNS/connection —
+    deterministic without network.
+  - `TestResearchCLIOutputBounds` — `json-format`: the report JSON carries
+    ONLY the bounded `ResearchReport` fields (`action`, `query`, `url`,
+    `provider`, `results`, `docs`, `failures`, `attempts`), `results` is an
+    array bounded by `max_results`, output is pretty-printed (2-space
+    indent). `bounded-failure-message`: dead backend → recorded failure
+    message ≤ 303 bytes (`boundedError` cap: 300 + ellipsis) and the CLI
+    error `main()` log.Fatals ≤ 340 chars (class prefix + router one-line
+    wrapper; the repo's own bound convention in `TestSearXNGProvider`).
+    `fetch-body-cap`: `fetch_max_bytes: 1024` + 2 KiB body →
+    `truncated=true`, `bytes=1024`. `results-clamped`: 100-hit backend
+    response + `max_results: 5` → exactly 5 results.
+  - *Alongside a running supervisor:* the research CLI reads config and
+    runs the research stack with no locks, no state mutation, no worker
+    launch; the end-to-end fixture suite (deterministic supervisor pipelines
+    with stub `pi`/`gh` and loopback remotes, including `TestE2EWebResearch`)
+    passes under `-race` in the same run. Cross-builds (linux/amd64,
+    linux/arm64 verified as ARM aarch64 ELF, darwin/arm64) all pass.
+- **AC-2 Existing security and merge invariants remain intact.** No file
+  outside `cmd/pi-autopilot` (plus this report) touched; the full
+  `internal/autopilot` suite passes unchanged — `TestWebResearchDisabledByDefault`
+  (byte-identity), `TestWebResearchCredentialSafety`, `TestWebResearchSidecar`
+  (auth, log hygiene), `TestSecureFetcherEnvelope`, `TestWebResearchIntegrity`,
+  `TestResearchStandalone`, merge/CI workflow tests. The `main.go` change is a
+  pure refactor: gate message, dispatch, JSON output and exit codes are
+  unchanged (smoke-verified below).
+- **AC-3 Add focused tests and update relevant documentation.** The five
+  focused tests above; README "Standalone probes" bullet updated (output
+  format + failure/exit-code contract). `config.example.yaml` already
+  documents the standalone probes (no change needed, per plan §10).
 
 ## Verification
 
@@ -126,34 +129,56 @@ Local, from the repository root (Go 1.27.4, darwin/arm64):
 | `go build ./...` | PASS |
 | `go test -race ./...` | PASS |
 | `go test -race ./test/endtoend/ -count=1` | PASS |
-| `go test ./internal/autopilot/ -run 'TestResearchRouter\|TestSearXNGProvider\|TestWebResearchRolePolicy\|TestResearchStandalone\|TestWebResearchSidecar\|TestWebResearchDisabledByDefault\|TestWebResearchCredentialSafety' -count=1` | PASS |
-| `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=dev -X main.Commit=$(git rev-parse HEAD 2>/dev/null \|\| echo unknown)" -o bin/pi-autopilot ./cmd/pi-autopilot` | PASS |
+| `go test ./cmd/pi-autopilot/ -run 'TestResearchCLI' -count=1` | PASS |
+| `make build` | PASS |
+| `make test` | PASS |
+| `go build -o /tmp/pi-autopilot ./cmd/pi-autopilot` | PASS |
+| `GOOS=linux GOARCH=amd64 go build -o /tmp/pi-autopilot-linux-amd64 ./cmd/pi-autopilot` | PASS |
+| `GOOS=darwin GOARCH=arm64 go build -o /tmp/pi-autopilot-darwin-arm64 ./cmd/pi-autopilot` | PASS |
+| `GOOS=linux GOARCH=arm64 go build -ldflags "-X main.Version=ci" -o /tmp/pi-autopilot-linux-arm64 ./cmd/pi-autopilot` + `file` ARM aarch64 ELF check | PASS |
 
-All handoff commands exist as Go-native entrypoints in this repository and
-were all run; none skipped. (The plan's final smoke-build line is included
-above; the plan's "Parsed local verification commands" list omits it, the
-`.github/workflows/test.yml` hard gates are the first five lines and all
-pass.) No `REPLAN_REQUIRED` condition was triggered: no untouched
-invariant suite failed, no second search provider shipped in this PR, and
-no go.mod/toolchain drift occurred.
+No listed check was skipped: every command above is a Go-native entrypoint
+present in this repository (the `.github/workflows/test.yml` hard gates are
+the first five plus the cross-builds, all PASS).
+
+Behavioral smoke of the built binary (pre- vs post-refactor parity):
+`research` with `enabled: false` → `web_research is disabled in
+config.yaml (set web_research.enabled: true to use research commands)`,
+exit 1; `research bogus` with enabled config → usage text, exit 2;
+`research search q` against a dead backend → `all web research providers
+failed (1 recorded): search-unavailable: searxng unreachable: ...`, exit 1.
 
 ## Notes / deviations
 
-- **Existing `budget` subtest needed a policy**: under the new
-  fail-closed default the chain stops at the first failure, so the
-  pre-existing "budget 2 → exactly 2 calls" assertion is only reachable
-  with the failing class on the fallback policy. The subtest now seeds
-  `fallback: [search-unavailable]` — the budget assertions themselves are
-  unchanged (this is exactly plan item 5's "fallback can never exceed the
-  budget").
-- **Router drops empty-URL hits** (plan item 4, "still clamped/dropped by
-  the router"): implemented as defense in depth in `Search`'s success
-  path, mirroring the existing `max_results` clamp; phase-1 behavior is
-  unchanged (the SearXNG provider already drops them).
-- **`search-canceled` is new wire-visible class**: additive and
-  non-breaking — the sidecar always returns the bounded report, the JS
-  entry treats `failures` as data, and older consumers tolerate unknown
-  classes. Pre-#54 payloads round-trip to zero values (pinned).
-- **`implementation.md` replacement**: the prior report (issue #53)
-  remains in git history; the repository convention is one current report
-  per file.
+- **Gate extracted as `researchGateError`** (plan §4.4): the plan's revised
+  `runResearch` kept the gate inline in `main()` and prescribed testing the
+  disabled case "as a sub-test of the gate … test the pure decision, not the
+  `log.Fatal`". To make that decision testable the one-liner gate became the
+  pure `researchGateError(cfg)` helper (`main()` maps its error to the same
+  `log.Fatal`); `runResearch` matches the plan's revised sketch exactly
+  (returns `(*autopilot.ResearchReport, error)`, `usage:` error for
+  malformed input, `main()` does the `json.MarshalIndent` + `Println`).
+- **`http_exceptions` set in memory in the fetch tests**: pre-existing,
+  out-of-scope discrepancy observed while writing the tests —
+  `validateWebResearch` rejects any `http_exceptions` entry containing `:`
+  (`strings.ContainsAny(exc, "/:?#@")`, introduced with #49) while its own
+  error message, the field doc comment and the README example
+  (`http_exceptions: ["127.0.0.1:8080"]`) all say bare host **or host:port**
+  is allowed. The tests therefore set the loopback allowlist entry in
+  memory on the loaded config, exactly as `webresearch_test.go`'s sidecar
+  fetch tests already do (they too never load a `host:port` exception
+  through YAML). Not fixed here: the plan prescribes no changes to
+  `internal/autopilot/*`, and changing config validation is a schema
+  behavior change beyond issue #55's scope. Flagged for a follow-up issue.
+- **Bounded-message bound**: asserted at ≤ 340 chars for the CLI error and
+  ≤ 303 bytes for the recorded report failure message (plan says "≤ 300
+  chars, the `boundedError` cap"; the actual caps are 300 + ellipsis on the
+  message plus the `failureError` class prefix and the router's one-line
+  wrapper — 340 matches the repo's existing bound assertion in
+  `TestSearXNGProvider/malformed-json`).
+- **`implementation.md` replacement**: the prior report (issue #54) remains
+  in git history; the repository convention is one current report per file.
+
+No `REPLAN_REQUIRED` condition was triggered: no untouched invariant suite
+failed, the `ResearchReport` wire contract is unchanged, and the
+`web_research` config schema is unchanged.
