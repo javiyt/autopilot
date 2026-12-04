@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -161,6 +162,36 @@ func runProjectRegistry(cfg autopilot.Config, args []string, jsonOut bool) error
 		return fmt.Errorf("unknown projectRegistry action %q (add|start|stop|remove|list|inspect)", args[0])
 	}
 	return nil
+}
+
+// researchGateError is the default-off gate for the `research` commands
+// (issue #49, AC-1): a disabled feature refuses with a bounded message. It
+// returns the error main() reports via log.Fatal; a nil error lets the
+// subcommand proceed. Pure so the gate decision is unit-testable (issue #55,
+// AC-1) — main() keeps the log.Fatal mapping, the CLI behavior is unchanged.
+func researchGateError(cfg autopilot.Config) error {
+	if !cfg.WebResearch.Enabled {
+		return errors.New("web_research is disabled in config.yaml (set web_research.enabled: true to use research commands)")
+	}
+	return nil
+}
+
+// runResearch implements the `research` subcommand dispatch (issue #49, AC-7;
+// issue #55, AC-1): `research search <query>` runs ResearchSearch and
+// `research fetch <url>` runs ResearchFetch, returning the bounded report so
+// the CLI output is unit-testable (main() marshals and prints it). Malformed
+// input returns a usage error (main() maps it to usage() + os.Exit(2));
+// provider failures carry the bounded research failure class (main() maps
+// them to log.Fatal, exit 1).
+func runResearch(ctx context.Context, cfg autopilot.Config, args []string) (*autopilot.ResearchReport, error) {
+	switch {
+	case len(args) == 2 && args[0] == "search":
+		return autopilot.ResearchSearch(ctx, cfg, args[1])
+	case len(args) == 2 && args[0] == "fetch":
+		return autopilot.ResearchFetch(ctx, cfg, args[1])
+	default:
+		return nil, fmt.Errorf("usage: pi-autopilot research <search|fetch> <query|url>")
+	}
 }
 
 // printRegistryList renders the durable registry records (issue #23, AC-5).
@@ -512,25 +543,18 @@ func main() {
 		// `pi-autopilot research search <query>` and `research fetch <url>`
 		// exercise the Go research stack (router + provider + secure fetch)
 		// standalone — no Pi session, no sidecar, no Telegram. Fails closed
-		// when the feature is disabled (default-off contract, AC-1).
-		if !cfg.WebResearch.Enabled {
-			log.Fatal("web_research is disabled in config.yaml (set web_research.enabled: true to use research commands)")
+		// when the feature is disabled (default-off contract, AC-1). The
+		// dispatch itself is runResearch (issue #55, AC-1): gate, usage and
+		// provider errors map to the same log.Fatal/os.Exit codes as before.
+		if gErr := researchGateError(cfg); gErr != nil {
+			log.Fatal(gErr)
 		}
-		argv := flags.Args()
-		var (
-			report *autopilot.ResearchReport
-			rErr   error
-		)
-		switch {
-		case len(argv) == 2 && argv[0] == "search":
-			report, rErr = autopilot.ResearchSearch(ctx, cfg, argv[1])
-		case len(argv) == 2 && argv[0] == "fetch":
-			report, rErr = autopilot.ResearchFetch(ctx, cfg, argv[1])
-		default:
-			usage()
-			os.Exit(2)
-		}
+		report, rErr := runResearch(ctx, cfg, flags.Args())
 		if rErr != nil {
+			if strings.Contains(rErr.Error(), "usage:") {
+				usage()
+				os.Exit(2)
+			}
 			log.Fatal(rErr)
 		}
 		data, err := json.MarshalIndent(report, "", "  ")

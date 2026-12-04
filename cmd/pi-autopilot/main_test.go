@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -224,4 +227,319 @@ projects:
 	if string(cfgBefore) != string(cfgAfter) {
 		t.Fatalf("config.yaml must never be rewritten by registry ops:\nbefore:%safter:%s", cfgBefore, cfgAfter)
 	}
+}
+
+// researchCLIBaseYAML is a minimal valid supervisor config (the same shape
+// as webresearch_test.go's baseResearchYAML) without the web_research block;
+// the research CLI tests append the block under test.
+const researchCLIBaseYAML = `repo: owner/repo
+state_dir: ./work
+check_commands: ["go test ./..."]
+models:
+  investigate: {provider: ollama, id: reviewer, thinking: low}
+  plan: {provider: ollama, id: planner, thinking: medium}
+  implement: {provider: ollama, id: coder, thinking: "off"}
+  review: {provider: ollama, id: reviewer, thinking: low}
+  chat: {provider: ollama, id: reviewer, thinking: low}
+allowed_models: [planner, coder, reviewer]
+telegram_chat_id: 123
+`
+
+// writeResearchCLICfg writes the base config plus the given web_research YAML
+// block into dir and returns the loaded config (issue #55, AC-1: the CLI
+// tests drive the same ReadConfig path main() does).
+func writeResearchCLICfg(t *testing.T, dir, wrBlock string) autopilot.Config {
+	t.Helper()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(researchCLIBaseYAML+wrBlock), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := autopilot.ReadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// researchEnabledBlock renders a web_research block: searxng backend at
+// backendURL (never contacted unless a search runs), optional extra lines
+// (e.g. http_exceptions, max_results, fetch_max_bytes).
+func researchEnabledBlock(backendURL string, extraLines ...string) string {
+	lines := []string{
+		"web_research:",
+		"  enabled: true",
+		"  allowed_roles: [investigate]",
+		"  search:",
+		"    backend: searxng",
+		"    backend_url: " + backendURL,
+	}
+	lines = append(lines, extraLines...)
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// TestResearchCLISearch (issue #55, AC-1): `research search <query>`
+// dispatches to ResearchSearch and returns the bounded report main() prints
+// — action/query, the winning provider, the provider's hits and the ok
+// attempt metadata (issue #54). The loopback httptest server stands in for
+// SearXNG (same convention as webresearch_test.go — no external network).
+func TestResearchCLISearch(t *testing.T) {
+	searxng := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"results":[{"url":"https://a.example","title":"A","content":"c"}]}`)
+	}))
+	defer searxng.Close()
+	cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock(searxng.URL))
+	report, err := runResearch(context.Background(), cfg, []string{"search", "test query"})
+	if err != nil {
+		t.Fatalf("search dispatch must succeed: %v", err)
+	}
+	if report.Action != "search" || report.Query != "test query" {
+		t.Fatalf("report must name the search action and query: %+v", report)
+	}
+	if report.Provider != "searxng" {
+		t.Fatalf("report must name the winning provider: %+v", report)
+	}
+	if len(report.Results) != 1 || report.Results[0].URL != "https://a.example" || report.Results[0].Provider != "searxng" {
+		t.Fatalf("report must carry the single provider hit: %+v", report.Results)
+	}
+	if len(report.Attempts) != 1 || report.Attempts[0].Class != "ok" {
+		t.Fatalf("report must carry exactly one ok attempt: %+v", report.Attempts)
+	}
+	// main() prints json.MarshalIndent(report, "", "  "): the CLI output is
+	// pretty-printed JSON of exactly this report.
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatalf("CLI report must marshal to JSON: %v", err)
+	}
+	if wire["action"] != "search" || wire["query"] != "test query" || wire["provider"] != "searxng" {
+		t.Fatalf("marshaled report must carry action/query/provider: %s", data)
+	}
+}
+
+// TestResearchCLIFetch (issue #55, AC-1): `research fetch <url>` dispatches
+// to ResearchFetch under the security envelope — plain http only for the
+// allowlisted loopback host (http_exceptions) — and returns the bounded
+// document (body, status, byte count, truncation flag). The loopback
+// allowlist entry is set in memory on the loaded config (same convention as
+// webresearch_test.go's sidecar fetch tests).
+func TestResearchCLIFetch(t *testing.T) {
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "page-body-12345")
+	}))
+	defer page.Close()
+	cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock("http://127.0.0.1:8080"))
+	cfg.WebResearch.HTTPExceptions = []string{page.Listener.Addr().String()}
+	report, err := runResearch(context.Background(), cfg, []string{"fetch", page.URL})
+	if err != nil {
+		t.Fatalf("allowlisted fetch dispatch must succeed: %v", err)
+	}
+	if report.Action != "fetch" || report.URL != page.URL {
+		t.Fatalf("report must name the fetch action and URL: %+v", report)
+	}
+	if len(report.Docs) != 1 {
+		t.Fatalf("report must carry exactly one document: %+v", report.Docs)
+	}
+	doc := report.Docs[0]
+	if doc.Text != "page-body-12345" || doc.StatusCode != 200 || doc.Bytes != len("page-body-12345") || doc.Truncated {
+		t.Fatalf("document must be the bounded, untruncated page body: %+v", doc)
+	}
+}
+
+// TestResearchCLIMalformed (issue #55, AC-1): wrong arg counts and unknown
+// subcommands return a bounded usage error — the same "usage:" probe main()
+// uses to map it to usage() + os.Exit(2) (exit code preserved by the
+// refactor, issue #55 §5).
+func TestResearchCLIMalformed(t *testing.T) {
+	cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock("http://127.0.0.1:8080"))
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"missing-query", []string{"search"}},
+		{"extra-arg", []string{"search", "q", "extra"}},
+		{"unknown-subcommand", []string{"bogus"}},
+		{"missing-url", []string{"fetch"}},
+		{"no-args", []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := runResearch(context.Background(), cfg, tc.args)
+			if err == nil {
+				t.Fatalf("malformed input must fail: report=%+v", report)
+			}
+			if report != nil {
+				t.Fatalf("usage error must carry no report: %+v", report)
+			}
+			if !strings.Contains(err.Error(), "usage:") {
+				t.Fatalf("usage error must name the usage (main() probes for it): %v", err)
+			}
+		})
+	}
+}
+
+// TestResearchCLIProviderFailure (issue #55, AC-1): provider failures are
+// bounded and classified — the default-off gate refuses a disabled feature
+// (the pure decision main() maps to log.Fatal), a dead search backend fails
+// search-unavailable, and an unallowlisted http fetch is blocked before any
+// network (fetch-blocked).
+func TestResearchCLIProviderFailure(t *testing.T) {
+	t.Run("disabled-feature-gate", func(t *testing.T) {
+		cfg := writeResearchCLICfg(t, t.TempDir(), "web_research:\n  enabled: false\n")
+		if cfg.WebResearch.Enabled {
+			t.Fatal("disabled config must load with the feature off")
+		}
+		if err := researchGateError(cfg); err == nil {
+			t.Fatal("gate must refuse a disabled feature")
+		} else if !strings.Contains(err.Error(), "web_research is disabled in config.yaml") {
+			t.Fatalf("gate error must name the disabled feature: %v", err)
+		}
+		// The same config, enabled, passes the gate (the rest of the
+		// subcommand is exercised by the sibling tests).
+		cfg.WebResearch.Enabled = true
+		if err := researchGateError(cfg); err != nil {
+			t.Fatalf("enabled feature must pass the gate: %v", err)
+		}
+	})
+	t.Run("search-backend-down", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock(srv.URL))
+		report, err := runResearch(context.Background(), cfg, []string{"search", "q"})
+		if err == nil {
+			t.Fatalf("dead backend must fail the search: %+v", report)
+		}
+		if report == nil || len(report.Failures) != 1 || report.Failures[0].Class != string(autopilot.FailureSearchUnavailable) {
+			t.Fatalf("failure must be recorded as bounded search-unavailable: %+v", report)
+		}
+		if !strings.Contains(err.Error(), string(autopilot.FailureSearchUnavailable)) {
+			t.Fatalf("error must carry the failure class: %v", err)
+		}
+	})
+	t.Run("fetch-blocked-unallowlisted", func(t *testing.T) {
+		// No http_exceptions: the scheme gate blocks before any DNS or
+		// connection (the host never exists — determinism without network).
+		cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock("http://127.0.0.1:8080"))
+		report, err := runResearch(context.Background(), cfg, []string{"fetch", "http://unallowlisted.example/page"})
+		if err == nil {
+			t.Fatalf("unallowlisted http fetch must fail: %+v", report)
+		}
+		if report == nil || len(report.Failures) != 1 || report.Failures[0].Class != string(autopilot.FailureFetchBlocked) {
+			t.Fatalf("failure must be bounded fetch-blocked: %+v", report)
+		}
+		if !strings.Contains(err.Error(), string(autopilot.FailureFetchBlocked)) {
+			t.Fatalf("error must carry the failure class: %v", err)
+		}
+	})
+}
+
+// TestResearchCLIOutputBounds (issue #55, AC-1): the CLI output stays
+// bounded — the report marshals to pretty-printed JSON carrying only the
+// bounded ResearchReport fields, failure messages stay capped (boundedError
+// cap + class prefix), fetch bodies truncate at fetch_max_bytes, and search
+// results clamp to max_results.
+func TestResearchCLIOutputBounds(t *testing.T) {
+	t.Run("json-format", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"results":[{"url":"https://a.example","title":"A","content":"c"}]}`)
+		}))
+		defer srv.Close()
+		cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock(srv.URL))
+		report, err := runResearch(context.Background(), cfg, []string{"search", "q"})
+		if err != nil {
+			t.Fatalf("search must succeed: %v", err)
+		}
+		data, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatalf("report must marshal to JSON: %v", err)
+		}
+		// Only the bounded ResearchReport fields may appear on the wire.
+		for k := range wire {
+			switch k {
+			case "action", "query", "url", "provider", "results", "docs", "failures", "attempts":
+			default:
+				t.Fatalf("unexpected report field %q: %s", k, data)
+			}
+		}
+		results, ok := wire["results"].([]any)
+		if !ok || len(results) > 8 { // default max_results
+			t.Fatalf("results must be an array bounded by max_results: %s", data)
+		}
+		// Pretty-printed: nested values carry the 2-space indent main() uses.
+		if !strings.Contains(string(data), "\n  ") {
+			t.Fatalf("CLI output must be pretty-printed (2-space indent): %s", data)
+		}
+	})
+	t.Run("bounded-failure-message", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		cfg := writeResearchCLICfg(t, t.TempDir(), researchEnabledBlock(srv.URL))
+		report, err := runResearch(context.Background(), cfg, []string{"search", "q"})
+		if err == nil {
+			t.Fatal("dead backend must fail")
+		}
+		// The recorded failure message is capped by boundedError (300 chars
+		// + ellipsis); the error main() log.Fatals adds the class prefix and
+		// the router's one-line wrapper (repo convention: <= 340 chars).
+		if report == nil || len(report.Failures) != 1 || len(report.Failures[0].Message) > 303 {
+			t.Fatalf("failure message must stay bounded: %+v", report)
+		}
+		if len(err.Error()) > 340 {
+			t.Fatalf("CLI error must stay bounded: %d chars: %v", len(err.Error()), err)
+		}
+	})
+	t.Run("fetch-body-cap", func(t *testing.T) {
+		page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, strings.Repeat("x", 2*1024))
+		}))
+		defer page.Close()
+		cfg := writeResearchCLICfg(t, t.TempDir(),
+			researchEnabledBlock("http://127.0.0.1:8080", "  fetch_max_bytes: 1024"))
+		cfg.WebResearch.HTTPExceptions = []string{page.Listener.Addr().String()}
+		report, err := runResearch(context.Background(), cfg, []string{"fetch", page.URL})
+		if err != nil {
+			t.Fatalf("capped fetch must succeed: %v", err)
+		}
+		if report == nil || len(report.Docs) != 1 {
+			t.Fatalf("expected exactly one document: %+v", report)
+		}
+		doc := report.Docs[0]
+		if !doc.Truncated || doc.Bytes != 1024 || len(doc.Text) != 1024 {
+			t.Fatalf("body must truncate at fetch_max_bytes: bytes=%d truncated=%v text_len=%d", doc.Bytes, doc.Truncated, len(doc.Text))
+		}
+	})
+	t.Run("results-clamped", func(t *testing.T) {
+		hits := make([]string, 100)
+		for i := range hits {
+			hits[i] = fmt.Sprintf(`{"url":"https://h%d.example","title":"t%d","content":"c"}`, i, i)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"results":[`+strings.Join(hits, ",")+`]}`)
+		}))
+		defer srv.Close()
+		cfg := writeResearchCLICfg(t, t.TempDir(),
+			researchEnabledBlock(srv.URL, "  max_results: 5"))
+		report, err := runResearch(context.Background(), cfg, []string{"search", "q"})
+		if err != nil {
+			t.Fatalf("clamped search must succeed: %v", err)
+		}
+		if report == nil || len(report.Results) != 5 {
+			t.Fatalf("results must clamp to max_results=5: got %d", len(report.Results))
+		}
+	})
 }
