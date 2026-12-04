@@ -360,6 +360,9 @@ func (a *App) Status() string {
 	if len(s.Queue) > 0 {
 		status += "\nQueue: " + queueSummary(s.Queue)
 	}
+	if s.PendingClose {
+		status += "\nPending decision: investigation reports the work is ALREADY DONE — /close (close with a comment) or /reinvestigate [model number]"
+	}
 	if s.LastError != "" {
 		status += "\nLast error: " + truncate(s.LastError, 500)
 	}
@@ -1043,6 +1046,9 @@ func (a *App) transition(phase string) error {
 	return a.update(func(s *State) {
 		s.Attempts[s.Phase] = 0
 		s.Phase, s.LastError, s.RecoveryPrompt = phase, "", ""
+		// Leaving a stage ends the already-done decision (PendingClose): a new
+		// stage has a fresh decision context, so the flag never bleeds forward.
+		s.PendingClose = false
 		// A stage boundary ends any remote-outage episode the previous stage
 		// persisted (e.g. the supervisor crashed while waiting and the
 		// endpoint recovered before the restart): a stale episode must not

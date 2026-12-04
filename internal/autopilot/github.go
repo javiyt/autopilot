@@ -366,6 +366,89 @@ func (a *App) resolveRebaseConflict(ctx context.Context, s State, conflict *Reba
 
 func branchFor(number int) string { return "autopilot/issue-" + strconv.Itoa(number) }
 
+// ghIssueState returns the GitHub issue state (OPEN/CLOSED) for number.
+func (a *App) ghIssueState(ctx context.Context, number int) (string, error) {
+	out, err := a.gh(ctx, "issue", "view", strconv.Itoa(number), "--json", "state")
+	if err != nil {
+		return "", err
+	}
+	var st struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		return "", err
+	}
+	return st.State, nil
+}
+
+// closeCompletedIssue executes the /close decision for an issue whose
+// investigation reported STATUS: ALREADY_DONE: it closes the issue on GitHub
+// with the investigation report as the comment (or posts the comment when the
+// issue is already closed), records it as completed, releases the lease and
+// cleans up the per-issue disk, so the work loop moves to the next eligible
+// issue. Closing is a GitHub mutation: the coordination fence is re-verified
+// immediately before it. The state reset mirrors complete() exactly.
+func (a *App) closeCompletedIssue(ctx context.Context, s State) error {
+	issue := s.Issue
+	if err := a.fenceGate(ctx); err != nil {
+		return err
+	}
+	comment := a.closeComment(s)
+	state, err := a.ghIssueState(ctx, issue.Number)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case "OPEN":
+		if _, err := a.gh(ctx, "issue", "close", strconv.Itoa(issue.Number), "--comment", comment); err != nil {
+			// The network can fail after GitHub closed the issue; reconcile
+			// before reporting instead of leaving the decision half-done.
+			if cur, e := a.ghIssueState(ctx, issue.Number); e == nil && cur == "CLOSED" {
+				// closed: proceed
+			} else {
+				return err
+			}
+		}
+	default:
+		// Already CLOSED: document the conclusion on the issue. If the
+		// comment fails the issue state already matches the operator's
+		// decision, so it is recorded with a warning, never blocked.
+		if _, err := a.gh(ctx, "issue", "comment", strconv.Itoa(issue.Number), "--body", comment); err != nil {
+			log.Printf("issue %d: already closed; documenting comment failed: %v", issue.Number, err)
+		}
+	}
+	if err := a.recordIssue("completed.json", issue.Number); err != nil {
+		return err
+	}
+	repo := s.Repo
+	if repo == "" {
+		repo = a.cfg.Repo
+	}
+	a.releaseIssueLease(repo, issue.Number)
+	a.cleanupIssue(issue.Number)
+	a.notify(fmt.Sprintf("🔒 Issue #%d closed on GitHub with an investigation comment: the work is already complete. Moving to the next eligible issue.", issue.Number))
+	return a.update(func(st *State) {
+		previousModels, offset, paused := st.RoleModels, st.TelegramOffset, st.Paused
+		// The triage baseline outlives the closed issue, mirroring complete().
+		triagedRepo, triagedSeen, triagedOrder := st.TriagedRepo, st.TriagedSeen, st.TriagedOrder
+		*st = DefaultState(a.cfg)
+		st.RoleModels, st.TelegramOffset, st.Paused = previousModels, offset, paused
+		st.TriagedRepo, st.TriagedSeen, st.TriagedOrder = triagedRepo, triagedSeen, triagedOrder
+	})
+}
+
+// closeComment builds the comment posted when an already-complete issue is
+// closed: the conclusion, then the investigation report persisted as
+// evidence (context.md) truncated to a bounded comment size. LastError is the
+// fallback when the artifact is missing.
+func (a *App) closeComment(s State) string {
+	report := a.readArtifact(s.Issue.Number, "context.md")
+	if strings.TrimSpace(report) == "" {
+		report = s.LastError
+	}
+	return "pi-autopilot investigation: the work for this issue is already complete (already closed, implemented or delivered by other accepted work). Closing with the investigation evidence below.\n\n---\n\n" + truncate(report, 5000)
+}
+
 // gitServiceIdentity gives Go-owned commits a deterministic committer
 // identity. Hosted runners and service containers ship no global git
 // identity, and rebases and work-in-progress commits must not depend on
