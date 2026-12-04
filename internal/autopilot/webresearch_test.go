@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -547,6 +548,48 @@ func TestWebResearchSidecar(t *testing.T) {
 			t.Fatalf("unexpected fetch report: %+v", report)
 		}
 	})
+	t.Run("fetch-timeout-log-hygiene", func(t *testing.T) {
+		// Issue #52, AC-4: a fetch that hits the per-request bound fails
+		// with a bounded class, and no body content leaks into the report
+		// or the logs.
+		hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "HANG-SENTINEL-hx71")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer hang.Close()
+		cfg3 := cfg
+		cfg3.WebResearch.TimeoutSeconds = 1
+		cfg3.WebResearch.HTTPExceptions = []string{hang.Listener.Addr().String()}
+		sc3, err := startWebResearchSidecar(cfg3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc3.shutdown()
+		var logs3 []string
+		sc3.logf = func(format string, args ...any) { logs3 = append(logs3, fmt.Sprintf(format, args...)) }
+		res := postAllow(t, sc3.token, sc3.url, `{"action":"fetch","url":"`+hang.URL+`"}`)
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != http.StatusBadGateway {
+			t.Fatalf("timed-out fetch must be a bounded 502 report: got %d", res.StatusCode)
+		}
+		var report ResearchReport
+		if err := json.Unmarshal(body, &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Failures) != 1 || report.Failures[0].Class != string(FailureFetchTimeout) {
+			t.Fatalf("failure class must be fetch-timeout: %+v", report.Failures)
+		}
+		for _, l := range append(logs3, string(body)) {
+			if strings.Contains(l, "HANG-SENTINEL-hx71") {
+				t.Fatalf("timed-out fetch leaked body content: %s", l)
+			}
+		}
+	})
 	t.Run("malformed-body", func(t *testing.T) {
 		res := post(t, sc.token, `{not json`)
 		res.Body.Close()
@@ -751,6 +794,144 @@ func TestSecureFetcherEnvelope(t *testing.T) {
 			t.Fatal("404 must fail")
 		} else if failureClassOf(err) != FailureFetchStatus {
 			t.Fatalf("class must be fetch-status: %v", err)
+		}
+	})
+	// Issue #52, AC-1: redirects stay bounded AND every hop is re-validated
+	// under the same envelope.
+	t.Run("redirect-chain-within-budget", func(t *testing.T) {
+		s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "final")
+		}))
+		defer s3.Close()
+		s2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, s3.URL, http.StatusFound)
+		}))
+		defer s2.Close()
+		s1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, s2.URL, http.StatusFound)
+		}))
+		defer s1.Close()
+		p := defaultFetchPolicy()
+		p.HTTPAllowlist = map[string]struct{}{
+			s1.Listener.Addr().String(): {},
+			s2.Listener.Addr().String(): {},
+			s3.Listener.Addr().String(): {},
+		}
+		f := newSecureFetcher(p)
+		u, _ := url.Parse(s1.URL)
+		doc, err := f.Fetch(context.Background(), u)
+		if err != nil {
+			t.Fatalf("3-hop chain within budget must fetch: %v", err)
+		}
+		if doc.Text != "final" {
+			t.Fatalf("final body must arrive: %+v", doc)
+		}
+		if doc.URL != s1.URL {
+			t.Fatalf("doc.URL must stay the original: %q", doc.URL)
+		}
+		if doc.FinalURL != s3.URL {
+			t.Fatalf("FinalURL must be the last hop: got %q want %q", doc.FinalURL, s3.URL)
+		}
+	})
+	t.Run("redirect-into-unallowlisted-host-blocked", func(t *testing.T) {
+		gotTarget := 0
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotTarget++
+			fmt.Fprint(w, "target")
+		}))
+		defer target.Close()
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer origin.Close()
+		p := defaultFetchPolicy()
+		p.HTTPAllowlist = map[string]struct{}{origin.Listener.Addr().String(): {}} // target NOT allowlisted
+		f := newSecureFetcher(p)
+		u, _ := url.Parse(origin.URL)
+		_, err := f.Fetch(context.Background(), u)
+		if err == nil {
+			t.Fatal("redirect into an unallowlisted host must be blocked")
+		}
+		if failureClassOf(err) != FailureFetchBlocked {
+			t.Fatalf("class must be fetch-blocked: %v", err)
+		}
+		if gotTarget != 0 {
+			t.Fatalf("blocked hop must not be reached: target saw %d request(s)", gotTarget)
+		}
+	})
+	t.Run("redirect-into-blocked-ip-allowlisted-still-blocked", func(t *testing.T) {
+		// The hop target's host:port is allowlisted, but the destination is
+		// a RFC1918 literal — the SSRF gate still blocks it (AC-1/AC-3).
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://10.0.0.1:8080/internal", http.StatusFound)
+		}))
+		defer origin.Close()
+		p := defaultFetchPolicy()
+		p.HTTPAllowlist = map[string]struct{}{
+			origin.Listener.Addr().String(): {},
+			"10.0.0.1:8080": {},
+		}
+		f := newSecureFetcher(p)
+		u, _ := url.Parse(origin.URL)
+		_, err := f.Fetch(context.Background(), u)
+		if err == nil {
+			t.Fatal("redirect into a blocked IP range must be blocked even when allowlisted")
+		}
+		if failureClassOf(err) != FailureFetchBlocked || !strings.Contains(err.Error(), "ssrf") {
+			t.Fatalf("failure must be the ssrf block: %v", err)
+		}
+	})
+	// Issue #52, AC-5/AC-6/AC-7: cap + MIME processing on the capped buffer
+	// only, and non-2xx bodies are never echoed.
+	t.Run("body-cap-extraction-bounded", func(t *testing.T) {
+		lead := "EXTRACT-LEAD-SENTINEL"
+		tail := "EXTRACT-TAIL-SENTINEL"
+		body := "<html><body><p>" + lead + "</p>" + strings.Repeat("x", 2<<20) + "<p>" + tail + "</p></body></html>"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, body)
+		}))
+		defer srv.Close()
+		f := newSecureFetcher(allowLoopbackPolicy(srv.Listener.Addr().String()))
+		u, _ := url.Parse(srv.URL)
+		doc, err := f.Fetch(context.Background(), u)
+		if err != nil {
+			t.Fatalf("capped html fetch must succeed: %v", err)
+		}
+		if !doc.Truncated || doc.Bytes != webResearchDefaultFetchMaxBytes {
+			t.Fatalf("body must truncate at the cap: bytes=%d truncated=%v", doc.Bytes, doc.Truncated)
+		}
+		if doc.MIMEType != "text/html" {
+			t.Fatalf("MIMEType = %q", doc.MIMEType)
+		}
+		if !strings.Contains(doc.ExtractedText, lead) {
+			t.Fatalf("extraction must operate on the capped buffer (lead missing): %q", doc.ExtractedText)
+		}
+		if strings.Contains(doc.ExtractedText, tail) {
+			t.Fatal("extraction must never see content past the cap")
+		}
+		if len(doc.ExtractedText) > doc.Bytes {
+			t.Fatalf("extraction must stay bounded by the capped text: %d > %d", len(doc.ExtractedText), doc.Bytes)
+		}
+	})
+	t.Run("non-2xx-no-body-echo", func(t *testing.T) {
+		const sentinel = "SENTINEL-404-BODY"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			http.Error(w, sentinel, http.StatusNotFound)
+		}))
+		defer srv.Close()
+		f := newSecureFetcher(allowLoopbackPolicy(srv.Listener.Addr().String()))
+		u, _ := url.Parse(srv.URL)
+		_, err := f.Fetch(context.Background(), u)
+		if err == nil {
+			t.Fatal("404 must fail")
+		}
+		if failureClassOf(err) != FailureFetchStatus {
+			t.Fatalf("class must be fetch-status: %v", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("non-2xx failure must not echo body content: %v", err)
 		}
 	})
 }

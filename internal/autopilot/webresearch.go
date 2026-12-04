@@ -33,8 +33,11 @@ const (
 	// (including 429 rate limits) or the body exceeded the byte cap.
 	FailureFetchStatus ResearchFailureClass = "fetch-status"
 	// FailureFetchBlocked: the security envelope blocked the request before
-	// the network (scheme, host, http-allowlist, redirect policy).
+	// the network (scheme, host, http-allowlist, redirect policy, SSRF range).
 	FailureFetchBlocked ResearchFailureClass = "fetch-blocked"
+	// FailureFetchCanceled: the caller's context was canceled while a fetch
+	// was in flight (issue #52, AC-4 — distinct from fetch-timeout).
+	FailureFetchCanceled ResearchFailureClass = "fetch-canceled"
 	// FailureSearchTimeout: the search backend hit its per-request deadline.
 	FailureSearchTimeout ResearchFailureClass = "search-timeout"
 	// FailureSearchAuth: the search backend rejected the credential (401/403).
@@ -65,14 +68,24 @@ type SearchHit struct {
 
 // FetchedDocument is a bounded fetch result. Text holds the page body
 // (capped by the fetch policy) and is untrusted data.
+//
+// Issue #52 added two additive fields (both omitempty — the wire contract
+// for older producers/consumers is unchanged):
+//
+//   - ExtractedText: dependency-free readable text for text/html documents,
+//     derived from the capped Text buffer only; empty for every other MIME
+//     type (plain/JSON/markdown pass through unchanged).
+//   - MIMEType: the normalized media type (parameters stripped, lowercased).
 type FetchedDocument struct {
-	URL         string `json:"url"`
-	FinalURL    string `json:"final_url,omitempty"`
-	StatusCode  int    `json:"status"`
-	ContentType string `json:"content_type,omitempty"`
-	Text        string `json:"text"`
-	Bytes       int    `json:"bytes"`
-	Truncated   bool   `json:"truncated,omitempty"`
+	URL           string `json:"url"`
+	FinalURL      string `json:"final_url,omitempty"`
+	StatusCode    int    `json:"status"`
+	ContentType   string `json:"content_type,omitempty"`
+	Text          string `json:"text"`
+	Bytes         int    `json:"bytes"`
+	Truncated     bool   `json:"truncated,omitempty"`
+	ExtractedText string `json:"extracted_text,omitempty"` // issue #52: readable text for text/html only
+	MIMEType      string `json:"mime_type,omitempty"`      // issue #52: normalized media type
 }
 
 // ResearchFailure is one bounded, classified failure entry.
