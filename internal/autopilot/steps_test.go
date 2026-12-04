@@ -330,3 +330,58 @@ func TestReviewDecisionParser(t *testing.T) {
 		})
 	}
 }
+
+// TestEnterCloseDecision: the ALREADY_DONE decision parks only when the
+// current state still references the reported issue (a /reset or /begin that
+// races the stage must not strand an orphan decision), and the notification
+// carries the inline decision buttons.
+func TestEnterCloseDecision(t *testing.T) {
+	t.Run("superseded state is never parked", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		issue := Issue{Number: 50, Title: "already done", URL: "https://github.com/owner/alpha/issues/50"}
+		// The state was reset mid-stage (issue zero, phase "") — the exact
+		// race observed live on 2026-12-04 that stranded an uncloseable
+		// pending decision.
+		before := a.snapshot()
+		if err := a.enterCloseDecision(issue, "report body"); err != nil {
+			t.Fatal(err)
+		}
+		s := a.snapshot()
+		if s.PendingClose || s.Phase != before.Phase || s.LastError != "" {
+			t.Fatalf("superseded ALREADY_DONE must not park or record: phase=%s (was %s) pending=%v last_error=%q",
+				s.Phase, before.Phase, s.PendingClose, s.LastError)
+		}
+		if got := sink.capture(); len(got) != 0 {
+			t.Fatalf("superseded ALREADY_DONE must not notify: %v", got)
+		}
+	})
+
+	t.Run("matching issue parks with decision buttons", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		issue := Issue{Number: 50, Title: "already done", URL: "https://github.com/owner/alpha/issues/50"}
+		if err := a.update(func(st *State) { st.Issue = issue }); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.enterCloseDecision(issue, "report body"); err != nil {
+			t.Fatal(err)
+		}
+		s := a.snapshot()
+		if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose {
+			t.Fatalf("decision must park blocked/investigate/pending: phase=%s blocked=%q pending=%v",
+				s.Phase, s.BlockedPhase, s.PendingClose)
+		}
+		if s.Attempts["investigate"] != 0 {
+			t.Fatalf("decision parking must not consume retries: %d", s.Attempts["investigate"])
+		}
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "ALREADY DONE") || !strings.Contains(safeIndex(msgs, 0), "/close") {
+			t.Fatalf("decision message must describe the options: %q", safeIndex(msgs, 0))
+		}
+	})
+}

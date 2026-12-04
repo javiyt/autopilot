@@ -32,6 +32,10 @@ func (c *captureSink) send(_ *Telegram, _ context.Context, msg string) error {
 	return nil
 }
 
+func (c *captureSink) sendKeyboard(_ *Telegram, _ context.Context, msg string, _ [][]InlineButton) error {
+	return c.send(nil, context.Background(), msg)
+}
+
 // capture returns a copy of the recorded messages.
 func (c *captureSink) capture() []string {
 	c.mu.Lock()
@@ -82,9 +86,11 @@ func drainNotifications(t *testing.T) {
 func withCapturedTelegram(t *testing.T, sink *captureSink) {
 	t.Helper()
 	prev := swapTelegramSend(sink.send)
+	prevK := swapTelegramSendKeyboard(sink.sendKeyboard)
 	t.Cleanup(func() {
 		drainNotifications(t)
 		_ = swapTelegramSend(prev)
+		_ = swapTelegramSendKeyboard(prevK)
 	})
 }
 
@@ -309,5 +315,238 @@ func TestAlreadyDoneDecisionCommands(t *testing.T) {
 	}
 	if !strings.Contains(safeIndex(msgs, 5), "/close") || !strings.Contains(safeIndex(msgs, 5), "/reinvestigate") {
 		t.Fatalf("/retry reply must hint at the decision commands: %q", safeIndex(msgs, 5))
+	}
+}
+
+// TestHandleTelegramCallback: inline-keyboard buttons (ALREADY_DONE decision)
+// dispatch through the same shared handlers as /close and /reinvestigate.
+func TestHandleTelegramCallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unauthorized callback is answered but never executed", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.cfg.AuthorizedUserID = 2
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		if err := a.update(func(st *State) {
+			st.Issue = Issue{Number: 50, URL: "https://github.com/owner/alpha/issues/50"}
+			st.Phase, st.BlockedPhase = "blocked", "investigate"
+			st.PendingClose = true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.HandleTelegramCallback(ctx, 1, "ri:same")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "Access denied") {
+			t.Fatalf("unauthorized callback must be refused: %q", safeIndex(msgs, 0))
+		}
+		if s := a.snapshot(); s.Phase != "blocked" || !s.PendingClose {
+			t.Fatalf("unauthorized callback must not touch state: phase=%s pending=%v", s.Phase, s.PendingClose)
+		}
+	})
+
+	t.Run("ri:same re-investigates with the same model", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		if err := a.update(func(st *State) {
+			st.Issue = Issue{Number: 50, URL: "https://github.com/owner/alpha/issues/50"}
+			st.Phase, st.BlockedPhase = "blocked", "investigate"
+			st.PendingClose = true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.HandleTelegramCallback(ctx, 1, "ri:same")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		s := a.snapshot()
+		if s.Phase != "investigate" || s.PendingClose || s.RecoveryPrompt == "" || s.RoleModels["investigate"] != "" {
+			t.Fatalf("ri:same must restart investigate same-model with the recovery prompt: phase=%s pending=%v role=%q prompt=%q",
+				s.Phase, s.PendingClose, s.RoleModels["investigate"], s.RecoveryPrompt)
+		}
+		if !strings.Contains(safeIndex(msgs, 0), "same model") {
+			t.Fatalf("reply must say same model: %q", safeIndex(msgs, 0))
+		}
+	})
+
+	t.Run("ri:<number> uses a one-shot model override", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		if err := a.update(func(st *State) {
+			st.Issue = Issue{Number: 50, URL: "https://github.com/owner/alpha/issues/50"}
+			st.Phase, st.BlockedPhase = "blocked", "investigate"
+			st.PendingClose = true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.HandleTelegramCallback(ctx, 1, "ri:2")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		s := a.snapshot()
+		if s.Phase != "investigate" || s.RoleModels["investigate"] != "coder" {
+			t.Fatalf("ri:2 must set the one-shot override: phase=%s role=%q", s.Phase, s.RoleModels["investigate"])
+		}
+		if !strings.Contains(safeIndex(msgs, 0), "coder") {
+			t.Fatalf("reply must name the model: %q", safeIndex(msgs, 0))
+		}
+	})
+
+	t.Run("stale pending (issue zeroed) is cleared, never acted on", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		if err := a.update(func(st *State) {
+			// The exact shape observed live on 2026-12-04: /reset raced the
+			// stage, then enterCloseDecision (old code) parked on the reset state.
+			st.Phase, st.BlockedPhase = "blocked", "investigate"
+			st.PendingClose = true
+			st.LastError = "investigation reported STATUS: ALREADY_DONE..."
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.HandleTelegramCallback(ctx, 1, "close")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		s := a.snapshot()
+		if s.PendingClose {
+			t.Fatalf("stale close decision must clear PendingClose")
+		}
+		if !strings.Contains(safeIndex(msgs, 0), "stale") {
+			t.Fatalf("reply must explain the stale decision: %q", safeIndex(msgs, 0))
+		}
+		// The command path gets the same recovery.
+		if err := a.update(func(st *State) { st.PendingClose = true }); err != nil {
+			t.Fatal(err)
+		}
+		a.HandleTelegram(ctx, 1, "/reinvestigate")
+		msgs = sink.waitForExact(2, notifyWaitTimeout)
+		s = a.snapshot()
+		if s.PendingClose || !strings.Contains(safeIndex(msgs, 1), "stale") {
+			t.Fatalf("/reinvestigate must also clear the stale decision: pending=%v msg=%q", s.PendingClose, safeIndex(msgs, 1))
+		}
+	})
+
+	t.Run("unknown action is usage guidance", func(t *testing.T) {
+		a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		a.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		a.HandleTelegramCallback(ctx, 1, "bogus:1")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "Unknown button") {
+			t.Fatalf("unknown action must be usage guidance: %q", safeIndex(msgs, 0))
+		}
+	})
+}
+
+// TestSupervisorRouteCallback: inline-keyboard callbacks route by the project
+// id embedded in the button's callback_data; unresolvable targets fail closed.
+func TestSupervisorRouteCallback(t *testing.T) {
+	ctx := context.Background()
+
+	park := func(a *App) {
+		if err := a.update(func(st *State) {
+			st.Issue = Issue{Number: 50, URL: "https://github.com/owner/alpha/issues/50"}
+			st.Phase, st.BlockedPhase = "blocked", "investigate"
+			st.PendingClose = true
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("project-prefixed callback routes to the owning runner", func(t *testing.T) {
+		app := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		app.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		park(app)
+		s := &Supervisor{cfg: app.cfg, runners: []*App{app}, runnerIDs: map[string]int{"alpha": 0}}
+		s.routeCallback(ctx, 1, "alpha|ri:same")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if got := app.snapshot(); got.Phase != "investigate" {
+			t.Fatalf("callback must reach the owning runner: phase=%s", got.Phase)
+		}
+		if !strings.Contains(safeIndex(msgs, 0), "same model") {
+			t.Fatalf("reply must come from the runner: %q", safeIndex(msgs, 0))
+		}
+	})
+
+	t.Run("bare callback routes on a single-runner registry", func(t *testing.T) {
+		app := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		app.telegram = NewTelegram("token", 1)
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		// No pending decision: the runner answers with the refusal — proof
+		// the bare action reached it.
+		s := &Supervisor{cfg: app.cfg, runners: []*App{app}, runnerIDs: map[string]int{"alpha": 0}}
+		s.routeCallback(ctx, 1, "close")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "Nothing to close") {
+			t.Fatalf("bare callback must reach the single runner: %q", safeIndex(msgs, 0))
+		}
+	})
+
+	t.Run("unknown project id is refused, never guessed", func(t *testing.T) {
+		app := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		app.telegram = NewTelegram("token", 1)
+		sup := &Supervisor{cfg: app.cfg, runners: []*App{app}, runnerIDs: map[string]int{"alpha": 0}, telegram: NewTelegram("token", 1)}
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		park(app)
+		sup.routeCallback(ctx, 1, "beta|ri:same")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "Cannot route") {
+			t.Fatalf("unknown project must be refused: %q", safeIndex(msgs, 0))
+		}
+		if got := app.snapshot(); got.Phase != "blocked" {
+			t.Fatalf("unknown project callback must not touch the runner: phase=%s", got.Phase)
+		}
+	})
+
+	t.Run("no runners is answered", func(t *testing.T) {
+		sup := &Supervisor{cfg: testConfig(t.TempDir()), telegram: NewTelegram("token", 1)}
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		sup.routeCallback(ctx, 1, "alpha|close")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "No projects") {
+			t.Fatalf("no-runner callback must be answered: %q", safeIndex(msgs, 0))
+		}
+	})
+
+	t.Run("unauthorized callback is answered but never routed", func(t *testing.T) {
+		app := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+		app.cfg.AuthorizedUserID = 2
+		app.telegram = NewTelegram("token", 1)
+		sup := &Supervisor{cfg: app.cfg, runners: []*App{app}, runnerIDs: map[string]int{"alpha": 0}, telegram: NewTelegram("token", 1)}
+		sink := newCaptureSink()
+		withCapturedTelegram(t, sink)
+		park(app)
+		sup.routeCallback(ctx, 1, "alpha|ri:same")
+		msgs := sink.waitForExact(1, notifyWaitTimeout)
+		if !strings.Contains(safeIndex(msgs, 0), "Access denied") {
+			t.Fatalf("unauthorized callback must be refused: %q", safeIndex(msgs, 0))
+		}
+		if got := app.snapshot(); got.Phase != "blocked" {
+			t.Fatalf("unauthorized callback must not reach the runner: phase=%s", got.Phase)
+		}
+	})
+}
+
+// TestCallbackDataEncoding: multi-mode runners embed the project id so the
+// Supervisor can route callbacks; legacy runners emit the bare action.
+func TestCallbackDataEncoding(t *testing.T) {
+	a := newTestRunner(t, t.TempDir(), "alpha", "owner/alpha")
+	if got := a.callbackData("close"); got != "alpha|close" {
+		t.Fatalf("multi-mode callback data must embed the project id: %q", got)
+	}
+	if got := a.callbackData("ri:2"); got != "alpha|ri:2" {
+		t.Fatalf("multi-mode ri callback data wrong: %q", got)
+	}
+	a.multiMode = false // legacy single-project runner
+	if got := a.callbackData("close"); got != "close" {
+		t.Fatalf("legacy callback data must be the bare action: %q", got)
 	}
 }

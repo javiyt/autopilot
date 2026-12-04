@@ -93,6 +93,7 @@ func init() {
 	telegramSend.Store(func(t *Telegram, ctx context.Context, message string) error {
 		return t.Send(ctx, message)
 	})
+	initKeyboardSeam()
 }
 
 // sendTelegram invokes the current send implementation (atomic read).
@@ -109,6 +110,37 @@ func sendTelegram(t *Telegram, ctx context.Context, message string) error {
 func swapTelegramSend(fn func(*Telegram, context.Context, string) error) func(*Telegram, context.Context, string) error {
 	prev, _ := telegramSend.Load().(func(*Telegram, context.Context, string) error)
 	telegramSend.Store(fn)
+	return prev
+}
+
+// InlineButton is one cell of a Telegram inline keyboard (reply_markup).
+type InlineButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
+}
+
+// telegramSendKeyboard mirrors telegramSend for messages that carry an inline
+// keyboard (the ALREADY_DONE decision, issue #104 follow-up): production calls
+// Telegram.SendKeyboard, tests swap in a capture sink so no HTTP is attempted.
+var telegramSendKeyboard atomic.Value // func(*Telegram, context.Context, string, [][]InlineButton) error
+
+func initKeyboardSeam() {
+	telegramSendKeyboard.Store(func(t *Telegram, ctx context.Context, message string, rows [][]InlineButton) error {
+		return t.SendKeyboard(ctx, message, rows)
+	})
+}
+
+func sendTelegramKeyboard(t *Telegram, ctx context.Context, message string, rows [][]InlineButton) error {
+	fn, _ := telegramSendKeyboard.Load().(func(*Telegram, context.Context, string, [][]InlineButton) error)
+	if fn == nil {
+		return t.SendKeyboard(ctx, message, rows)
+	}
+	return fn(t, ctx, message, rows)
+}
+
+func swapTelegramSendKeyboard(fn func(*Telegram, context.Context, string, [][]InlineButton) error) func(*Telegram, context.Context, string, [][]InlineButton) error {
+	prev, _ := telegramSendKeyboard.Load().(func(*Telegram, context.Context, string, [][]InlineButton) error)
+	telegramSendKeyboard.Store(fn)
 	return prev
 }
 
@@ -129,6 +161,45 @@ func (t *Telegram) Send(ctx context.Context, message string) error {
 	return nil
 }
 
+// SendKeyboard sends a message with an inline keyboard (rows of buttons).
+// Long messages are chunked like Send; the keyboard attaches to the FINAL
+// chunk so the buttons always accompany the tail of the text.
+func (t *Telegram) SendKeyboard(ctx context.Context, message string, rows [][]InlineButton) error {
+	if strings.TrimSpace(message) == "" && rows != nil {
+		message = "Choose an option:"
+	}
+	for {
+		chunk := message
+		last := false
+		if len(chunk) > 3500 {
+			chunk = chunk[:3500]
+			for !utf8.ValidString(chunk) && len(chunk) > 0 {
+				chunk = chunk[:len(chunk)-1]
+			}
+		} else {
+			last = true
+		}
+		payload := map[string]any{"chat_id": t.chatID, "text": chunk, "disable_web_page_preview": true}
+		if last && rows != nil {
+			payload["reply_markup"] = map[string]any{"inline_keyboard": rows}
+		}
+		if err := t.request(ctx, "sendMessage", payload, nil); err != nil {
+			return err
+		}
+		message = message[len(chunk):]
+		if last {
+			return nil
+		}
+	}
+}
+
+// AnswerCallback clears the loading spinner on a pressed inline button.
+// Telegram requires an answer for every callback query; failing to send one
+// leaves the client spinning, so callers fire it even on refusal paths.
+func (t *Telegram) AnswerCallback(ctx context.Context, callbackQueryID string) error {
+	return t.request(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": callbackQueryID}, nil)
+}
+
 type telegramUpdate struct {
 	UpdateID int64 `json:"update_id"`
 	Message  struct {
@@ -141,6 +212,17 @@ type telegramUpdate struct {
 		} `json:"chat"`
 		Text string `json:"text"`
 	} `json:"message"`
+	// CallbackQuery is set when the user presses an inline-keyboard button
+	// (the ALREADY_DONE decision). Data is the button's callback_data, at
+	// most 64 bytes: the App embeds "<action>" or "<project id>|<action>".
+	CallbackQuery struct {
+		ID   string `json:"id"`
+		From struct {
+			UserID int64 `json:"id"`
+			IsBot  bool  `json:"is_bot"`
+		} `json:"from"`
+		Data string `json:"data"`
+	} `json:"callback_query"`
 }
 
 func (t *Telegram) Poll(ctx context.Context, app *App) {
@@ -162,7 +244,7 @@ func (t *Telegram) Poll(ctx context.Context, app *App) {
 		pollCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var updates []telegramUpdate
 		err := t.request(pollCtx, "getUpdates", map[string]any{
-			"offset": offset, "timeout": 30, "allowed_updates": []string{"message"},
+			"offset": offset, "timeout": 30, "allowed_updates": []string{"message", "callback_query"},
 		}, &updates)
 		cancel()
 		if err != nil {
@@ -180,6 +262,16 @@ func (t *Telegram) Poll(ctx context.Context, app *App) {
 			// Consume even unauthorized messages, but NEVER execute or reply to them.
 			if u.Message.Chat.ID == t.chatID && !u.Message.From.IsBot && strings.TrimSpace(u.Message.Text) != "" {
 				app.HandleTelegram(ctx, u.Message.From.UserID, u.Message.Text)
+			}
+			// Inline-keyboard callbacks (ALREADY_DONE decision buttons): dispatch
+			// like a command, then answer the callback so the client's loading
+			// spinner clears even when the handler refused (access denied,
+			// stale button).
+			if u.CallbackQuery.ID != "" && u.CallbackQuery.From.UserID != 0 {
+				app.HandleTelegramCallback(ctx, u.CallbackQuery.From.UserID, u.CallbackQuery.Data)
+				acCtx, acCancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = t.AnswerCallback(acCtx, u.CallbackQuery.ID)
+				acCancel()
 			}
 			if err := app.update(func(s *State) { s.TelegramOffset = u.UpdateID + 1 }); err != nil {
 				log.Printf("Unable to persist Telegram offset: %v", err)
@@ -393,29 +485,8 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Issue #%d skipped. Changes remain saved in the local checkout and logs.", s.Issue.Number))
 	case "/close":
-		s := a.snapshot()
-		if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose || s.Issue.Number == 0 {
-			reply("Nothing to close: /close is only available after an investigation reports the issue's work is ALREADY DONE and the decision is pending.")
-			return
-		}
-		if a.stageRunning.Load() {
-			reply("Wait for the running Pi session to finish before closing.")
-			return
-		}
-		if err := a.closeCompletedIssue(ctx, s); err != nil {
-			reply(err.Error())
-			return
-		}
+		a.performCloseDecision(ctx, reply)
 	case "/reinvestigate":
-		s := a.snapshot()
-		if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose || s.Issue.Number == 0 {
-			reply("Nothing to re-investigate: /reinvestigate is only available after an investigation reports the issue's work is ALREADY DONE and the decision is pending. Use /retry for a plain retry.")
-			return
-		}
-		if a.stageRunning.Load() {
-			reply("Wait for the running Pi session to finish before re-investigating.")
-			return
-		}
 		model := ""
 		if rest != "" {
 			index, err := strconv.Atoi(rest)
@@ -425,31 +496,7 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			}
 			model = a.cfg.AllowedModels[index-1]
 		}
-		// The recovery prompt is appended by runStageIn to the fresh
-		// investigate session: it must find concrete remaining work or report
-		// ALREADY_DONE again — it may not invent missing work.
-		reinvestigatePrompt := "A previous investigation of this issue concluded it is already complete (STATUS: ALREADY_DONE). The operator asked you to investigate again and find what may be missing. Read the previous report at the context.md artifact and the raw evidence files, then re-verify EVERY acceptance criterion against the current base branch and repository source: look for unimplemented parts, absent or failing tests, partial implementations, and work that only appears complete. Report STATUS: READY with the remaining concrete work when something is genuinely missing; STATUS: ALREADY_DONE again when the work is truly complete; STATUS: BLOCKED only when acceptance criteria cannot be derived from the evidence."
-		if err := a.update(func(st *State) {
-			if model != "" {
-				// One-shot override: consumed by the next investigate session.
-				st.RoleModels["investigate"] = model
-			}
-			st.Phase, st.BlockedPhase = "investigate", ""
-			st.PendingClose = false
-			st.Attempts["investigate"] = 0
-			st.OOMCount = 0
-			st.Paused, st.ChatMode = false, false
-			st.LastError = ""
-			st.RecoveryPrompt = reinvestigatePrompt
-		}); err != nil {
-			reply(err.Error())
-			return
-		}
-		if model != "" {
-			reply(fmt.Sprintf("Re-investigating issue #%d with %s (one-shot). The new session must find concrete remaining work or report ALREADY_DONE again.", s.Issue.Number, model))
-		} else {
-			reply(fmt.Sprintf("Re-investigating issue #%d with the same model. The new session must find concrete remaining work or report ALREADY_DONE again.", s.Issue.Number))
-		}
+		a.performReinvestigateDecision(ctx, model, reply)
 	case "/reset":
 		if err := a.resetManualConfig(); err != nil {
 			reply(err.Error())
@@ -513,4 +560,114 @@ func (a *App) ask(ctx context.Context, question string) {
 		})
 		a.notify("💬 " + truncate(answer, 3400))
 	}()
+}
+
+// reinvestigatePrompt is appended (via RecoveryPrompt) to the fresh
+// investigate session after /reinvestigate: it must find concrete remaining
+// work or report ALREADY_DONE again — it may not invent missing work.
+const reinvestigatePrompt = "A previous investigation of this issue concluded it is already complete (STATUS: ALREADY_DONE). The operator asked you to investigate again and find what may be missing. Read the previous report at the context.md artifact and the raw evidence files, then re-verify EVERY acceptance criterion against the current base branch and repository source: look for unimplemented parts, absent or failing tests, partial implementations, and work that only appears complete. Report STATUS: READY with the remaining concrete work when something is genuinely missing; STATUS: ALREADY_DONE again when the work is truly complete; STATUS: BLOCKED only when acceptance criteria cannot be derived from the evidence."
+
+// performCloseDecision executes the /close action for a parked ALREADY_DONE
+// decision (issue #104 follow-up): reachable from the /close command AND the
+// inline "Close issue" button alike, so both surface identical behavior and
+// replies. A stale decision (PendingClose set but the issue zeroed by a
+// /reset that raced the stage) is cleared, never acted on.
+func (a *App) performCloseDecision(ctx context.Context, reply func(string)) {
+	s := a.snapshot()
+	if s.PendingClose && s.Issue.Number == 0 {
+		_ = a.update(func(st *State) { st.PendingClose = false })
+		reply("The pending close decision is stale (the state was reset after the report was written). Send /begin <issue> or /skip to pick an issue; the next investigation report offers the decision again.")
+		return
+	}
+	if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose || s.Issue.Number == 0 {
+		reply("Nothing to close: /close is only available after an investigation reports the issue's work is ALREADY DONE and the decision is pending.")
+		return
+	}
+	if a.stageRunning.Load() {
+		reply("Wait for the running Pi session to finish before closing.")
+		return
+	}
+	if err := a.closeCompletedIssue(ctx, s); err != nil {
+		reply(err.Error())
+	}
+}
+
+// performReinvestigateDecision executes the /reinvestigate action (bare: same
+// model; model != "": one-shot override for a different model). Shared by the
+// /reinvestigate command and the inline "Re-investigate" buttons.
+func (a *App) performReinvestigateDecision(ctx context.Context, model string, reply func(string)) {
+	s := a.snapshot()
+	if s.PendingClose && s.Issue.Number == 0 {
+		_ = a.update(func(st *State) { st.PendingClose = false })
+		reply("The pending close decision is stale (the state was reset after the report was written). Send /begin <issue> or /skip to pick an issue; the next investigation report offers the decision again.")
+		return
+	}
+	if s.Phase != "blocked" || s.BlockedPhase != "investigate" || !s.PendingClose || s.Issue.Number == 0 {
+		reply("Nothing to re-investigate: /reinvestigate is only available after an investigation reports the issue's work is ALREADY DONE and the decision is pending. Use /retry for a plain retry.")
+		return
+	}
+	if a.stageRunning.Load() {
+		reply("Wait for the running Pi session to finish before re-investigating.")
+		return
+	}
+	if err := a.update(func(st *State) {
+		if model != "" {
+			// One-shot override: consumed by the next investigate session.
+			st.RoleModels["investigate"] = model
+		}
+		st.Phase, st.BlockedPhase = "investigate", ""
+		st.PendingClose = false
+		st.Attempts["investigate"] = 0
+		st.OOMCount = 0
+		st.Paused, st.ChatMode = false, false
+		st.LastError = ""
+		st.RecoveryPrompt = reinvestigatePrompt
+	}); err != nil {
+		reply(err.Error())
+		return
+	}
+	if model != "" {
+		reply(fmt.Sprintf("Re-investigating issue #%d with %s (one-shot). The new session must find concrete remaining work or report ALREADY_DONE again.", s.Issue.Number, model))
+	} else {
+		reply(fmt.Sprintf("Re-investigating issue #%d with the same model. The new session must find concrete remaining work or report ALREADY_DONE again.", s.Issue.Number))
+	}
+}
+
+// callbackData encodes one decision button's callback payload (Telegram caps
+// callback_data at 64 bytes). Multi-project runners embed their project id so
+// the Supervisor can route the callback back to this runner without relying on
+// free text; legacy single-project runners emit the bare action.
+func (a *App) callbackData(action string) string {
+	if a.multiMode && a.ctx.ID != "" {
+		return a.ctx.ID + "|" + action
+	}
+	return action
+}
+
+// HandleTelegramCallback dispatches one inline-keyboard callback (the
+// ALREADY_DONE decision buttons). In multi-project mode the Supervisor strips
+// the "<project id>|" prefix before delegating, so the App always sees the
+// bare action. The authorization check mirrors HandleTelegram: a callback from
+// an unauthorized user is answered (the poll answers it) but never executed.
+func (a *App) HandleTelegramCallback(ctx context.Context, userID int64, data string) {
+	if a.cfg.AuthorizedUserID > 0 && userID != a.cfg.AuthorizedUserID {
+		a.notify("Access denied. Only authorized users can control this bot.")
+		return
+	}
+	reply := func(s string) { a.notify(s) }
+	switch {
+	case data == "close":
+		a.performCloseDecision(ctx, reply)
+	case data == "ri:same":
+		a.performReinvestigateDecision(ctx, "", reply)
+	case strings.HasPrefix(data, "ri:"):
+		index, err := strconv.Atoi(strings.TrimPrefix(data, "ri:"))
+		if err != nil || index < 1 || index > len(a.cfg.AllowedModels) {
+			reply("Invalid model number. Bare /reinvestigate re-runs the investigation with the SAME model; /reinvestigate <number> picks a DIFFERENT one (see /models).")
+			return
+		}
+		a.performReinvestigateDecision(ctx, a.cfg.AllowedModels[index-1], reply)
+	default:
+		reply("Unknown button. Send /help for the command list.")
+	}
 }
