@@ -1,73 +1,119 @@
-# Implementation — Issue #53: feat: implement SearXNG JSON search provider
+# Implementation — Issue #54: feat: implement deterministic web provider routing and fallback
 
 STATUS: COMPLETE
 
 ## Scope
 
-Issue #53 closes the acceptance criteria of the SearXNG JSON search provider
-(shipped by the native web research roadmap #49/#50/#51/#52): the provider
-code was already in place and green, but the AC enumerates **test** coverage
-for six mock-server scenarios (success, empty results, malformed JSON,
-401/403, 429 and cancellation) plus **docs** explaining how to enable the
-JSON API. Per the plan, this change is tests + docs only — no provider
-code, no `go.mod`, no embedded JS entry, no merge/CI code.
+Issue #54 completes the deterministic routing contract of the native web
+research stack (roadmap #49): ordered provider routing, the overall
+per-request deadline and per-provider timeouts, per-task budgets and
+failure classification already existed (phase 1/2 of the roadmap). This
+change implements the missing pieces the plan identifies:
 
-1. **Mock-server tests** — four new `TestSearXNGProvider` subtests
-   (`empty-results`, `malformed-json`, `unauthorized-401`, `context-canceled`)
-   plus one router-level assertion that an empty successful response ends
-   the provider chain (no error, no results, no failures, no later provider
-   consulted). Cancellation is channel-deterministic
-   (`<-r.Context().Done()` handler, no wall-clock), mirroring
-   `TestSecureFetcherCancellation`.
-2. **Docs** — `config.example.yaml` documents enabling the JSON API on the
-   SearXNG instance (`json` in the instance's `formats` list), the
-   fail-closed `search-unavailable` behavior for HTML-only instances, and
-   the operator-declared backend asymmetry + `api_key` recommendation;
-   `README.md` gains a "JSON backend contract" bullet with the same three
-   facts; `docs/security-runbook.md` gains a `SEARXNG_API_KEY` rotation
-   subsection (rotate → `service restart` → `doctor` prints the key *source*
-   only) and a web-research invariants subsection (Bearer-header-only
-   credential, 4 MiB cap, classified search failures, the documented
-   backend-vs-fetch SSRF-gate asymmetry).
+1. **Explicit fallback policy** — new `web_research.fallback` config
+   (`[]string`, validated enum). The provider chain proceeds to the next
+   provider ONLY for the failure classes the operator listed; the default
+   (absent/empty) is **fail-closed** — any search failure stops the chain.
+   Only `search-timeout` and `search-unavailable` are valid entries;
+   `search-auth` and `search-canceled` are refused by name at config load
+   (the chain always stops on them), and any unknown value rejects the
+   whole config (no silent no-op policy).
+2. **Distinct cancellation class** — `search-canceled` (new
+   `ResearchFailureClass`), split out of `search-timeout` in
+   `classifySearchError` (`errors.Is(err, context.Canceled)`). It is
+   terminal at the router: the chain aborts regardless of the configured
+   policy — a canceled context makes any further attempt fail immediately,
+   so falling through is pure waste and is mechanically impossible to
+   configure around.
+3. **Provider auth vs target access denial** — `search-auth` (401/403 on
+   the *backend credential*) is terminal at the router even if a policy map
+   somehow contains it (config validation already refuses it); target
+   denials (fetch 4xx → `fetch-status`; search-backend 4xx →
+   `search-unavailable`) are not on the default policy, so they do not
+   trigger fallback by default.
+4. **Attempt metadata** — `ResearchReport` gains two additive `omitempty`
+   fields: `provider` (winning search provider) and `attempts`
+   (`[]ResearchAttempt{provider, class, at}` — provider name, classified
+   enum or `"ok"`, RFC3339 UTC timestamp; bounded, content-free, chain
+   order). Pre-#54 payloads round-trip to zero values (wire-compatible,
+   mirrors the #52 additive-field convention). The sidecar failure log line
+   gains `failures=%d attempts=%d` counts (no content).
+5. **Router defense in depth** — the success path now drops empty-URL hits
+   as well as clamping to `max_results` (the SearXNG provider already
+   drops them; the router re-checks the winning provider's hits).
+
+Behavior delta for existing operators is nil in phase 1: exactly one
+provider is registered, so "stop at the first failure" is observationally
+identical to today's single-provider behavior. The delta only becomes
+real once a second provider exists (phase 2, #64/#65) — and then it is
+gated by this explicit policy.
 
 ## Files changed
 
 | File | Change |
 |---|---|
-| `internal/autopilot/webresearch_test.go` | `TestSearXNGProvider` gains four subtests: `empty-results` (200 + `application/json` + `{"results":[]}` → `err == nil`, zero hits), `malformed-json` (JSON content-type body that fails `json.Unmarshal` → `search-unavailable`, bounded message, sentinel body content never echoed), `unauthorized-401` (401 → `search-auth`, complementing the existing 403 case), `context-canceled` (channel-synced mid-flight cancellation against a `<-r.Context().Done()` handler → `search-timeout`, deterministic, no sleeps). `TestResearchRouter` gains the empty-success-ends-the-chain assertion (no error, empty `Results`, empty `Failures`, later provider never called). |
-| `config.example.yaml` | `web_research` comment block: the instance must serve the JSON API (`json` in settings.yml `formats`; `GET <backend_url>/search?format=json` → `application/json`), HTML-only fails closed as `search-unavailable` (HTML never executed), backend_url is operator-declared and outside the fetch-path SSRF gate, and non-LAN instances need `search.api_key` (query leakage). |
-| `README.md` | "Native web research" gains a **JSON backend contract** bullet stating the same three facts (JSON must be served at the configured endpoint; non-JSON fails `search-unavailable`, HTML never executed; operator-declared backend asymmetry + `api_key` for reachable-beyond-LAN instances). |
-| `docs/security-runbook.md` | §2 gains **SearXNG web research key (`SEARXNG_API_KEY`)** rotation (rotate → update env ref → `service restart` → `doctor` prints source only, never the value) and **Web research invariants (issue #53)** (Bearer-header-only credential stripped on cross-host redirect; 4 MiB JSON-only cap; `search-timeout`/`search-auth`/`search-unavailable` classification; deliberate backend-vs-fetch SSRF-gate asymmetry documented explicitly). |
-| `implementation.md` | This report (replaces the issue #52 report, per repository convention: one current implementation report per file). |
+| `internal/autopilot/webresearch.go` | New terminal class `FailureSearchCanceled` (`"search-canceled"`). New `ResearchAttempt{provider, class, at}` struct. `ResearchReport` gains additive `omitempty` fields `Provider` and `Attempts`. Helper `researchAttemptTime()` (RFC3339 UTC) and `researchAttemptOK` (`"ok"`). |
+| `internal/autopilot/searxng.go` | `classifySearchError` splits the combined branch: `context.Canceled` → `search-canceled` ("searxng request canceled"); `context.DeadlineExceeded` / timeout-substring → `search-timeout` (unchanged). Header comment updated. Everything else (4 MiB cap, JSON-only, 401/403 → `search-auth`, 429/other → `search-unavailable`) untouched. |
+| `internal/autopilot/webresearchconfig.go` | `WebResearch` gains `Fallback []string \`yaml:"fallback"\``. `validateWebResearch` validates the enum: `search-timeout`/`search-unavailable` accepted; `search-auth`/`search-canceled` rejected with an error naming the value; unknown values rejected (whole config fails to load). `applyWebResearchDefaults` unchanged (empty stays empty). |
+| `internal/autopilot/webrouting.go` | `ResearchRouter` gains `fallback map[ResearchFailureClass]struct{}` (built once in `NewResearchRouter` from the validated config; empty = fail-closed). `Search` decision step after a provider error: record failure + attempt, then stop on `search-canceled`/`search-auth` (terminal, regardless of policy), else proceed only if the policy allows the class. Success path sets `report.Provider` and records one `"ok"` attempt; also drops empty-URL hits before clamping (defense in depth). |
+| `internal/autopilot/webresearchstage.go` | Sidecar failure log line gains `failures=%d attempts=%d` counts (url/status/size/class-only hygiene preserved — counts only, never content). |
+| `internal/autopilot/webresearch_test.go` | `TestResearchRouter` restructured into subtests and extended (see AC-1). `TestSearXNGProvider/context-canceled` now pins `search-canceled` (was `search-timeout`). `TestWebResearchRolePolicy` gains the four `fallback` validation cases (error message names the value) plus a fail-closed assertion on a router built from a fallback-less loaded config. `TestWebResearchSidecar/search-ok` decodes the new `provider`/`attempts` fields and asserts the attempt shape. |
+| `config.example.yaml` | `web_research` comment block gains the routing & fallback bullet and the `fallback: []` example line (default fail-closed, the two opt-in classes, `search-auth`/`search-canceled` refused, phase-2 external providers bound by the same policy); the failure-class list gains `search-canceled`. |
+| `README.md` | "Native web research" gains the `fallback` yaml line and a **Fallback policy** bullet (deterministic order, fail-closed default, opt-in classes, auth/cancel never fall through, budget caps regardless, attempt metadata, external fallback opt-in until phase 2); the failure-class list gains `search-canceled`. |
+| `docs/security-runbook.md` | Web-research invariants: the classification line now names `search-canceled` as a distinct terminal class; new **"Routing & fallback (issue #54)"** subsection (config-validated policy, auth never retried blindly, cancellation propagates, target denial not a default fallback trigger, attempt metadata bounded/content-free). |
+| `implementation.md` | This report (replaces the issue #53 report, per repository convention: one current implementation report per file). |
 
-**No changes to** `searxng.go`, `webfetch.go`, `webextract.go`,
-`webrouting.go`, `webresearch.go`, `webresearchconfig.go`,
-`webresearchstage.go`, `webresearchext.go`, `embedded/webresearch.js`,
-`go.mod`/`go.sum` (no new dependency), or any merge/CI code — the
-AC-2 "invariants intact" constraint. The malformed-JSON path
-(`searxng.go`: `json.Unmarshal` → `search-unavailable`) and cancellation
-classification (`classifySearchError`: `context.Canceled` →
-`search-timeout`) were already implemented; only their tests were missing.
+**No changes to** `webfetch.go`, `webextract.go`,
+`embedded/webresearch.js` + its hash-pinned manifest machinery
+(`webresearchext.go`), `websearch*`, merge/CI/`github.go`/`workflow.go`,
+`go.mod`/`go.sum` (no new dependency), or any sidecar auth/bearer/env
+logic — the AC-2 "invariants intact" constraint.
 
 ## Acceptance criteria
 
-- **AC-1 Mock server tests cover success, empty results, malformed JSON,
-  401/403, 429 and cancellation; docs explain enabling JSON.**
-  *Tests: `TestSearXNGProvider/success-parse` (existing), `empty-results`
-  (new), `malformed-json` (new), `auth-rejected` (403, existing),
-  `unauthorized-401` (new), `rate-limited` (429, existing),
-  `context-canceled` (new), plus `TestResearchRouter`
-  empty-success-ends-the-chain (new). Docs: `config.example.yaml`,
-  `README.md`, `docs/security-runbook.md`.*
+- **AC-1 Tests prove fallback on configured errors, no fallback after
+  cancellation or target access denial, no invented results, bounded
+  execution and deterministic ordering.**
+  *Tests:* `TestResearchRouter/fallback-policy/{search-unavailable,search-timeout}`
+  (default fail-closed: second provider never called, single failure;
+  configured: second provider called exactly once, results + `provider`
+  from the winner, 2 attempts in order); `auth-no-fallback` (hostile policy
+  map containing `search-auth` still stops the chain — code-level
+  invariant); `canceled-no-fallback` (`search-canceled` terminal even with
+  both other classes configured); `backend-404-no-fallback` (real SearXNG
+  provider against a 404 httptest backend → `search-unavailable`, second
+  fake never called under the default policy); `fetch-404-single-failure`
+  (fetch 404 → exactly one `fetch-status` failure, backend saw exactly one
+  request — fetch never loops/retries); `no-merge-across-providers`
+  (fallback enabled: results are exactly the winner's dropped/clamped
+  hits — never merged across providers); `fallback-bounded-by-budget`
+  (fallback enabled, budget 1, 3 failing providers → exactly 1 call,
+  later providers recorded `budget-exhausted`); `deterministic-order`
+  (`ProviderOrder()` and the `attempts` array mirror the chain order even
+  when every provider fails); `budget` (kept: budget 2 → exactly 2 calls,
+  third recorded `budget-exhausted`, now on the failing class's policy
+  since the default fail-closed stops at the first failure); `clamp`
+  (kept + winner named + one `"ok"` attempt);
+  `empty-success-ends-chain` (kept + `provider`/`attempts` asserted);
+  `attempts-wire-round-trip` (new payload carries `provider`/`attempts`;
+  attempt entries carry ONLY `provider`/`class`/`at`; pre-#54 payload
+  round-trips to zero values).
+  `TestSearXNGProvider/context-canceled` now pins `search-canceled`
+  (channel-synced mid-flight cancellation, deterministic).
 - **AC-2 Existing security and merge invariants remain intact.** No
-  non-test, non-doc file touched; byte-identity
-  (`TestWebResearchDisabledByDefault`), credential-safety
-  (`TestWebResearchCredentialSafety`), sidecar log hygiene
-  (`TestWebResearchSidecar`), envelope (`TestSecureFetcherEnvelope`),
-  credential-strip (`TestSecureFetcherCredentialStrip`) suites all pass
-  unchanged; `go.mod`/`go.sum` and the embedded JS entry are untouched.
+  non-doc file touched outside the web-research routing stack;
+  `TestWebResearchDisabledByDefault` (byte-identity),
+  `TestWebResearchCredentialSafety`, `TestWebResearchSidecar` (log
+  hygiene sentinels, now with the counts on the failure line),
+  `TestSecureFetcherEnvelope`, `TestWebResearchIntegrity`,
+  `TestResearchStandalone` all pass; `go.mod`/`go.sum` and the embedded JS
+  entry are untouched; the `ResearchReport` change is additive-`omitempty`
+  only, so the JS entry (round-trips the JSON opaquely) and older
+  consumers are unaffected.
 - **AC-3 Add focused tests and update relevant documentation.** Focused
-  tests above; docs updated as listed; this report replaces the prior one.
+  tests above; `config.example.yaml`, `README.md`,
+  `docs/security-runbook.md` updated as listed; this report replaces the
+  prior one.
 
 ## Verification
 
@@ -80,27 +126,34 @@ Local, from the repository root (Go 1.27.4, darwin/arm64):
 | `go build ./...` | PASS |
 | `go test -race ./...` | PASS |
 | `go test -race ./test/endtoend/ -count=1` | PASS |
-| `make build` | PASS |
-| `make test` | PASS |
+| `go test ./internal/autopilot/ -run 'TestResearchRouter\|TestSearXNGProvider\|TestWebResearchRolePolicy\|TestResearchStandalone\|TestWebResearchSidecar\|TestWebResearchDisabledByDefault\|TestWebResearchCredentialSafety' -count=1` | PASS |
+| `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Version=dev -X main.Commit=$(git rev-parse HEAD 2>/dev/null \|\| echo unknown)" -o bin/pi-autopilot ./cmd/pi-autopilot` | PASS |
 
-All seven handoff commands exist in this repository (Makefile `build`/`test`
-targets) and were all run; none skipped. Baseline (pre-edit) `go vet`,
-`go test`, `go build`, `go test -race ./...` and
-`go test -race ./test/endtoend/ -count=1` were green before any edit — no
-`REPLAN_REQUIRED` condition was triggered.
-
-Key focused runs: `go test ./internal/autopilot/ -run 'TestSearXNGProvider|TestResearchRouter' -count=1` — PASS (13 provider subtests + router incl. empty-success chain).
+All handoff commands exist as Go-native entrypoints in this repository and
+were all run; none skipped. (The plan's final smoke-build line is included
+above; the plan's "Parsed local verification commands" list omits it, the
+`.github/workflows/test.yml` hard gates are the first five lines and all
+pass.) No `REPLAN_REQUIRED` condition was triggered: no untouched
+invariant suite failed, no second search provider shipped in this PR, and
+no go.mod/toolchain drift occurred.
 
 ## Notes / deviations
 
-- **No plan deviations.** The plan's caveat ("in `Search` the
-  Content-Type check happens after the status switch") was verified against
-  `searxng.go`: a 200 + `application/json` + unparseable body exercises the
-  `json.Unmarshal` branch exactly; no reordering needed, no code change.
-- **Cancellation class**: the search path maps *both* deadline and
-  cancellation to `search-timeout` (`classifySearchError`,
-  `errors.Is(err, context.Canceled)`) — this predates #53 and is the
-  behavior the new `context-canceled` subtest pins; the fetch path keeps its
-  distinct `fetch-canceled` class from #52.
-- **`implementation.md` replacement**: the prior report (issue #52) remains
-  in git history; the repository convention is one current report per file.
+- **Existing `budget` subtest needed a policy**: under the new
+  fail-closed default the chain stops at the first failure, so the
+  pre-existing "budget 2 → exactly 2 calls" assertion is only reachable
+  with the failing class on the fallback policy. The subtest now seeds
+  `fallback: [search-unavailable]` — the budget assertions themselves are
+  unchanged (this is exactly plan item 5's "fallback can never exceed the
+  budget").
+- **Router drops empty-URL hits** (plan item 4, "still clamped/dropped by
+  the router"): implemented as defense in depth in `Search`'s success
+  path, mirroring the existing `max_results` clamp; phase-1 behavior is
+  unchanged (the SearXNG provider already drops them).
+- **`search-canceled` is new wire-visible class**: additive and
+  non-breaking — the sidecar always returns the bounded report, the JS
+  entry treats `failures` as data, and older consumers tolerate unknown
+  classes. Pre-#54 payloads round-trip to zero values (pinned).
+- **`implementation.md` replacement**: the prior report (issue #53)
+  remains in git history; the repository convention is one current report
+  per file.

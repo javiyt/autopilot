@@ -97,7 +97,8 @@ like a provider API key:
   anything else (including HTML) fails closed as `search-unavailable`.
   HTML is never executed or parsed.
 - Search failures are bounded and classified: `search-timeout`
-  (deadline/cancel), `search-auth` (401/403), `search-unavailable`
+  (deadline), `search-canceled` (caller cancellation — distinct, terminal
+  class since issue #54), `search-auth` (401/403), `search-unavailable`
   (unreachable, 429, non-JSON, unparseable body) — never raw network
   output, never a panic.
 - **Deliberate asymmetry (documented, not a gap)**:
@@ -111,6 +112,34 @@ like a provider API key:
   any SearXNG instance reachable beyond your LAN, set
   `web_research.search.api_key` — an unauthenticated `format=json`
   endpoint leaks search queries.
+
+### Routing & fallback (issue #54)
+
+- **Explicit fallback policy**: `web_research.fallback` is a validated enum
+  loaded by `ReadConfig` — only `search-timeout` and `search-unavailable`
+  are accepted; `search-auth` and `search-canceled` are refused by name
+  (the chain always stops on them), and any unknown value rejects the whole
+  config at load (fail closed, never a silent no-op). The default
+  (absent/empty) is fail-closed: any search failure stops the provider
+  chain; the next provider is consulted only for explicitly listed classes.
+- **Auth failures are never retried blindly**: a rejected backend
+  credential (`search-auth`) is terminal at the router regardless of the
+  configured policy — it is not a transient condition, and re-issuing the
+  same bad credential to other providers is blind retry.
+- **Cancellation propagates**: a canceled request in flight classifies as
+  `search-canceled` (distinct from `search-timeout`) and aborts the chain
+  — a canceled context makes any further attempt fail immediately, so
+  falling through is pure waste. Operators cannot configure a policy that
+  re-issues a request on a canceled context.
+- **Target access denial** (fetch 4xx → `fetch-status`; search-backend
+  4xx → `search-unavailable`) does not trigger fallback by default; an
+  operator running redundant backends can opt in by listing
+  `search-unavailable`.
+- **Attempt metadata is bounded and content-free**: `report.attempts`
+  carries one entry per provider consulted, in chain order — provider
+  name (operator-authored, fixed set), classified enum, RFC3339 UTC
+  timestamp. It never carries query text or fetched content; the sidecar
+  log line stays url/status/size/class/counts-only.
 
 ### Legacy inlined-token compromise
 

@@ -138,7 +138,7 @@ func (sc *webResearchSidecar) handleResearch(w http.ResponseWriter, r *http.Requ
 
 	if rerr != nil {
 		class := failureClassOf(rerr)
-		sc.logf("web research sidecar: %s failed url=%s query=%q class=%s", action, req.URL, req.Query, class)
+		sc.logf("web research sidecar: %s failed url=%s query=%q class=%s failures=%d attempts=%d", action, req.URL, req.Query, class, len(report.Failures), len(report.Attempts))
 		writeJSONBody(w, http.StatusBadGateway, report)
 		return
 	}

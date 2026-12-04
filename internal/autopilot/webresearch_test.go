@@ -215,23 +215,31 @@ func TestWebResearchRolePolicy(t *testing.T) {
 		return baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [" + roles + "]\n  search:\n    backend: searxng\n    backend_url: http://127.0.0.1:8080\n"
 	}
 	cases := []struct {
-		name    string
-		body    string
-		wantErr bool
+		name       string
+		body       string
+		wantErr    bool
+		wantErrSub string
 	}{
-		{"valid-read-only", valid("investigate, plan"), false},
-		{"reject-implement", valid("implement"), true},
-		{"reject-review", valid("review"), true},
-		{"reject-mixed", valid("plan, ci_fix"), true},
-		{"reject-empty-roles", baseResearchYAML + "web_research:\n  enabled: true\n  search:\n    backend: searxng\n    backend_url: http://127.0.0.1:8080\n", true},
-		{"reject-unknown-backend", baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [plan]\n  search:\n    backend: google\n    backend_url: http://127.0.0.1:8080\n", true},
-		{"reject-no-backend-url", baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [plan]\n  search:\n    backend: searxng\n", true},
-		{"reject-ftp-backend-url", baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [plan]\n  search:\n    backend: searxng\n    backend_url: ftp://127.0.0.1:8080\n", true},
-		{"reject-max-results-high", valid("plan") + "  max_results: 51\n", true},
-		{"reject-fetch-bytes-low", valid("plan") + "  fetch_max_bytes: 1023\n", true},
-		{"reject-timeout-low", valid("plan") + "  timeout_seconds: 4\n", true},
-		{"reject-timeout-high", valid("plan") + "  timeout_seconds: 601\n", true},
-		{"reject-bad-http-exception", valid("plan") + "  http_exceptions: [\"http://evil.example/x\"]\n", true},
+		{"valid-read-only", valid("investigate, plan"), false, ""},
+		{"reject-implement", valid("implement"), true, ""},
+		{"reject-review", valid("review"), true, ""},
+		{"reject-mixed", valid("plan, ci_fix"), true, ""},
+		{"reject-empty-roles", baseResearchYAML + "web_research:\n  enabled: true\n  search:\n    backend: searxng\n    backend_url: http://127.0.0.1:8080\n", true, ""},
+		{"reject-unknown-backend", baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [plan]\n  search:\n    backend: google\n    backend_url: http://127.0.0.1:8080\n", true, ""},
+		{"reject-no-backend-url", baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [plan]\n  search:\n    backend: searxng\n", true, ""},
+		{"reject-ftp-backend-url", baseResearchYAML + "web_research:\n  enabled: true\n  allowed_roles: [plan]\n  search:\n    backend: searxng\n    backend_url: ftp://127.0.0.1:8080\n", true, ""},
+		{"reject-max-results-high", valid("plan") + "  max_results: 51\n", true, ""},
+		{"reject-fetch-bytes-low", valid("plan") + "  fetch_max_bytes: 1023\n", true, ""},
+		{"reject-timeout-low", valid("plan") + "  timeout_seconds: 4\n", true, ""},
+		{"reject-timeout-high", valid("plan") + "  timeout_seconds: 601\n", true, ""},
+		{"reject-bad-http-exception", valid("plan") + "  http_exceptions: [\"http://evil.example/x\"]\n", true, ""},
+		// Issue #54: explicit fallback policy is a validated enum — only the
+		// two transient classes load; terminal classes are refused by name
+		// and unknown values reject the whole config.
+		{"valid-fallback", valid("plan") + "  fallback: [search-timeout, search-unavailable]\n", false, ""},
+		{"reject-fallback-auth", valid("plan") + "  fallback: [search-auth]\n", true, "search-auth"},
+		{"reject-fallback-canceled", valid("plan") + "  fallback: [search-canceled]\n", true, "search-canceled"},
+		{"reject-fallback-unknown", valid("plan") + "  fallback: [bogus]\n", true, "bogus"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,6 +247,9 @@ func TestWebResearchRolePolicy(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("config must be rejected")
+				}
+				if tc.wantErrSub != "" && !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("rejection must name the value %q: %v", tc.wantErrSub, err)
 				}
 				return
 			}
@@ -260,6 +271,19 @@ func TestWebResearchRolePolicy(t *testing.T) {
 	}
 	if !cfg.WebResearchRoleAllowed("plan") || cfg.WebResearchRoleAllowed("implement") {
 		t.Fatalf("role grant wrong: %+v", cfg.WebResearch.AllowedRoles)
+	}
+	// Issue #54, AC-3: an enabled config WITHOUT fallback loads and behaves
+	// fail-closed — the router built from it carries an empty policy, and
+	// phase 1 registers exactly one provider.
+	router, err := NewResearchRouter(cfg)
+	if err != nil {
+		t.Fatalf("router must build from a fallback-less config: %v", err)
+	}
+	if len(router.fallback) != 0 {
+		t.Fatalf("absent fallback must load fail-closed (empty policy): %v", router.fallback)
+	}
+	if got := router.ProviderOrder(); len(got) != 1 || got[0] != "searxng" {
+		t.Fatalf("phase 1 must register exactly one provider: %v", got)
 	}
 }
 
@@ -503,6 +527,17 @@ func TestWebResearchSidecar(t *testing.T) {
 		}
 		if report.Action != "search" || len(report.Results) != 1 || report.Results[0].URL != "https://a.example" || report.Results[0].Provider != "searxng" {
 			t.Fatalf("unexpected search report: %+v", report)
+		}
+		// Issue #54: the winning provider and the ordered, content-free
+		// attempt metadata are additive omitempty fields on the report.
+		if report.Provider != "searxng" {
+			t.Fatalf("report must name the winning provider: %+v", report)
+		}
+		if len(report.Attempts) != 1 || report.Attempts[0].Provider != "searxng" || report.Attempts[0].Class != "ok" {
+			t.Fatalf("report must carry exactly one ok attempt: %+v", report.Attempts)
+		}
+		if _, perr := time.Parse(time.RFC3339, report.Attempts[0].At); perr != nil {
+			t.Fatalf("attempt timestamp must be RFC3339 UTC: %q (%v)", report.Attempts[0].At, perr)
 		}
 	})
 	t.Run("search-clamps-max-results", func(t *testing.T) {
@@ -1107,11 +1142,13 @@ func TestSearXNGProvider(t *testing.T) {
 			t.Fatalf("class must be search-timeout: %v", err)
 		}
 	})
-	// Issue #53, AC-1: a context canceled while the request is in flight
-	// classifies as search-timeout. Channel-synced mid-flight cancellation
-	// (same pattern as TestSecureFetcherCancellation): the handler holds the
-	// request open until the client context is done — deterministic, no
-	// wall-clock dependency; the 10 s client timeout cannot win the race.
+	// Issue #53, AC-1; issue #54: a context canceled while the request is in
+	// flight classifies as search-canceled — a distinct, terminal class
+	// (never conflated with search-timeout, never a fallback trigger).
+	// Channel-synced mid-flight cancellation (same pattern as
+	// TestSecureFetcherCancellation): the handler holds the request open
+	// until the client context is done — deterministic, no wall-clock
+	// dependency; the 10 s client timeout cannot win the race.
 	t.Run("context-canceled", func(t *testing.T) {
 		started := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1132,8 +1169,8 @@ func TestSearXNGProvider(t *testing.T) {
 		}()
 		if _, err := p.Search(ctx, SearchQuery{Query: "q"}); err == nil {
 			t.Fatal("canceled context must fail the search")
-		} else if failureClassOf(err) != FailureSearchTimeout {
-			t.Fatalf("class must be search-timeout: %v", err)
+		} else if failureClassOf(err) != FailureSearchCanceled {
+			t.Fatalf("class must be search-canceled: %v", err)
 		}
 	})
 	t.Run("bad-backend-url", func(t *testing.T) {
@@ -1143,91 +1180,399 @@ func TestSearXNGProvider(t *testing.T) {
 	})
 }
 
-// AC-6: router — deterministic order, no retries, per-task budget, result
-// clamp, and bounded failure reports.
+// AC-6: router — deterministic order, explicit fallback policy (issue
+// #54), no retries, per-task budget, result clamp, bounded failure reports
+// and ordered content-free attempt metadata.
 func TestResearchRouter(t *testing.T) {
-	calls := 0
-	provider := fakeProvider{
-		name:   "fake",
-		hits:   []SearchHit{},
-		err:    newFailure(FailureSearchUnavailable, "provider down"),
-		calls:  &calls,
+	// testRouter builds a hand-wired router (no backend) with the given
+	// explicit fallback policy; an empty policy is the fail-closed default.
+	testRouter := func(fallbacks ...string) *ResearchRouter {
+		r := &ResearchRouter{
+			providers:  []SearchProvider{},
+			fetcher:    newSecureFetcher(defaultFetchPolicy()),
+			maxResults: webResearchDefaultMaxResults,
+			budget:     webResearchDefaultProviderBudget,
+			fallback:   make(map[ResearchFailureClass]struct{}, len(fallbacks)),
+		}
+		for _, f := range fallbacks {
+			r.fallback[ResearchFailureClass(f)] = struct{}{}
+		}
+		return r
 	}
-	cfg := testConfig(t.TempDir())
-	router, err := NewResearchRouter(cfg)
-	if err != nil {
-		t.Fatal(err)
+	assertAttempts := func(t *testing.T, report *ResearchReport, wantProviders, wantClasses []string) {
+		t.Helper()
+		if len(report.Attempts) != len(wantProviders) {
+			t.Fatalf("attempts must record %d entries: %+v", len(wantProviders), report.Attempts)
+		}
+		for i, w := range wantProviders {
+			a := report.Attempts[i]
+			if a.Provider != w || a.Class != wantClasses[i] {
+				t.Fatalf("attempt %d = %+v, want provider=%q class=%q", i, a, w, wantClasses[i])
+			}
+			if _, perr := time.Parse(time.RFC3339, a.At); perr != nil {
+				t.Fatalf("attempt %d timestamp must be RFC3339 UTC: %q (%v)", i, a.At, perr)
+			}
+		}
 	}
-	// No configured backend => provider-less router: search fails bounded.
-	_, err = router.Search(context.Background(), SearchQuery{Query: "q"})
-	if err == nil || failureClassOf(err) != FailureSearchUnavailable {
-		t.Fatalf("provider-less search must fail search-unavailable: %v", err)
-	}
-	_, err = router.Search(context.Background(), SearchQuery{Query: "   "})
-	if err == nil {
-		t.Fatal("empty query must fail")
-	}
-	// Budget: three always-failing providers, budget 2 -> exactly 2 calls.
-	router.providers = []SearchProvider{provider, provider, provider}
-	router.budget = 2
-	report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
-	if err == nil {
-		t.Fatal("all-failure search must return an error")
-	}
-	if calls != 2 {
-		t.Fatalf("budget must cap provider calls at 2: got %d", calls)
-	}
-	if len(report.Failures) != 3 {
-		t.Fatalf("report must record all three provider outcomes (2 failed + 1 budget): %+v", report.Failures)
-	}
-	if report.Failures[2].Class != string(FailureBudget) {
-		t.Fatalf("third outcome must be budget-exhausted: %+v", report.Failures[2])
-	}
-	// Clamp: success returns at most maxResults hits.
-	router.budget = 1
-	hits := make([]SearchHit, 50)
-	for i := range hits {
-		hits[i] = SearchHit{URL: fmt.Sprintf("https://h%d.example", i), Provider: "fake"}
-	}
-	router.providers = []SearchProvider{fakeProvider{name: "fake", hits: hits, calls: &calls}}
-	router.maxResults = 8
-	report, err = router.Search(context.Background(), SearchQuery{Query: "q"})
-	if err != nil {
-		t.Fatalf("successful search must not error: %v", err)
-	}
-	if len(report.Results) != 8 {
-		t.Fatalf("results must clamp to maxResults=8: got %d", len(report.Results))
-	}
+
+	t.Run("provider-less", func(t *testing.T) {
+		cfg := testConfig(t.TempDir())
+		router, err := NewResearchRouter(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// No configured backend => provider-less router: search fails bounded.
+		_, err = router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil || failureClassOf(err) != FailureSearchUnavailable {
+			t.Fatalf("provider-less search must fail search-unavailable: %v", err)
+		}
+	})
+	t.Run("empty-query", func(t *testing.T) {
+		router := testRouter()
+		_, err := router.Search(context.Background(), SearchQuery{Query: "   "})
+		if err == nil {
+			t.Fatal("empty query must fail")
+		}
+	})
+	// Budget: three always-failing providers, budget 2 -> exactly 2 calls,
+	// third recorded budget-exhausted. The failing class must be on the
+	// fallback policy: under the default fail-closed policy the chain stops
+	// at the first failure and never reaches the budget edge (issue #54).
+	t.Run("budget", func(t *testing.T) {
+		calls := 0
+		provider := fakeProvider{
+			name:  "fake",
+			err:   newFailure(FailureSearchUnavailable, "provider down"),
+			calls: &calls,
+		}
+		router := testRouter(string(FailureSearchUnavailable))
+		router.providers = []SearchProvider{provider, provider, provider}
+		router.budget = 2
+		report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil {
+			t.Fatal("all-failure search must return an error")
+		}
+		if calls != 2 {
+			t.Fatalf("budget must cap provider calls at 2: got %d", calls)
+		}
+		if len(report.Failures) != 3 {
+			t.Fatalf("report must record all three provider outcomes (2 failed + 1 budget): %+v", report.Failures)
+		}
+		if report.Failures[2].Class != string(FailureBudget) {
+			t.Fatalf("third outcome must be budget-exhausted: %+v", report.Failures[2])
+		}
+		// The budget-exhausted provider was never consulted -> no attempt entry.
+		assertAttempts(t, report, []string{"fake", "fake"}, []string{string(FailureSearchUnavailable), string(FailureSearchUnavailable)})
+	})
+	// Clamp: success returns at most maxResults hits and names the winner.
+	t.Run("clamp", func(t *testing.T) {
+		calls := 0
+		hits := make([]SearchHit, 50)
+		for i := range hits {
+			hits[i] = SearchHit{URL: fmt.Sprintf("https://h%d.example", i), Provider: "fake"}
+		}
+		router := testRouter()
+		router.providers = []SearchProvider{fakeProvider{name: "fake", hits: hits, calls: &calls}}
+		router.maxResults = 8
+		report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("successful search must not error: %v", err)
+		}
+		if len(report.Results) != 8 {
+			t.Fatalf("results must clamp to maxResults=8: got %d", len(report.Results))
+		}
+		if report.Provider != "fake" {
+			t.Fatalf("report must name the winning provider: %q", report.Provider)
+		}
+		assertAttempts(t, report, []string{"fake"}, []string{researchAttemptOK})
+	})
 	// Issue #53, AC-1: an empty successful response ends the chain — no
 	// error, no results, no failures, and no later provider is consulted.
-	router.budget = 2
-	neverCalled := 0
-	laterFail := fakeProvider{
-		name:  "later",
-		err:   newFailure(FailureSearchUnavailable, "must not be reached"),
-		calls: &neverCalled,
-	}
-	router.providers = []SearchProvider{fakeProvider{name: "empty-ok"}, laterFail}
-	report, err = router.Search(context.Background(), SearchQuery{Query: "q"})
-	if err != nil {
-		t.Fatalf("empty success must not error: %v", err)
-	}
-	if len(report.Results) != 0 {
-		t.Fatalf("empty success must carry no results: %+v", report)
-	}
-	if len(report.Failures) != 0 {
-		t.Fatalf("empty success must carry no failures: %+v", report)
-	}
-	if neverCalled != 0 {
-		t.Fatalf("empty success must end the chain: later provider called %d time(s)", neverCalled)
-	}
+	t.Run("empty-success-ends-chain", func(t *testing.T) {
+		neverCalled := 0
+		laterFail := fakeProvider{
+			name:  "later",
+			err:   newFailure(FailureSearchUnavailable, "must not be reached"),
+			calls: &neverCalled,
+		}
+		router := testRouter()
+		router.providers = []SearchProvider{fakeProvider{name: "empty-ok"}, laterFail}
+		report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("empty success must not error: %v", err)
+		}
+		if len(report.Results) != 0 || len(report.Failures) != 0 {
+			t.Fatalf("empty success must carry no results or failures: %+v", report)
+		}
+		if report.Provider != "empty-ok" {
+			t.Fatalf("empty success must name its provider: %q", report.Provider)
+		}
+		if neverCalled != 0 {
+			t.Fatalf("empty success must end the chain: later provider called %d time(s)", neverCalled)
+		}
+		assertAttempts(t, report, []string{"empty-ok"}, []string{researchAttemptOK})
+	})
+	// Issue #54, AC-1: fallback happens ONLY for explicitly configured
+	// classes; the default (empty) policy is fail-closed.
+	t.Run("fallback-policy", func(t *testing.T) {
+		for _, cls := range []ResearchFailureClass{FailureSearchUnavailable, FailureSearchTimeout} {
+			t.Run(string(cls), func(t *testing.T) {
+				failErr := newFailure(cls, "backend %s", string(cls))
+				t.Run("default-fail-closed", func(t *testing.T) {
+					second := 0
+					router := testRouter() // no fallback configured
+					router.providers = []SearchProvider{
+						fakeProvider{name: "one", err: failErr},
+						fakeProvider{name: "two", hits: []SearchHit{{URL: "https://two.example", Provider: "two"}}, calls: &second},
+					}
+					report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+					if err == nil {
+						t.Fatal("all-failure search must return an error")
+					}
+					if second != 0 {
+						t.Fatalf("fail-closed default must not consult the next provider: %d call(s)", second)
+					}
+					if len(report.Failures) != 1 || report.Failures[0].Class != string(cls) {
+						t.Fatalf("report must carry the single failure: %+v", report.Failures)
+					}
+					if report.Provider != "" || len(report.Results) != 0 {
+						t.Fatalf("failed search must carry no results or provider: %+v", report)
+					}
+					assertAttempts(t, report, []string{"one"}, []string{string(cls)})
+				})
+				t.Run("configured", func(t *testing.T) {
+					second := 0
+					router := testRouter(string(cls))
+					router.providers = []SearchProvider{
+						fakeProvider{name: "one", err: failErr},
+						fakeProvider{name: "two", hits: []SearchHit{{URL: "https://two.example", Provider: "two"}}, calls: &second},
+					}
+					report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+					if err != nil {
+						t.Fatalf("configured fallback must reach the second provider: %v", err)
+					}
+					if second != 1 {
+						t.Fatalf("second provider must be consulted exactly once: %d", second)
+					}
+					if len(report.Results) != 1 || report.Results[0].URL != "https://two.example" {
+						t.Fatalf("results must come from the second provider: %+v", report.Results)
+					}
+					if report.Provider != "two" {
+						t.Fatalf("report must name the winning provider: %q", report.Provider)
+					}
+					assertAttempts(t, report, []string{"one", "two"}, []string{string(cls), researchAttemptOK})
+				})
+			})
+		}
+	})
+	// Issue #54, AC-1: terminal classes never fall through — not even if a
+	// policy map somehow contains them (config validation already refuses
+	// them; the router enforces the invariant regardless).
+	t.Run("auth-no-fallback", func(t *testing.T) {
+		second := 0
+		router := testRouter(string(FailureSearchAuth)) // deliberately hostile policy
+		router.providers = []SearchProvider{
+			fakeProvider{name: "one", err: newFailure(FailureSearchAuth, "credential rejected")},
+			fakeProvider{name: "two", hits: []SearchHit{{URL: "https://two.example", Provider: "two"}}, calls: &second},
+		}
+		_, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil || failureClassOf(err) != FailureSearchAuth {
+			t.Fatalf("auth failure must be terminal with class search-auth: %v", err)
+		}
+		if second != 0 {
+			t.Fatalf("auth failure must never fall through: second provider called %d time(s)", second)
+		}
+	})
+	t.Run("canceled-no-fallback", func(t *testing.T) {
+		second := 0
+		router := testRouter(string(FailureSearchTimeout), string(FailureSearchUnavailable))
+		router.providers = []SearchProvider{
+			fakeProvider{name: "one", err: newFailure(FailureSearchCanceled, "request canceled")},
+			fakeProvider{name: "two", hits: []SearchHit{{URL: "https://two.example", Provider: "two"}}, calls: &second},
+		}
+		_, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil || failureClassOf(err) != FailureSearchCanceled {
+			t.Fatalf("cancellation must be terminal with class search-canceled: %v", err)
+		}
+		if second != 0 {
+			t.Fatalf("cancellation must never fall through: second provider called %d time(s)", second)
+		}
+	})
+	// Issue #54, AC-1 (search path): a search-backend 404 (target/backend
+	// denial) classifies search-unavailable and is NOT on the default
+	// policy — the chain stops.
+	t.Run("backend-404-no-fallback", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "nope", http.StatusNotFound)
+		}))
+		defer srv.Close()
+		p, err := NewSearXNGProvider(srv.URL, "", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second := 0
+		router := testRouter() // default policy: fail-closed
+		router.providers = []SearchProvider{p, fakeProvider{name: "two", hits: []SearchHit{{URL: "https://two.example", Provider: "two"}}, calls: &second}}
+		_, err = router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil || failureClassOf(err) != FailureSearchUnavailable {
+			t.Fatalf("404 backend must fail search-unavailable: %v", err)
+		}
+		if second != 0 {
+			t.Fatalf("backend denial must not fall through by default: second provider called %d time(s)", second)
+		}
+	})
+	// Issue #54, AC-1 (fetch path): a fetch 404 records exactly one bounded
+	// fetch-status failure — the fetcher never loops or retries.
+	t.Run("fetch-404-single-failure", func(t *testing.T) {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			http.Error(w, "nope", http.StatusNotFound)
+		}))
+		defer srv.Close()
+		router := testRouter()
+		p := defaultFetchPolicy()
+		p.HTTPAllowlist = map[string]struct{}{srv.Listener.Addr().String(): {}}
+		router.fetcher = newSecureFetcher(p)
+		report, err := router.Fetch(context.Background(), srv.URL)
+		if err == nil || failureClassOf(err) != FailureFetchStatus {
+			t.Fatalf("fetch 404 must fail fetch-status: %v", err)
+		}
+		if hits != 1 {
+			t.Fatalf("fetch must never retry: backend saw %d request(s)", hits)
+		}
+		if len(report.Failures) != 1 || report.Failures[0].Class != string(FailureFetchStatus) || report.Failures[0].Provider != "fetch" {
+			t.Fatalf("fetch must record exactly one bounded failure: %+v", report.Failures)
+		}
+		if len(report.Attempts) != 0 {
+			t.Fatalf("fetch records no search attempts: %+v", report.Attempts)
+		}
+	})
+	// Issue #54, AC-1: with fallback enabled, results are the WINNING
+	// provider's only — hits are never merged across providers, and the
+	// router keeps clamping/dropping the winner's hits.
+	t.Run("no-merge-across-providers", func(t *testing.T) {
+		router := testRouter(string(FailureSearchUnavailable))
+		winnerHits := []SearchHit{
+			{URL: "https://w1.example", Provider: "two"},
+			{URL: "", Provider: "two"}, // dropped: empty URL
+			{URL: "https://w2.example", Provider: "two"},
+		}
+		router.providers = []SearchProvider{
+			fakeProvider{name: "one", err: newFailure(FailureSearchUnavailable, "down")},
+			fakeProvider{name: "two", hits: winnerHits},
+		}
+		report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("fallback to the winner must succeed: %v", err)
+		}
+		if report.Provider != "two" {
+			t.Fatalf("results must belong to the winning provider: %+v", report)
+		}
+		if len(report.Results) != 2 || report.Results[0].URL != "https://w1.example" || report.Results[1].URL != "https://w2.example" {
+			t.Fatalf("results must be exactly the winner's dropped/clamped hits: %+v", report.Results)
+		}
+		assertAttempts(t, report, []string{"one", "two"}, []string{string(FailureSearchUnavailable), researchAttemptOK})
+	})
+	// Issue #54, AC-1: fallback can never exceed the per-task budget.
+	t.Run("fallback-bounded-by-budget", func(t *testing.T) {
+		calls := 0
+		failing := func() fakeProvider {
+			return fakeProvider{name: "f", err: newFailure(FailureSearchUnavailable, "down"), calls: &calls}
+		}
+		router := testRouter(string(FailureSearchUnavailable))
+		router.budget = 1
+		router.providers = []SearchProvider{failing(), failing(), failing()}
+		report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil {
+			t.Fatal("all-failure search must return an error")
+		}
+		if calls != 1 {
+			t.Fatalf("fallback must never exceed the budget: %d call(s)", calls)
+		}
+		if len(report.Failures) != 3 {
+			t.Fatalf("all three outcomes must be recorded: %+v", report.Failures)
+		}
+		if report.Failures[0].Class != string(FailureSearchUnavailable) ||
+			report.Failures[1].Class != string(FailureBudget) ||
+			report.Failures[2].Class != string(FailureBudget) {
+			t.Fatalf("later providers must be recorded budget-exhausted: %+v", report.Failures)
+		}
+	})
+	// Issue #54, AC-1: deterministic ordering — ProviderOrder and the
+	// attempts array mirror the chain order, even when every provider fails.
+	t.Run("deterministic-order", func(t *testing.T) {
+		router := testRouter(string(FailureSearchUnavailable), string(FailureSearchTimeout))
+		router.providers = []SearchProvider{
+			fakeProvider{name: "one", err: newFailure(FailureSearchUnavailable, "one down")},
+			fakeProvider{name: "two", err: newFailure(FailureSearchTimeout, "two slow")},
+		}
+		report, err := router.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil {
+			t.Fatal("all-failure search must return an error")
+		}
+		if got := router.ProviderOrder(); len(got) != 2 || got[0] != "one" || got[1] != "two" {
+			t.Fatalf("ProviderOrder must mirror the chain order: %v", got)
+		}
+		assertAttempts(t, report, []string{"one", "two"}, []string{string(FailureSearchUnavailable), string(FailureSearchTimeout)})
+	})
+	// Issue #54, AC-3: attempt metadata is additive/omitempty — new payloads
+	// carry provider/attempts, pre-#54 payloads round-trip to zero values,
+	// and attempt entries carry exactly provider/class/at (never content).
+	t.Run("attempts-wire-round-trip", func(t *testing.T) {
+		report := &ResearchReport{
+			Action:   "search",
+			Query:    "q",
+			Provider: "two",
+			Results:  []SearchHit{{URL: "https://two.example", Provider: "two"}},
+			Attempts: []ResearchAttempt{{Provider: "one", Class: string(FailureSearchTimeout), At: "2026-01-01T00:00:00Z"}},
+		}
+		data, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire["provider"] != "two" {
+			t.Fatalf("marshaled report must carry provider: %s", data)
+		}
+		attempts, ok := wire["attempts"].([]any)
+		if !ok || len(attempts) != 1 {
+			t.Fatalf("marshaled report must carry one attempt: %s", data)
+		}
+		entry, ok := attempts[0].(map[string]any)
+		if !ok {
+			t.Fatalf("attempt must be an object: %s", data)
+		}
+		for _, k := range []string{"provider", "class", "at"} {
+			if _, ok := entry[k]; !ok {
+				t.Fatalf("attempt must carry %q: %s", k, data)
+			}
+		}
+		if len(entry) != 3 {
+			t.Fatalf("attempt must carry ONLY provider/class/at: %s", data)
+		}
+		// Pre-#54 payload: absent fields round-trip to zero values.
+		var old ResearchReport
+		if err := json.Unmarshal([]byte(`{"action":"search","query":"q","results":[{"title":"t","url":"https://x.example","snippet":"s","provider":"searxng"}]}`), &old); err != nil {
+			t.Fatal(err)
+		}
+		if old.Provider != "" || old.Attempts != nil {
+			t.Fatalf("pre-#54 payload must round-trip to zero values: %+v", old)
+		}
+	})
 	// Fetch path: bad scheme is blocked.
-	if _, err := router.Fetch(context.Background(), "ftp://example.com/x"); err == nil {
-		t.Fatal("ftp URL must be blocked")
-	}
-	if _, err := router.Fetch(context.Background(), "not a url at all"); err == nil {
-		t.Fatal("unparseable URL must fail")
-	}
+	t.Run("fetch-blocked", func(t *testing.T) {
+		router := testRouter()
+		if _, err := router.Fetch(context.Background(), "ftp://example.com/x"); err == nil {
+			t.Fatal("ftp URL must be blocked")
+		}
+		if _, err := router.Fetch(context.Background(), "not a url at all"); err == nil {
+			t.Fatal("unparseable URL must fail")
+		}
+	})
 }
 
 // fakeProvider is a deterministic SearchProvider for router tests.
