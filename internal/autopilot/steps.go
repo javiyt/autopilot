@@ -1167,13 +1167,45 @@ func dirExists(path string) bool {
 // /reinvestigate (same model) or /reinvestigate <model number> (different
 // model). It does not touch the retry counters: this is a decision point, not
 // a stage failure. PendingClose survives a restart (state.json).
+// enterCloseDecision parks the ALREADY_DONE decision (issue #50 follow-up):
+// the work is complete, the retry loop must not run, and the operator chooses
+// via Telegram — /close (close on GitHub with an investigation comment) or
+// /reinvestigate [model number] (look for what may be missing). Parking is a
+// DECISION, not a failure: retry counters are left untouched, and the pending
+// flag is durable (survives restarts) until /close, /reinvestigate, a stage
+// transition, or a BLOCKED re-investigation clears it.
+//
+// Identity guard: the park is written only if the CURRENT state still
+// references the reported issue. A /reset or /begin that lands mid-stage
+// replaces the state under the running step; parking on the replacement state
+// would strand an orphan decision (PendingClose with issue 0, uncloseable —
+// the exact failure observed on the live service, 2026-12-04).
 func (a *App) enterCloseDecision(issue Issue, report string) error {
+	parked := false
 	_ = a.update(func(s *State) {
+		if s.Issue.Number != issue.Number {
+			return // superseded state: never park on a foreign/empty issue
+		}
 		s.Phase, s.BlockedPhase = "blocked", "investigate"
 		s.PendingClose = true
 		s.LastError = truncate("investigation reported STATUS: ALREADY_DONE (work already complete); awaiting operator decision: /close | /reinvestigate [model number]", 1800)
+		parked = true
 	})
-	a.notify(fmt.Sprintf("🔎 Issue #%d (%s): investigation concluded the work is ALREADY DONE.\n\n%s\n\nChoose one:\n/close — close the issue on GitHub with an investigation comment\n/reinvestigate — investigate again with the SAME model, looking for what may be missing\n/reinvestigate <model number> — investigate again with a DIFFERENT model (/models lists them)",
-		issue.Number, issue.URL, truncate(report, 1200)))
+	if !parked {
+		log.Printf("ALREADY_DONE report for issue #%d arrived after the state was reset or replaced; not parking a close decision", issue.Number)
+		return nil
+	}
+	msg := fmt.Sprintf("🔎 Issue #%d (%s): investigation concluded the work is ALREADY DONE.\n\n%s\n\nChoose one (press a button or send the command):\n/close — close the issue on GitHub with an investigation comment\n/reinvestigate — investigate again with the SAME model, looking for what may be missing\n/reinvestigate <model number> — investigate again with a DIFFERENT model (/models lists them)",
+		issue.Number, issue.URL, truncate(report, 1200))
+	rows := [][]InlineButton{
+		{
+			{Text: "🔒 Close issue", CallbackData: a.callbackData("close")},
+			{Text: "🔁 Re-investigate (same model)", CallbackData: a.callbackData("ri:same")},
+		},
+	}
+	for i, model := range a.cfg.AllowedModels {
+		rows = append(rows, []InlineButton{{Text: "🔁 " + truncate(model, 30), CallbackData: a.callbackData(fmt.Sprintf("ri:%d", i+1))}})
+	}
+	a.notifyKeyboard(msg, rows)
 	return nil
 }

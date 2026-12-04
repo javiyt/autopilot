@@ -235,6 +235,27 @@ func (a *App) notify(message string) {
 	}()
 }
 
+// notifyKeyboard is notify for messages that carry an inline keyboard (the
+// ALREADY_DONE decision, issue #104 follow-up): same scoping/logging/drain
+// semantics, but the delivery goes through the keyboard send seam so tests
+// capture the text without any HTTP.
+func (a *App) notifyKeyboard(message string, rows [][]InlineButton) {
+	msg := a.notifyMessage(message)
+	log.Println(msg)
+	if a.telegram == nil {
+		return
+	}
+	pendingNotifies.Add(1)
+	go func() {
+		defer pendingNotifies.Add(-1)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := sendTelegramKeyboard(a.telegram, ctx, msg, rows); err != nil {
+			log.Printf("Telegram notification failed: %s", a.telegram.Redact(err.Error()))
+		}
+	}()
+}
+
 // notifyMessage prefixes outgoing notifications with this runner's project
 // scope (issue #22, AC-6): alias, repository, active issue number and phase.
 // In legacy single-project mode (ctx.ID == "") the scope is empty and the

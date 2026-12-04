@@ -776,7 +776,7 @@ func (s *Supervisor) poll(ctx context.Context) {
 		pollCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var updates []telegramUpdate
 		err := s.telegram.request(pollCtx, "getUpdates", map[string]any{
-			"offset": offset, "timeout": 30, "allowed_updates": []string{"message"},
+			"offset": offset, "timeout": 30, "allowed_updates": []string{"message", "callback_query"},
 		}, &updates)
 		cancel()
 		if err != nil {
@@ -793,6 +793,15 @@ func (s *Supervisor) poll(ctx context.Context) {
 			}
 			if u.Message.Chat.ID == s.telegram.chatID && !u.Message.From.IsBot && strings.TrimSpace(u.Message.Text) != "" {
 				s.route(ctx, u.Message.From.UserID, u.Message.Text)
+			}
+			// Inline-keyboard callbacks (ALREADY_DONE decision buttons): route by
+			// the project id embedded in the button's callback_data (no free text
+			// to strip), then answer so the client spinner clears.
+			if u.CallbackQuery.ID != "" && u.CallbackQuery.From.UserID != 0 {
+				s.routeCallback(ctx, u.CallbackQuery.From.UserID, u.CallbackQuery.Data)
+				acCtx, acCancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = s.telegram.AnswerCallback(acCtx, u.CallbackQuery.ID)
+				acCancel()
 			}
 			if err := s.saveOffset(u.UpdateID + 1); err != nil {
 				log.Printf("Unable to persist Telegram offset: %v", err)
@@ -883,6 +892,49 @@ func (s *Supervisor) route(ctx context.Context, userID int64, text string) {
 		return
 	}
 	s.notify(fmt.Sprintf("Multiple projects running (%s). Address one by appending its id as the last word, e.g. /status %s.", strings.Join(ids, ", "), ids[0]))
+}
+
+// routeCallback dispatches one inline-keyboard callback (ALREADY_DONE decision
+// buttons). The button's callback_data is "<project id>|<action>" when the
+// registry has multiple runners (embedded by App.callbackData at render time)
+// or a bare action from a single-runner context. Like route, an unresolvable
+// target is never guessed — the operator gets guidance.
+func (s *Supervisor) routeCallback(ctx context.Context, userID int64, data string) {
+	// AC-3 parity with route: unauthorized users are answered once and never
+	// reach any action.
+	if s.cfg.AuthorizedUserID > 0 && userID != s.cfg.AuthorizedUserID {
+		s.notify("Access denied. Only authorized users can control this bot.")
+		return
+	}
+	projID, action := "", data
+	if i := strings.Index(data, "|"); i >= 0 {
+		projID, action = data[:i], data[i+1:]
+	}
+	s.mu.Lock()
+	runners := make([]*App, len(s.runners))
+	copy(runners, s.runners)
+	idx, ok := -1, false
+	if projID != "" {
+		if i, found := s.runnerIDs[projID]; found {
+			idx, ok = i, true
+		}
+	} else if len(runners) == 1 {
+		idx, ok = 0, true
+	}
+	s.mu.Unlock()
+	if len(runners) == 0 {
+		s.notify("No projects are running, so this button has nowhere to go. Send /projects to see the registry.")
+		return
+	}
+	if !ok {
+		s.notify(fmt.Sprintf("Cannot route this button to project %q. Send the equivalent command with the project id as the last word (e.g. /close). Projects: %s.", projID, strings.Join(idsOf(runners), ", ")))
+		return
+	}
+	if action == "" {
+		s.notify("Unknown button. Send /help for the command list.")
+		return
+	}
+	runners[idx].HandleTelegramCallback(ctx, userID, action)
 }
 
 // routeRegistryCommand handles registry-level commands (issues #22/#23) at
