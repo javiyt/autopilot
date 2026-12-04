@@ -146,7 +146,7 @@ func (sc *webResearchSidecar) handleResearch(w http.ResponseWriter, r *http.Requ
 	case "fetch":
 		if len(report.Docs) == 1 {
 			d := report.Docs[0]
-			sc.logf("web research sidecar: fetch ok url=%s status=%d size=%d truncated=%v class=none", d.FinalURL, d.StatusCode, d.Bytes, d.Truncated)
+			sc.logf("web research sidecar: fetch ok url=%s status=%d size=%d truncated=%v extracted=%d class=none", d.FinalURL, d.StatusCode, d.Bytes, d.Truncated, len(d.ExtractedText))
 		}
 	default:
 		sc.logf("web research sidecar: search ok query=%q results=%d failures=%d class=none", req.Query, len(report.Results), len(report.Failures))
