@@ -984,6 +984,26 @@ func TestSearXNGProvider(t *testing.T) {
 			t.Fatalf("credential must travel only as a Bearer header: %q", gotAuth)
 		}
 	})
+	// Issue #53, AC-1: a successful response with zero results is a success
+	// (empty hit list, no error), not a failure.
+	t.Run("empty-results", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"results":[]}`)
+		}))
+		defer srv.Close()
+		p, err := NewSearXNGProvider(srv.URL, "", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hits, err := p.Search(context.Background(), SearchQuery{Query: "q"})
+		if err != nil {
+			t.Fatalf("empty success must not error: %v", err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("empty success must return no hits: %+v", hits)
+		}
+	})
 	t.Run("auth-rejected", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "no", http.StatusForbidden)
@@ -992,6 +1012,19 @@ func TestSearXNGProvider(t *testing.T) {
 		p, _ := NewSearXNGProvider(srv.URL, "", time.Second)
 		if _, err := p.Search(context.Background(), SearchQuery{Query: "q"}); err == nil {
 			t.Fatal("403 must fail")
+		} else if failureClassOf(err) != FailureSearchAuth {
+			t.Fatalf("class must be search-auth: %v", err)
+		}
+	})
+	// Issue #53, AC-1: 401 classifies exactly like 403 (search-auth).
+	t.Run("unauthorized-401", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "no", http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+		p, _ := NewSearXNGProvider(srv.URL, "SEARX-KEY-1", time.Second)
+		if _, err := p.Search(context.Background(), SearchQuery{Query: "q"}); err == nil {
+			t.Fatal("401 must fail")
 		} else if failureClassOf(err) != FailureSearchAuth {
 			t.Fatalf("class must be search-auth: %v", err)
 		}
@@ -1021,6 +1054,30 @@ func TestSearXNGProvider(t *testing.T) {
 			t.Fatalf("class must be search-unavailable: %v", err)
 		}
 	})
+	// Issue #53, AC-1: a JSON content-type body that fails json.Unmarshal is
+	// search-unavailable with a bounded message — no body echo.
+	t.Run("malformed-json", func(t *testing.T) {
+		const sentinel = "MALFORMED-JSON-SENTINEL-0123456789"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"results": `+sentinel+`}`)
+		}))
+		defer srv.Close()
+		p, _ := NewSearXNGProvider(srv.URL, "", time.Second)
+		_, err := p.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil {
+			t.Fatal("malformed JSON must fail")
+		}
+		if failureClassOf(err) != FailureSearchUnavailable {
+			t.Fatalf("class must be search-unavailable: %v", err)
+		}
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("failure must not echo body content: %v", err)
+		}
+		if len(err.Error()) > 340 {
+			t.Fatalf("failure message must stay bounded: %d chars: %v", len(err.Error()), err)
+		}
+	})
 	t.Run("response-cap", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1046,6 +1103,35 @@ func TestSearXNGProvider(t *testing.T) {
 		}
 		if _, err := p.Search(context.Background(), SearchQuery{Query: "q"}); err == nil {
 			t.Fatal("slow backend must hit the timeout")
+		} else if failureClassOf(err) != FailureSearchTimeout {
+			t.Fatalf("class must be search-timeout: %v", err)
+		}
+	})
+	// Issue #53, AC-1: a context canceled while the request is in flight
+	// classifies as search-timeout. Channel-synced mid-flight cancellation
+	// (same pattern as TestSecureFetcherCancellation): the handler holds the
+	// request open until the client context is done — deterministic, no
+	// wall-clock dependency; the 10 s client timeout cannot win the race.
+	t.Run("context-canceled", func(t *testing.T) {
+		started := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			// Hold the request open until the client gives up.
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		p, err := NewSearXNGProvider(srv.URL, "", 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-started // cancel exactly once the request is in flight
+			cancel()
+		}()
+		if _, err := p.Search(ctx, SearchQuery{Query: "q"}); err == nil {
+			t.Fatal("canceled context must fail the search")
 		} else if failureClassOf(err) != FailureSearchTimeout {
 			t.Fatalf("class must be search-timeout: %v", err)
 		}
@@ -1111,6 +1197,29 @@ func TestResearchRouter(t *testing.T) {
 	}
 	if len(report.Results) != 8 {
 		t.Fatalf("results must clamp to maxResults=8: got %d", len(report.Results))
+	}
+	// Issue #53, AC-1: an empty successful response ends the chain — no
+	// error, no results, no failures, and no later provider is consulted.
+	router.budget = 2
+	neverCalled := 0
+	laterFail := fakeProvider{
+		name:  "later",
+		err:   newFailure(FailureSearchUnavailable, "must not be reached"),
+		calls: &neverCalled,
+	}
+	router.providers = []SearchProvider{fakeProvider{name: "empty-ok"}, laterFail}
+	report, err = router.Search(context.Background(), SearchQuery{Query: "q"})
+	if err != nil {
+		t.Fatalf("empty success must not error: %v", err)
+	}
+	if len(report.Results) != 0 {
+		t.Fatalf("empty success must carry no results: %+v", report)
+	}
+	if len(report.Failures) != 0 {
+		t.Fatalf("empty success must carry no failures: %+v", report)
+	}
+	if neverCalled != 0 {
+		t.Fatalf("empty success must end the chain: later provider called %d time(s)", neverCalled)
 	}
 	// Fetch path: bad scheme is blocked.
 	if _, err := router.Fetch(context.Background(), "ftp://example.com/x"); err == nil {
