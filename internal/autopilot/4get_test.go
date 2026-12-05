@@ -133,17 +133,24 @@ func Test4getProvider(t *testing.T) {
 	// Verified: captcha-protected instances answer missing/expired pass
 	// with HTTP 401 -> search-auth (terminal, never a fallback trigger).
 	t.Run("pass-missing-401", func(t *testing.T) {
+		const token = "4GET-PASS-401"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"status":"The \"pass\" token in your cookies is missing or has expired!!"}`)
 		}))
 		defer srv.Close()
-		p, _ := New4getProvider(srv.URL, "", time.Second)
-		if _, err := p.Search(context.Background(), SearchQuery{Query: "q"}); err == nil {
+		p, _ := New4getProvider(srv.URL, token, time.Second)
+		_, err := p.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil {
 			t.Fatal("401 must fail")
-		} else if failureClassOf(err) != FailureSearchAuth {
+		}
+		if failureClassOf(err) != FailureSearchAuth {
 			t.Fatalf("class must be search-auth: %v", err)
+		}
+		// token-not-in-error: the pass value must appear in no bounded message.
+		if strings.Contains(err.Error(), token) {
+			t.Fatalf("failure must not carry the token: %v", err)
 		}
 	})
 	t.Run("forbidden-403", func(t *testing.T) {
@@ -249,6 +256,18 @@ func Test4getProvider(t *testing.T) {
 		}
 		if len(err.Error()) > 340 {
 			t.Fatalf("failure message must stay bounded: %d chars: %v", len(err.Error()), err)
+		}
+	})
+	t.Run("empty-payload", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+		}))
+		defer srv.Close()
+		p, _ := New4getProvider(srv.URL, "", time.Second)
+		if _, err := p.Search(context.Background(), SearchQuery{Query: "q"}); err == nil {
+			t.Fatal("empty body must fail")
+		} else if failureClassOf(err) != FailureSearchUnavailable {
+			t.Fatalf("class must be search-unavailable: %v", err)
 		}
 	})
 	t.Run("response-cap", func(t *testing.T) {
@@ -357,6 +376,33 @@ func Test4getProvider(t *testing.T) {
 		}
 		if gotCookie != "" {
 			t.Fatalf("pass token must not cross hosts: %q", gotCookie)
+		}
+	})
+	// Redirect budget: more than webFetchDefaultMaxRedirects same-host
+	// hops is a bounded provider-error, never an unbounded loop.
+	t.Run("redirect-budget", func(t *testing.T) {
+		hops := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hops++
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		}))
+		defer srv.Close()
+		p, err := New4getProvider(srv.URL, "", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.Search(context.Background(), SearchQuery{Query: "q"})
+		if err == nil {
+			t.Fatal("redirect loop must fail")
+		}
+		if failureClassOf(err) != FailureProviderError {
+			t.Fatalf("class must be provider-error: %v", err)
+		}
+		if !strings.Contains(err.Error(), "redirect budget exhausted") {
+			t.Fatalf("failure must name the redirect budget: %v", err)
+		}
+		if hops > webFetchDefaultMaxRedirects {
+			t.Fatalf("redirects must stop at the budget: %d hops", hops)
 		}
 	})
 }
