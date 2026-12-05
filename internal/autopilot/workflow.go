@@ -77,12 +77,33 @@ func (a *App) prepareRepository(ctx context.Context) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	if strings.TrimSpace(before) != "" {
-		return "", "", errors.New("repository_setup refused a dirty checkout; preserve the user's work")
-	}
 	from, err := command(ctx, a.checkout, "git", "branch", "--show-current")
 	if err != nil {
 		return "", "", err
+	}
+	var preserved string
+	if strings.TrimSpace(before) != "" {
+		currentBranch := strings.TrimSpace(from)
+		// The per-issue worktree (worktrees/issue-N) is dedicated to this issue:
+		// a dirty tree sitting on the issue's own branch is the supervisor's own
+		// work from a run that stopped before publish (a crash, or a /begin reset
+		// that orphaned an in-flight stage which then finished writing), never
+		// user work. Committing it preserves the work so the next round can
+		// re-verify and republish it; refusing here would strand it in a
+		// checkout this stage can never proceed from. Any other branch still
+		// refuses: user work placed in the checkout is preserved untouched.
+		if issue := a.snapshot().Issue.Number; issue != 0 && currentBranch == branchFor(issue) {
+			if _, err = command(ctx, a.checkout, "git", "add", "--all"); err != nil {
+				return "", "", err
+			}
+			if _, err = command(ctx, a.checkout, "git", append(gitServiceIdentity, "commit", "-m",
+				fmt.Sprintf("Implement #%d: preserve work from an interrupted run", issue))...); err != nil {
+				return "", "", err
+			}
+			preserved = "committed interrupted work on " + currentBranch
+		} else {
+			return "", "", errors.New("repository_setup refused a dirty checkout; preserve the user's work")
+		}
 	}
 	if _, err = command(ctx, a.checkout, "git", "fetch", "origin", "--prune"); err != nil {
 		return "", "", err
@@ -127,8 +148,11 @@ func (a *App) prepareRepository(ctx context.Context) (string, string, error) {
 			retained = append(retained, candidate+" (unrelated)")
 		}
 	}
-	report := fmt.Sprintf("# Repository setup\n\nRepository: %s\nOrigin: %s\nOriginal branch: %s\nDefault branch: %s\nBase HEAD: %s\nInitial dirty state: none\nActions: git fetch origin --prune; git switch; git merge --ff-only\nSafe local merged orphan cleanup: %v\nRetained branches: %v\nCompleted: %s\n",
-		a.cfg.Repo, reportRemote, current, base, strings.TrimSpace(baseSHA), removed, retained, time.Now().UTC().Format(time.RFC3339))
+	if preserved == "" {
+		preserved = "none"
+	}
+	report := fmt.Sprintf("# Repository setup\n\nRepository: %s\nOrigin: %s\nOriginal branch: %s\nDefault branch: %s\nBase HEAD: %s\nPreserved interrupted work: %s\nActions: git fetch origin --prune; git switch; git merge --ff-only\nSafe local merged orphan cleanup: %v\nRetained branches: %v\nCompleted: %s\n",
+		a.cfg.Repo, reportRemote, current, base, strings.TrimSpace(baseSHA), preserved, removed, retained, time.Now().UTC().Format(time.RFC3339))
 	return base, report, nil
 }
 
