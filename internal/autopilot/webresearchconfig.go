@@ -23,18 +23,23 @@ import (
 // review, local_fix, ci_fix, repository_setup and local_verify are rejected).
 
 // WebResearchSearch holds the provider configuration for native research.
-// Phase 1 (MVP) supports the SearXNG backend only; 4get and camofox land in
-// phase 2 (#64, #65).
+// Phase 1 (MVP) supports the SearXNG backend; phase 2 (issue #58) adds the
+// 4get backend on the same single-backend slot (camofox lands later).
 type WebResearchSearch struct {
-	// Backend is the search backend name. Phase 1: "searxng".
+	// Backend is the search backend name. Phase 1: "searxng"; phase 2:
+	// "4get" (issue #58). One active backend at a time (single slot).
 	Backend string `yaml:"backend"`
 	// BackendURL is the absolute http(s) endpoint of the backend
-	// (e.g. http://127.0.0.1:8080 for a local SearXNG instance).
+	// (e.g. http://127.0.0.1:8080 for a local SearXNG instance,
+	// https://4get.ca for the public 4get instance).
 	BackendURL string `yaml:"backend_url"`
-	// APIKey is the credential for the backend, if any. It may reference an
-	// operator env var (${VAR}); the raw value is resolved during ReadConfig
-	// before expansion, mirroring web_search.api_key. A literal key is
-	// injected into the child process env only
+	// APIKey is the credential for the backend, if any. For SearXNG it is
+	// an optional API key (Authorization: Bearer); for 4get it is the
+	// optional "pass" token (Cookie: pass=<token>) required only on
+	// captcha-protected instances. It may reference an operator env var
+	// (${VAR}); the raw value is resolved during ReadConfig before
+	// expansion, mirroring web_search.api_key. A literal key is injected
+	// into the child process env only
 	// (PI_AUTOPILOT_WEBRESEARCH_KEY_<BACKEND>), never argv, disk, or logs.
 	APIKey string `yaml:"api_key"`
 	// rawAPIKey preserves the pre-expansion YAML value so webResearchEnv can
@@ -108,10 +113,13 @@ func validateWebResearch(cfg WebResearch) error {
 		}
 	}
 	if cfg.Search.Backend == "" {
-		return fmt.Errorf("web_research.search.backend: required when web_research.enabled: true (phase 1 supports \"searxng\")")
+		return fmt.Errorf("web_research.search.backend: required when web_research.enabled: true (supported: \"searxng\", \"4get\")")
 	}
-	if cfg.Search.Backend != "searxng" {
-		return fmt.Errorf("web_research.search.backend: unknown backend %q (phase 1 supports only \"searxng\")", cfg.Search.Backend)
+	// Two-value allowlist (phase 1: searxng; phase 2, issue #58: 4get).
+	// Anything else is rejected at load — no silent fallback to a default
+	// backend.
+	if cfg.Search.Backend != "searxng" && cfg.Search.Backend != "4get" {
+		return fmt.Errorf("web_research.search.backend: unknown backend %q (supported: \"searxng\", \"4get\")", cfg.Search.Backend)
 	}
 	if cfg.Search.BackendURL == "" {
 		return fmt.Errorf("web_research.search.backend_url: required for backend %q", cfg.Search.Backend)

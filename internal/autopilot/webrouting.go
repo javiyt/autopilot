@@ -37,9 +37,10 @@ type ResearchRouter struct {
 }
 
 // NewResearchRouter builds a router from the (validated) web_research
-// config. Phase 1 registers exactly one search provider (SearXNG) when a
-// backend is configured; the secure fetcher is always available. It fails
-// closed: a configured backend that cannot be built is an error, never a
+// config. The single active backend (validates to exactly one of
+// "searxng", "4get") registers exactly one search provider when
+// configured; the secure fetcher is always available. It fails closed:
+// a configured backend that cannot be built is an error, never a
 // silently provider-less router.
 func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 	maxResults := cfg.WebResearch.MaxResults
@@ -62,12 +63,24 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 	for _, c := range cfg.WebResearch.Fallback {
 		r.fallback[ResearchFailureClass(c)] = struct{}{}
 	}
-	if cfg.WebResearch.Enabled && cfg.WebResearch.Search.Backend == "searxng" {
-		p, err := NewSearXNGProvider(cfg.WebResearch.Search.BackendURL, cfg.WebResearch.Search.APIKey, cfg.WebResearchTimeout())
-		if err != nil {
-			return nil, fmt.Errorf("web research: %w", err)
+	if cfg.WebResearch.Enabled {
+		// One active backend per config (single slot); validateWebResearch
+		// guarantees the name is one of the allowed set, so an empty
+		// backend never reaches the switch.
+		switch cfg.WebResearch.Search.Backend {
+		case "searxng":
+			p, err := NewSearXNGProvider(cfg.WebResearch.Search.BackendURL, cfg.WebResearch.Search.APIKey, cfg.WebResearchTimeout())
+			if err != nil {
+				return nil, fmt.Errorf("web research: %w", err)
+			}
+			r.providers = append(r.providers, p)
+		case "4get": // issue #58: phase 2 backend
+			p, err := New4getProvider(cfg.WebResearch.Search.BackendURL, cfg.WebResearch.Search.APIKey, cfg.WebResearchTimeout())
+			if err != nil {
+				return nil, fmt.Errorf("web research: %w", err)
+			}
+			r.providers = append(r.providers, p)
 		}
-		r.providers = append(r.providers, p)
 	}
 	r.fetcher = newSecureFetcher(cfg.webResearchPolicy())
 	return r, nil
