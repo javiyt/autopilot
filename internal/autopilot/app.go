@@ -297,6 +297,16 @@ func (a *App) startManualIssue(ctx context.Context, repo, milestone string) erro
 	if !repoPattern.MatchString(repo) {
 		return fmt.Errorf("repo must be owner/repo")
 	}
+	// A stage in flight (Pi session) owns the current issue's state and
+	// worktree: resetting the target underneath it orphans the session — it
+	// keeps writing into the worktree for the duration of the run, its late
+	// handoff/transition lands in the replacement state, and the fresh run's
+	// repository_setup then finds a dirty checkout to refuse. The other
+	// state-mutating commands (/skip, /close, /reinvestigate, /ask) already
+	// wait on the same flag; /begin is the one reset that must.
+	if a.stageRunning.Load() {
+		return fmt.Errorf("/begin refused while a stage is running: the in-flight session would be orphaned mid-work. Wait for it to finish (it never exceeds its stage timeout), then send /begin again")
+	}
 	// If there's already an active issue, save backup and clear it
 	s := a.snapshot()
 	if s.Issue.Number != 0 {

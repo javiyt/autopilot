@@ -974,3 +974,43 @@ func TestFailUsesPreUpdateSnapshot(t *testing.T) {
 		t.Fatalf("attempts=%d lastError=%q, want 3 / boom", s.Attempts["investigate"], s.LastError)
 	}
 }
+
+// TestBeginRefusedWhileStageRunning: /begin must not reset the target state
+// while a stage (Pi session) is still running — the orphaned session would
+// keep writing into the worktree for the rest of its run, its late
+// handoff/transition would land in the replacement state, and the fresh run's
+// repository_setup would find a dirty checkout to refuse. The reset defers
+// until the session ends, when the guard passes.
+func TestBeginRefusedWhileStageRunning(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testConfig(dir)
+	a := &App{cfg: cfg, statePath: filepath.Join(dir, "state.json"), state: DefaultState(cfg)}
+	if err := a.update(func(s *State) {
+		s.Issue = Issue{Number: 7, Title: "in flight", URL: "https://github.com/owner/repo/issues/7"}
+		s.Phase = "implement"
+		s.RunID = "run-test"
+		s.MergePolicy = "manual"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Stage in flight: /begin must not touch state or write a backup.
+	a.stageRunning.Store(true)
+	a.HandleTelegram(context.Background(), 123456789, "/begin owner/repo")
+	s := a.snapshot()
+	if s.Issue.Number != 7 || s.Phase != "implement" || s.RunID != "run-test" {
+		t.Fatalf("/begin must not reset state while a stage is running: %+v", s)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "backup-issue-7.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("no backup may be written for a refused /begin")
+	}
+	// Session ends: /begin proceeds and resets with the state backup.
+	a.stageRunning.Store(false)
+	a.HandleTelegram(context.Background(), 123456789, "/begin owner/repo")
+	s = a.snapshot()
+	if s.Issue.Number != 0 || s.Phase != "triage" {
+		t.Fatalf("/begin must proceed after the stage ends: %+v", s)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "backup-issue-7.json")); err != nil {
+		t.Fatalf("backup of the replaced issue state is missing: %v", err)
+	}
+}

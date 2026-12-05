@@ -105,3 +105,83 @@ func TestDirContentUnbornEmbeddedRepo(t *testing.T) {
 		t.Fatalf("unborn HEAD must be recorded deterministically: %q", content)
 	}
 }
+
+// TestPrepareRepositoryDirtyTree distinguishes the supervisor's own
+// interrupted work (dirty tree on the issue's own branch in the dedicated
+// per-issue worktree: a crash or /begin reset orphaned a stage that finished
+// writing but never reached publish) from user work on any other branch.
+// The former is committed and preserved so the next round can re-verify and
+// republish it; the latter still refuses the stage untouched.
+func TestPrepareRepositoryDirtyTree(t *testing.T) {
+	newSetup := func(t *testing.T) (cfg Config, clone string) {
+		t.Helper()
+		dir := t.TempDir()
+		bare := filepath.Join(dir, "origin", "owner", "repo")
+		testGitRun(t, "", "init", "--bare", bare)
+		clone = filepath.Join(dir, "clone")
+		testGitRun(t, "", "clone", "--quiet", bare, clone)
+		testWriteFile(t, filepath.Join(clone, "main.txt"), "base")
+		testGitRun(t, clone, "add", "--all")
+		testGitRun(t, clone, "commit", "-q", "-m", "base")
+		testGitRun(t, clone, "push", "-q", "--set-upstream", "origin", "HEAD:main")
+		// gh stub: repository identity view only.
+		bin := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gh := "#!/bin/sh\nprintf '{\"nameWithOwner\":\"owner/repo\",\"defaultBranchRef\":{\"name\":\"main\"}}'\n"
+		if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		return testConfig(dir), clone
+	}
+	newApp := func(t *testing.T, cfg Config, checkout string, issue int) *App {
+		t.Helper()
+		a := &App{cfg: cfg, checkout: checkout, statePath: filepath.Join(t.TempDir(), "state.json")}
+		a.state = State{
+			Issue:       Issue{Number: issue},
+			Phase:       "repository_setup",
+			MergePolicy: "manual",
+			Attempts:    map[string]int{},
+			StageRuns:   map[string]int{},
+		}
+		return a
+	}
+
+	// Dirty work on the issue's own branch: committed, preserved, setup proceeds.
+	cfg, clone := newSetup(t)
+	testGitRun(t, clone, "switch", "-q", "-c", branchFor(7))
+	testWriteFile(t, filepath.Join(clone, "work.txt"), "interrupted work")
+	a := newApp(t, cfg, clone, 7)
+	base, report, err := a.prepareRepository(context.Background())
+	if err != nil {
+		t.Fatalf("interrupted issue work must not block setup: %v", err)
+	}
+	if base != "main" {
+		t.Fatalf("base = %q, want main", base)
+	}
+	if !strings.Contains(report, "Preserved interrupted work: committed interrupted work on "+branchFor(7)) {
+		t.Fatalf("report must record the preservation: %s", report)
+	}
+	out, err := exec.Command("git", "-C", clone, "show", branchFor(7)+":work.txt").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "interrupted work" {
+		t.Fatalf("work must be committed on the issue branch: %q (%v)", out, err)
+	}
+	status, _ := exec.Command("git", "-C", clone, "status", "--porcelain").CombinedOutput()
+	if strings.TrimSpace(string(status)) != "" {
+		t.Fatalf("worktree must be clean after preservation: %q", status)
+	}
+
+	// Dirty work on a foreign branch (main): still refused, file untouched.
+	cfg2, clone2 := newSetup(t)
+	testWriteFile(t, filepath.Join(clone2, "user.txt"), "user work")
+	a2 := newApp(t, cfg2, clone2, 8)
+	if _, _, err := a2.prepareRepository(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "refused a dirty checkout") {
+		t.Fatalf("foreign-branch dirty tree must still refuse: %v", err)
+	}
+	if data, readErr := os.ReadFile(filepath.Join(clone2, "user.txt")); readErr != nil || string(data) != "user work" {
+		t.Fatalf("user work must be preserved untouched: %q (%v)", data, readErr)
+	}
+}
