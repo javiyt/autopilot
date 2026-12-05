@@ -317,17 +317,31 @@ models:
 # extra inference.
 #
 # When enabled:
-#   - `search.backend` is `searxng` in Phase 1 (4get/camofox are Phase 2).
-#   - `search.backend_url` is the SearXNG instance (http/https only). The
-#     instance must serve the JSON API: enable `json` in its settings.yml
-#     `formats` list so `GET <backend_url>/search?format=json` returns
-#     application/json. An HTML-only instance fails closed as
-#     `search-unavailable` — HTML is never executed or parsed.
+#   - `search.backend` is `searxng` (Phase 1) or `4get` (Phase 2, issue
+#     #58) — one active backend at a time (single slot; cross-backend
+#     fallback is a separate roadmap item, #64/#65).
+#   - `search.backend_url` is the backend instance (http/https only).
+#     For `searxng`: a SearXNG instance serving the JSON format — enable
+#     `json` in its settings.yml `formats` list so
+#     `GET <backend_url>/search?format=json` returns application/json.
+#     For `4get`: a 4get instance serving the JSON API —
+#     `GET <backend_url>/api/v1/web?s=...` returns application/json with
+#     a `status: "ok"` envelope (public instance: https://4get.ca).
+#     An HTML-only instance fails closed as `search-unavailable` — HTML
+#     is never executed or parsed.
+#   - `search.api_key` is the backend credential, if any. For `searxng`
+#     it is sent as `Authorization: Bearer <key>`; for `4get` it is the
+#     optional "pass" token sent as `Cookie: pass=<token>` — required
+#     only on captcha-protected instances (a missing/expired pass is the
+#     instance's HTTP 401 answer, classified `search-auth`; HTTP 429 is
+#     the rate-limit answer, classified `search-unavailable`).
 #   - `search.backend_url` is operator-declared config (validated at load,
 #     the model can never change it), so it is outside the fetch-path SSRF
 #     gate; plain-http private/LAN backends are an explicit operator choice.
 #     For any instance reachable beyond your LAN, set `search.api_key` —
-#     an unauthenticated `format=json` endpoint leaks search queries.
+#     an unauthenticated search API endpoint leaks search queries (on
+#     4get instances it is also the "pass" token that removes the captcha
+#     requirement).
 #   - `allowed_roles` may only name read-only roles (investigate, plan,
 #     verify, triage, chat); write-capable roles are rejected at config load.
 #   - Allowed roles get the generated entry via one explicit -e plus the
@@ -374,9 +388,13 @@ models:
 #   enabled: false
 #   allowed_roles: [investigate, plan]
 #   search:
-#     backend: searxng
-#     backend_url: http://searxng:8080
+#     backend: searxng                  # or: 4get (issue #58)
+#     backend_url: http://searxng:8080  # or: https://4get.ca (public 4get)
 #     api_key: "${SEARXNG_API_KEY}"   # env reference (preferred) or literal (child env only)
+#     # 4get alternative (Phase 2, issue #58):
+#     #   backend: 4get
+#     #   backend_url: https://4get.ca
+#     #   api_key: "${4GET_API_KEY}"  # optional "pass" token (captcha-protected instances)
 #   max_results: 8          # 1..50, default 8
 #   fetch_max_bytes: 1048576  # 1024..10485760, default 1 MiB
 #   per_task_provider_budget: 5  # 1..100 provider calls per task, default 5
