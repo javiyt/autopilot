@@ -27,6 +27,10 @@ type ResearchRouter struct {
 	fetcher    Fetcher
 	maxResults int
 	budget     int
+	// camofox holds the camofox backend provider (issue #59) when the
+	// active backend is camofox: its NewFetcher replaces the plain-GET
+	// secure fetcher for the fetch path.
+	camofox *CamofoxProvider
 	// fallback holds the failure classes for which the chain proceeds to
 	// the next provider (issue #54, explicit fallback policy). Built once
 	// in NewResearchRouter from web_research.fallback (validated at config
@@ -38,10 +42,13 @@ type ResearchRouter struct {
 
 // NewResearchRouter builds a router from the (validated) web_research
 // config. The single active backend (validates to exactly one of
-// "searxng", "4get") registers exactly one search provider when
-// configured; the secure fetcher is always available. It fails closed:
-// a configured backend that cannot be built is an error, never a
-// silently provider-less router.
+// "searxng", "4get", "camofox") registers exactly one search provider
+// when configured; the secure fetcher is always available, EXCEPT for
+// the camofox backend (issue #59), whose fetch path is the provider's own
+// browser-orchestrating fetcher (session-isolated tabs, bounded text
+// snapshots, tab close on every path). It fails closed: a configured
+// backend that cannot be built is an error, never a silently
+// provider-less router.
 func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 	maxResults := cfg.WebResearch.MaxResults
 	if maxResults <= 0 {
@@ -80,9 +87,24 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 				return nil, fmt.Errorf("web research: %w", err)
 			}
 			r.providers = append(r.providers, p)
+		case "camofox": // issue #59: phase 2 backend (authenticated search + browser fetch)
+			p, err := NewCamofoxProvider(cfg.WebResearch.Search.BackendURL, cfg.WebResearch.Search.APIKey, cfg.WebResearchTimeout())
+			if err != nil {
+				return nil, fmt.Errorf("web research: %w", err)
+			}
+			r.providers = append(r.providers, p)
+			r.camofox = p
 		}
 	}
-	r.fetcher = newSecureFetcher(cfg.webResearchPolicy())
+	// issue #59: the camofox backend fetches through its own
+	// browser-orchestrating fetcher (the secure plain-GET fetcher cannot
+	// drive the tab lifecycle the issue requires); every other backend
+	// keeps the secure fetcher unchanged.
+	if r.camofox != nil {
+		r.fetcher = r.camofox.NewFetcher(cfg.webResearchPolicy().MaxBytes)
+	} else {
+		r.fetcher = newSecureFetcher(cfg.webResearchPolicy())
+	}
 	return r, nil
 }
 
