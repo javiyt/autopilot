@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -71,6 +72,42 @@ func archBlockedResult(hostArch, want string) checkResult {
 // (not "any") and does not match the host architecture.
 func shouldBlockArch(want string) bool {
 	return !platformAllows(runtime.GOARCH, want)
+}
+
+// raceDetectorAvailable reports whether `go test -race` can run on this host:
+// the race detector requires CGO, which requires a C toolchain (the slim
+// runtime container ships none, so CGO defaults to disabled). The probe asks
+// the go toolchain for its CGO default and falls back to a compiler-presence
+// check; the result is cached because host tooling does not change mid-run.
+// A missing go toolchain answers false only for the -race question — Go checks
+// still run (and still fail visibly) when go itself is absent.
+var (
+	raceDetectorAvailableOnce sync.Once
+	raceDetectorAvailableVal   bool
+)
+
+// raceDetectorAvailable returns the cached host probe described above.
+func raceDetectorAvailable() bool {
+	raceDetectorAvailableOnce.Do(func() {
+		if _, err := exec.LookPath("go"); err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, "go", "env", "CGO_ENABLED").Output(); err == nil &&
+			strings.TrimSpace(string(out)) == "1" {
+			raceDetectorAvailableVal = true
+			return
+		}
+		if _, err := exec.LookPath("gcc"); err == nil {
+			raceDetectorAvailableVal = true
+			return
+		}
+		if _, err := exec.LookPath("cc"); err == nil {
+			raceDetectorAvailableVal = true
+		}
+	})
+	return raceDetectorAvailableVal
 }
 
 // runCheck executes one check under a bounded timeout and returns the full

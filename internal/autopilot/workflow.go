@@ -209,7 +209,10 @@ func (a *App) collectInvestigation(ctx context.Context, issue Issue) (string, er
 	// (issue #8), so a resolved check that fails before implementation is a
 	// baseline blocker at local_verify, not a fresh rework.
 	resolvedBaseline, _ := resolveDeterministicChecks(a.checkout)
-	baselineChecks := mergeChecks(a.cfg.CheckCommands, resolvedBaseline)
+	// The baseline must strip -race identically to local_verify (mergeChecks
+	// does), or its recorded command strings stop matching the executed ones
+	// on hosts without a C toolchain.
+	baselineChecks := mergeChecks(a.cfg.CheckCommands, resolvedBaseline, raceDetectorAvailable())
 	baseline := make([]BaselineCheck, 0, len(baselineChecks))
 	secrets := collectCheckSecrets(a.cfg, telegramTokenOf(a))
 	var baselineReport strings.Builder

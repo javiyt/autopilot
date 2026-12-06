@@ -283,10 +283,80 @@ func TestParsePlanChecks(t *testing.T) {
 }
 
 func TestMergeChecks(t *testing.T) {
-	got := mergeChecks([]string{"make check", "go test ./..."}, []string{"go test ./...", "make lint"})
+	got := mergeChecks([]string{"make check", "go test ./..."}, []string{"go test ./...", "make lint"}, true)
 	want := []string{"make check", "go test ./...", "make lint"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestStripRaceFlag(t *testing.T) {
+	// raceOK: byte-for-byte passthrough.
+	in := []string{"go test -race ./...", "make check"}
+	if got := stripRaceFlag(in, true); !reflect.DeepEqual(got, in) {
+		t.Fatalf("raceOK passthrough = %v, want unchanged %v", got, in)
+	}
+	// No race detector: -race dropped from go test commands (any position),
+	// other flags kept; non-go-test commands untouched.
+	got := stripRaceFlag([]string{
+		"go test -race ./...",
+		"go test -race -coverpkg=./internal/... -coverprofile=coverage.out ./...",
+		"go test ./pkg/ -count=1",
+		"go build ./...",
+		"make check",
+	}, false)
+	want := []string{
+		"go test ./...",
+		"go test -coverpkg=./internal/... -coverprofile=coverage.out ./...",
+		"go test ./pkg/ -count=1",
+		"go build ./...",
+		"make check",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("stripped = %v, want %v", got, want)
+	}
+}
+
+func TestSelectVerifyChecksRaceStripped(t *testing.T) {
+	// Deterministic path without a race detector: the resolved -race triad
+	// member is stripped and dedupes against a plain configured go test.
+	checks, sources, excluded := selectVerifyChecks(
+		[]string{"go test ./..."},
+		[]string{"go build ./...", "go vet ./...", "go test -race ./..."},
+		[]string{"go test -race -coverpkg=./internal/... ./..."},
+		nil,
+		false,
+		false,
+	)
+	want := []string{"go test ./...", "go build ./...", "go vet ./...", "go test -coverpkg=./internal/... ./..."}
+	wantSources := []string{"config", "resolved", "resolved", "plan"}
+	if len(checks) != len(want) || excluded != nil {
+		t.Fatalf("stripped path = checks %v sources %v excluded %v, want %v", checks, sources, excluded, want)
+	}
+	for i := range want {
+		if checks[i] != want[i] || sources[i] != wantSources[i] {
+			t.Fatalf("command %d = %q source %q, want %q source %q", i, checks[i], sources[i], want[i], wantSources[i])
+		}
+	}
+	// Model path without a race detector: the model's -race command is
+	// stripped too, and a configured -race variant of the same command is
+	// not double-executed.
+	checks, _, excluded = selectVerifyChecks(
+		[]string{"go test -race ./..."},
+		nil,
+		nil,
+		[]string{"go test -race ./...", "go vet ./..."},
+		true,
+		false,
+	)
+	want = []string{"go test ./...", "go vet ./..."}
+	if len(checks) != len(want) || excluded != nil {
+		t.Fatalf("model stripped path = checks %v excluded %v, want %v", checks, excluded, want)
+	}
+	for i := range want {
+		if checks[i] != want[i] {
+			t.Fatalf("command %d = %q, want %q", i, checks[i], want[i])
+		}
 	}
 }
 
