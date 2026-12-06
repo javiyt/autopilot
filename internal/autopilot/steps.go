@@ -38,8 +38,38 @@ func parsePlanChecks(planText string) []string {
 	return checks
 }
 
+// stripRaceFlag removes the Go race-detector flag from `go test` commands when
+// the host cannot run it: -race requires CGO (a C toolchain), which the slim
+// runtime container does not ship, so an unstripped -race check is a
+// permanent, non-fixable blocker on that host. The remote CI remains the
+// authoritative -race gate. With raceOK true the list is returned unchanged.
+// Stripping happens before selection/dedup so a stripped command dedupes
+// against an already-plain duplicate.
+func stripRaceFlag(cmds []string, raceOK bool) []string {
+	if raceOK {
+		return cmds
+	}
+	var out []string
+	for _, cmd := range cmds {
+		if !strings.HasPrefix(cmd, "go test ") && !strings.HasPrefix(cmd, "go test\t") {
+			out = append(out, cmd)
+			continue
+		}
+		tokens := strings.Fields(cmd)
+		kept := []string{tokens[0], tokens[1]} // "go", "test"
+		for _, tok := range tokens[2:] {
+			if tok != "-race" {
+				kept = append(kept, tok)
+			}
+		}
+		out = append(out, strings.Join(kept, " "))
+	}
+	return out
+}
+
 // selectVerifyChecks decides which commands local_verify executes and the
-// source tag of each. Precedence and stable order are:
+// source tag of each. When raceOK is false, the -race flag is stripped from
+// go test commands in every source before selection (see stripRaceFlag). Precedence and stable order are:
 //
 //	configured -> resolved -> plan -> model
 //
@@ -70,7 +100,11 @@ func parsePlanChecks(planText string) []string {
 //
 // Every returned check has a source tag: "config", "resolved", "plan" or
 // "verify" (model).
-func selectVerifyChecks(configured, resolved, plan, derived []string, modelOK bool) (checks, sources, excluded []string) {
+func selectVerifyChecks(configured, resolved, plan, derived []string, modelOK, raceOK bool) (checks, sources, excluded []string) {
+	configured = stripRaceFlag(configured, raceOK)
+	resolved = stripRaceFlag(resolved, raceOK)
+	plan = stripRaceFlag(plan, raceOK)
+	derived = stripRaceFlag(derived, raceOK)
 	plan = filterToAllowedRoots(plan, verifyCmdRoots)
 	if modelOK {
 		// Model path: the model list is authoritative.
@@ -137,8 +171,13 @@ func selectVerifyChecks(configured, resolved, plan, derived []string, modelOK bo
 // the configured checks first and dropping exact duplicates. Plan checks are
 // filtered to the canonical-allowlist roots: a plan derived from injected
 // issue content must not run an untrusted command just because the model is
-// unavailable. (Used by the implement-stage self-check and the baseline set.)
-func mergeChecks(configured, plan []string) []string {
+// unavailable. When raceOK is false, the -race flag is stripped from go test
+// commands in both lists (see stripRaceFlag). (Used by the implement-stage
+// self-check and the baseline set — the baseline must strip identically to
+// local_verify or its failure records stop matching the executed commands.)
+func mergeChecks(configured, plan []string, raceOK bool) []string {
+	configured = stripRaceFlag(configured, raceOK)
+	plan = stripRaceFlag(plan, raceOK)
 	plan = filterToAllowedRoots(plan, verifyCmdRoots)
 	seen := map[string]bool{}
 	var checks []string
@@ -473,10 +512,13 @@ func (a *App) step(ctx context.Context, s State) error {
 				planChecks = []string{}
 			}
 		}
-		selfChecks := mergeChecks(a.cfg.CheckCommands, planChecks)
+		selfChecks := mergeChecks(a.cfg.CheckCommands, planChecks, raceDetectorAvailable())
 		checkList := "(empty list: derive the repository's canonical local checks from its CI definitions)"
 		if len(selfChecks) > 0 {
 			checkList = strings.Join(selfChecks, "\n")
+		}
+		if !raceDetectorAvailable() {
+			checkList += "\nNOTE: this host cannot run the Go race detector (no C toolchain for CGO); the -race flag was removed from the commands above — do not attempt to run -race checks here, the remote CI is the authoritative -race gate."
 		}
 		prompt := "Implement exactly this issue and its saved plan in the current issue branch. Read context.md, plan.md and any local-checks.md, review.md and ci.md rework evidence. Add targeted regression tests. Preserve unrelated work and do not run git commit/push or mutate GitHub: Go owns those tasks. Before finishing, run each of the local verification commands below from the repository root and fix every failure until they all pass, because a failing check here costs a fresh implementation session. If the list is empty, derive the repository's canonical local checks from its CI definitions and run them. If a listed command cannot run because the repository does not define its entrypoint (for example a make target while no Makefile exists), do not create files or workarounds to satisfy it; run the repository's CI-equivalent checks instead and record the skipped command in your final report, because the verification phase owns the final check list. If verified evidence invalidates the plan, say 'REPLAN_REQUIRED' on the first line and explain precisely. Otherwise finish with a final message describing the files changed, the acceptance criteria covered and the tests added: the supervisor stores your final message as the implementation.md artifact, so never write report or evidence files into the repository checkout — only change the source this issue requires.\nLocal verification commands:\n" + checkList + "\nIssue: " + issue.URL + "\nPlan: " + a.artifact(issue.Number, "plan.md") + "\nCurrent git status:\n" + truncate(status, 4000)
 		implementation, err := a.runStage(ctx, s, "implement", prompt, false)
@@ -534,7 +576,8 @@ func (a *App) step(ctx context.Context, s State) error {
 				derivedChecks, derivedIsModel = llm, true
 			}
 		}
-		checks, checkSources, excluded := selectVerifyChecks(a.cfg.CheckCommands, resolvedChecks, planChecks, derivedChecks, derivedIsModel)
+		raceOK := raceDetectorAvailable()
+		checks, checkSources, excluded := selectVerifyChecks(a.cfg.CheckCommands, resolvedChecks, planChecks, derivedChecks, derivedIsModel, raceOK)
 		if len(checks) == 0 {
 			// No configured, resolved, plan- or model-derived list: a vacuous
 			// pass would fake success, so the phase blocks.
@@ -637,6 +680,13 @@ func (a *App) step(ctx context.Context, s State) error {
 			for _, cmd := range excluded {
 				fmt.Fprintf(&report, "- `%s`\n", cmd)
 			}
+		}
+		if !raceOK {
+			// Evidence for the deterministic downgrade: the host lacks a C
+			// toolchain for CGO, so -race was stripped; the remote CI remains
+			// the authoritative -race gate.
+			log.Printf("local_verify: host cannot run the Go race detector (CGO unavailable); -race stripped from check commands")
+			fmt.Fprintf(&report, "\nNote: this host cannot run the Go race detector (no C toolchain for CGO); `-race` was stripped from check commands — the remote CI remains the authoritative -race gate.\n")
 		}
 		fingerprint, err := a.diffFingerprint(ctx)
 		if err != nil {
