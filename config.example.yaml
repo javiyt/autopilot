@@ -388,13 +388,28 @@ models:
 #   enabled: false
 #   allowed_roles: [investigate, plan]
 #   search:
-#     backend: searxng                  # or: 4get (issue #58)
+#     backend: searxng                  # or: 4get (issue #58) | camofox (issue #59)
 #     backend_url: http://searxng:8080  # or: https://4get.ca (public 4get)
+#     #       or: http://camofox:9377 (camofox-browser control endpoint)
 #     api_key: "${SEARXNG_API_KEY}"   # env reference (preferred) or literal (child env only)
 #     # 4get alternative (Phase 2, issue #58):
 #     #   backend: 4get
 #     #   backend_url: https://4get.ca
 #     #   api_key: "${4GET_API_KEY}"  # optional "pass" token (captcha-protected instances)
+#     # camofox alternative (Phase 2, issue #59): a camofox-browser
+#     # anti-detection browser server (https://github.com/jo-inc/camofox-browser).
+#     # Authenticated search AND browser-orchestrated fetch (session-isolated
+#     # tabs per project/stage, bounded text snapshots, tab close on every
+#     # path). The CAMOFOX_ACCESS_KEY travels ONLY as `Authorization: Bearer`
+#     # on the control endpoint — never argv, disk, logs or error messages —
+#     # and is stripped on cross-host redirects. A missing/rejected key
+#     # answers HTTP 403, classified search-auth (terminal, never a fallback
+#     # trigger).
+#     #   backend: camofox
+#     #   backend_url: http://camofox:9377   # camofox-browser control endpoint
+#     #   api_key: "${CAMOFOX_ACCESS_KEY}"   # required when the server sets
+#     #                                       # CAMOFOX_ACCESS_KEY; child env
+#     #                                       # PI_AUTOPILOT_WEBRESEARCH_KEY_CAMOFOX
 #   max_results: 8          # 1..50, default 8
 #   fetch_max_bytes: 1048576  # 1024..10485760, default 1 MiB
 #   per_task_provider_budget: 5  # 1..100 provider calls per task, default 5

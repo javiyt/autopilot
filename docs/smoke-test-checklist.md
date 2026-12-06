@@ -223,7 +223,34 @@ To verify the error paths work as documented:
 2. Expected: the stage blocks with a message naming the limit.
 3. `/retry` — resets the counter and retries in a fresh Pi session.
 
-## 15. Multi-project smoke (issue #25) — Raspberry controller + Mac Studio oMLX
+## 15. camofox backend smoke (issue #59)
+
+Verify the authenticated camofox search + browser-fetch path against a
+version-pinned camofox-browser container (contract pinned to the upstream
+`v1.19.0` tag, OpenAPI document `camofox-browser 1.19.0`). Full runbook:
+[docs/camofox-smoke-test.md](camofox-smoke-test.md).
+
+- [ ] Pinned container is up: built from tag `v1.19.0`, loopback-bound
+  (`127.0.0.1:9377`), access-key gate ENABLED — `GET /tabs` without a
+  bearer answers 403; `GET /health` is exempt.
+- [ ] `search.backend: camofox`, `api_key: "${CAMOFOX_ACCESS_KEY}"` (env
+  reference); `http_exceptions: ["127.0.0.1:9377"]`; doctor exits 0 and
+  reports the key source without ever printing the key value.
+- [ ] `./pi-autopilot research search <q>`: bounded report, `provider:
+  "camofox"`, absolute http(s) URLs only, clamped to `max_results`; one tab
+  opened and closed per call.
+- [ ] `./pi-autopilot research fetch <url>`: `text/plain` bounded snapshot,
+  `status_code: 200`, `fetch_max_bytes` respected; 400+ targets fail closed
+  without snapshotting the error page.
+- [ ] Tab closed after a mid-flight `Ctrl-C` (cancellation path); distinct
+  browser sessions (`userId`) for concurrent projects.
+- [ ] Wrong/absent key → bounded `search-auth` (server 403), terminal,
+  never a fallback; key value appears nowhere in errors, logs, `state.json`
+  or artifacts.
+- [ ] Teardown (`podman rm -f camofox-smoke`) + `enabled: false` reverts to
+  the pre-#59 byte-identity.
+
+## 16. Multi-project smoke (issue #25) — Raspberry controller + Mac Studio oMLX
 
 Run this on the documented deployment topology (controller: Raspberry Pi
 linux/arm64; inference: Mac Studio remote oMLX; optional coordinated second
@@ -283,7 +310,7 @@ server). Full topology and safe pilot config: `docs/multi-project-deploy.md`.
 - [ ] Without coordination, a second host uses a distinct bot token and its own
   projects — never the same token.
 
-## 16. Checklist summary
+## 17. Checklist summary
 
 | # | Check | Pass |
 |---|---|---|
