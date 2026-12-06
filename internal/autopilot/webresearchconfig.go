@@ -56,6 +56,28 @@ type WebResearchSearch struct {
 	rawAPIKey string
 }
 
+// WebResearchCircuitBreaker holds the per-provider circuit breaker policy
+// (issue #60): consecutive transient failures trip the breaker to open
+// (fail-fast, no provider call), and after cooldown the breaker admits at
+// most half_open_max concurrent half-open probes before re-opening on a
+// probe failure or closing on a probe success. All-zero takes the
+// documented defaults (only meaningful when the guard is enabled — see
+// WebResearch reliability fields).
+type WebResearchCircuitBreaker struct {
+	// FailureThreshold trips the breaker after this many consecutive
+	// transient failures (0 -> default 5; 1..100). Terminal outcomes
+	// (search-auth, *_canceled, 404, ...) never count toward the
+	// threshold and never reset it.
+	FailureThreshold int `yaml:"failure_threshold"`
+	// CooldownSeconds is the open duration before a half-open probe is
+	// admitted (0 -> default 30; 1..600).
+	CooldownSeconds int `yaml:"cooldown_seconds"`
+	// HalfOpenMax bounds concurrent half-open probes (0 -> default 1;
+	// 1..64, and <= concurrency_limit when both are set). Probes beyond
+	// the cap fail fast without a provider call.
+	HalfOpenMax int `yaml:"half_open_max"`
+}
+
 // WebResearch is the native web research feature (issue #49). The zero value
 // (Enabled=false) keeps sessions byte-identical to pre-#49 behavior (AC-1).
 type WebResearch struct {
@@ -90,6 +112,41 @@ type WebResearch struct {
 	// HTTPExceptions lists hosts explicitly allowed over plain http
 	// (bare host or host:port). Every other fetched URL must be https.
 	HTTPExceptions []string `yaml:"http_exceptions"`
+
+	// --- Reliability (issue #60): bounded retries, per-provider rate
+	// limits and per-provider circuit breakers for web research
+	// providers. All-zero (the default) DISABLES the guard: behavior is
+	// byte-identical to pre-#60 (no retries, no rate limiting, no breaker,
+	// no state file). Setting ANY reliability field activates the guard;
+	// zero sub-fields then take the documented defaults (see
+	// resolveWebResearchReliability). rate_limit_rps is individually
+	// opt-in: 0 disables rate limiting even inside an active guard.
+	// Reliability state persists to <state_dir>/webresearch/providers.json
+	// (content-free: breaker/rate counters + timestamps only).
+
+	// MaxAttempts caps provider calls per guarded action (search or fetch)
+	// (0 -> default 3; 1..10). Retries apply to TRANSIENT classes only
+	// (search-timeout, search-unavailable, fetch-timeout, provider-error,
+	// fetch-status 429); search-auth and the *_canceled classes are
+	// terminal and are never retried.
+	MaxAttempts int `yaml:"max_attempts"`
+	// RetryBackoffMS is the exponential backoff base in milliseconds
+	// (0 -> default 500; 1..60000).
+	RetryBackoffMS int `yaml:"retry_backoff_ms"`
+	// RetryMaxBackoffMS caps the backoff in milliseconds (0 -> default
+	// 15000; 1..60000; >= retry_backoff_ms when both are set).
+	RetryMaxBackoffMS int `yaml:"retry_max_backoff_ms"`
+	// RetryAfterMaxSeconds bounds a server Retry-After hint in seconds
+	// (0 -> default 30; 0..300).
+	RetryAfterMaxSeconds int `yaml:"retry_after_max_seconds"`
+	// ConcurrencyLimit caps in-flight calls per provider (0 -> default 8;
+	// 1..64), half-open probes included.
+	ConcurrencyLimit int `yaml:"concurrency_limit"`
+	// RateLimitRPS is the per-provider token-bucket rate in requests per
+	// second (0 = disabled; 1..10000).
+	RateLimitRPS int `yaml:"rate_limit_rps"`
+	// CircuitBreaker is the per-provider breaker policy.
+	CircuitBreaker WebResearchCircuitBreaker `yaml:"circuit_breaker"`
 }
 
 const (
@@ -103,6 +160,27 @@ const (
 	webResearchDefaultTimeout        = 120 // seconds; matches defaultWebSearchTimeout
 	webResearchTimeoutMin            = 5
 	webResearchTimeoutMax            = 600
+)
+
+// Reliability defaults (issue #60) — applied when the guard is enabled and
+// a sub-field is left zero. Documented in the WebResearch field comments.
+const (
+	webResearchDefaultMaxAttempts     = 3
+	webResearchMaxAttemptsLimit       = 10
+	webResearchDefaultRetryBackoffMS  = 500
+	webResearchRetryBackoffMSLimit    = 60000
+	webResearchDefaultRetryMaxBackoff = 15000 // ms
+	webResearchDefaultRetryAfterMax   = 30    // seconds
+	webResearchRetryAfterMaxLimit     = 300   // seconds
+	webResearchDefaultConcurrency     = 8
+	webResearchConcurrencyLimitCap    = 64
+	webResearchRateLimitRPSLimit      = 10000
+	webResearchDefaultCBThreshold     = 5
+	webResearchCBThresholdLimit       = 100
+	webResearchDefaultCBCooldown      = 30 // seconds
+	webResearchCBCooldownLimit        = 600
+	webResearchDefaultCBHalfOpenMax   = 1
+	webResearchCBHalfOpenMaxLimit     = 64
 )
 
 // validateWebResearch enforces the web_research contract. Disabled configs
@@ -157,6 +235,42 @@ func validateWebResearch(cfg WebResearch) error {
 			return fmt.Errorf("web_research.http_exceptions: %q must be a bare host or host:port without scheme or path", exc)
 		}
 	}
+	// Reliability bounds (issue #60): rejected at load like every other
+	// web_research field (fail closed, never a silent no-op policy).
+	if cfg.MaxAttempts != 0 && (cfg.MaxAttempts < 1 || cfg.MaxAttempts > webResearchMaxAttemptsLimit) {
+		return fmt.Errorf("web_research.max_attempts: must be between 0 (default) and %d", webResearchMaxAttemptsLimit)
+	}
+	if cfg.RetryBackoffMS != 0 && (cfg.RetryBackoffMS < 1 || cfg.RetryBackoffMS > webResearchRetryBackoffMSLimit) {
+		return fmt.Errorf("web_research.retry_backoff_ms: must be between 1 and %d (0 takes the default)", webResearchRetryBackoffMSLimit)
+	}
+	if cfg.RetryMaxBackoffMS != 0 && (cfg.RetryMaxBackoffMS < 1 || cfg.RetryMaxBackoffMS > webResearchRetryBackoffMSLimit) {
+		return fmt.Errorf("web_research.retry_max_backoff_ms: must be between 1 and %d (0 takes the default)", webResearchRetryBackoffMSLimit)
+	}
+	if cfg.RetryBackoffMS > 0 && cfg.RetryMaxBackoffMS > 0 && cfg.RetryMaxBackoffMS < cfg.RetryBackoffMS {
+		return fmt.Errorf("web_research.retry_max_backoff_ms: must be >= retry_backoff_ms")
+	}
+	if cfg.RetryAfterMaxSeconds < 0 || cfg.RetryAfterMaxSeconds > webResearchRetryAfterMaxLimit {
+		return fmt.Errorf("web_research.retry_after_max_seconds: must be between 0 and %d", webResearchRetryAfterMaxLimit)
+	}
+	if cfg.ConcurrencyLimit != 0 && (cfg.ConcurrencyLimit < 1 || cfg.ConcurrencyLimit > webResearchConcurrencyLimitCap) {
+		return fmt.Errorf("web_research.concurrency_limit: must be between 1 and %d (0 takes the default)", webResearchConcurrencyLimitCap)
+	}
+	if cfg.RateLimitRPS != 0 && (cfg.RateLimitRPS < 1 || cfg.RateLimitRPS > webResearchRateLimitRPSLimit) {
+		return fmt.Errorf("web_research.rate_limit_rps: must be between 1 and %d (0 disables rate limiting)", webResearchRateLimitRPSLimit)
+	}
+	cb := cfg.CircuitBreaker
+	if cb.FailureThreshold != 0 && (cb.FailureThreshold < 1 || cb.FailureThreshold > webResearchCBThresholdLimit) {
+		return fmt.Errorf("web_research.circuit_breaker.failure_threshold: must be between 1 and %d (0 takes the default)", webResearchCBThresholdLimit)
+	}
+	if cb.CooldownSeconds != 0 && (cb.CooldownSeconds < 1 || cb.CooldownSeconds > webResearchCBCooldownLimit) {
+		return fmt.Errorf("web_research.circuit_breaker.cooldown_seconds: must be between 1 and %d (0 takes the default)", webResearchCBCooldownLimit)
+	}
+	if cb.HalfOpenMax != 0 && (cb.HalfOpenMax < 1 || cb.HalfOpenMax > webResearchCBHalfOpenMaxLimit) {
+		return fmt.Errorf("web_research.circuit_breaker.half_open_max: must be between 1 and %d (0 takes the default)", webResearchCBHalfOpenMaxLimit)
+	}
+	if cb.HalfOpenMax > 0 && cfg.ConcurrencyLimit > 0 && cb.HalfOpenMax > cfg.ConcurrencyLimit {
+		return fmt.Errorf("web_research.circuit_breaker.half_open_max: must be <= concurrency_limit")
+	}
 	// Explicit fallback policy (issue #54): validated enum. Only transient,
 	// provider-specific classes may trigger the next provider; terminal
 	// classes are recognized and refused by name, unknown values are
@@ -209,6 +323,81 @@ func (c Config) WebResearchRoleAllowed(role string) bool {
 		}
 	}
 	return false
+}
+
+// webResearchReliabilityEnabled reports whether the reliability guard
+// (issue #60) is active: the feature must be enabled AND at least one
+// reliability field must be set. All-zero reliability = guard disabled =
+// pre-#60 byte-identical behavior (no retries, no rate limiting, no
+// breaker, no state file).
+func webResearchReliabilityEnabled(wr WebResearch) bool {
+	if !wr.Enabled {
+		return false
+	}
+	return wr.MaxAttempts != 0 || wr.RetryBackoffMS != 0 || wr.RetryMaxBackoffMS != 0 ||
+		wr.RetryAfterMaxSeconds != 0 || wr.ConcurrencyLimit != 0 || wr.RateLimitRPS != 0 ||
+		wr.CircuitBreaker.FailureThreshold != 0 || wr.CircuitBreaker.CooldownSeconds != 0 ||
+		wr.CircuitBreaker.HalfOpenMax != 0
+}
+
+// resolvedReliability is the reliability config with the documented
+// defaults applied (issue #60).
+type resolvedReliability struct {
+	MaxAttempts      int
+	BaseDelay        time.Duration
+	MaxDelay         time.Duration
+	RetryAfterMax    time.Duration // 0 = Retry-After waits are clamped to zero
+	ConcurrencyLimit int
+	RateLimitRPS     int // 0 = rate limiting disabled
+	CBThreshold      int
+	CBCooldown       time.Duration
+	CBHalfOpenMax    int
+}
+
+// resolveWebResearchReliability applies the documented defaults to the
+// (validated) reliability fields. A zero RetryAfterMaxSeconds alongside an
+// otherwise-active guard keeps the literal zero (Retry-After waits clamp to
+// zero); every other zero sub-field takes its default.
+func resolveWebResearchReliability(wr WebResearch) resolvedReliability {
+	res := resolvedReliability{
+		MaxAttempts:      webResearchDefaultMaxAttempts,
+		BaseDelay:        webResearchDefaultRetryBackoffMS * time.Millisecond,
+		MaxDelay:         webResearchDefaultRetryMaxBackoff * time.Millisecond,
+		RetryAfterMax:    webResearchDefaultRetryAfterMax * time.Second,
+		ConcurrencyLimit: webResearchDefaultConcurrency,
+		RateLimitRPS:     0, // individually opt-in
+		CBThreshold:      webResearchDefaultCBThreshold,
+		CBCooldown:       webResearchDefaultCBCooldown * time.Second,
+		CBHalfOpenMax:    webResearchDefaultCBHalfOpenMax,
+	}
+	if wr.MaxAttempts > 0 {
+		res.MaxAttempts = wr.MaxAttempts
+	}
+	if wr.RetryBackoffMS > 0 {
+		res.BaseDelay = time.Duration(wr.RetryBackoffMS) * time.Millisecond
+	}
+	if wr.RetryMaxBackoffMS > 0 {
+		res.MaxDelay = time.Duration(wr.RetryMaxBackoffMS) * time.Millisecond
+	}
+	if wr.RetryAfterMaxSeconds > 0 {
+		res.RetryAfterMax = time.Duration(wr.RetryAfterMaxSeconds) * time.Second
+	}
+	if wr.ConcurrencyLimit > 0 {
+		res.ConcurrencyLimit = wr.ConcurrencyLimit
+	}
+	if wr.RateLimitRPS > 0 {
+		res.RateLimitRPS = wr.RateLimitRPS
+	}
+	if wr.CircuitBreaker.FailureThreshold > 0 {
+		res.CBThreshold = wr.CircuitBreaker.FailureThreshold
+	}
+	if wr.CircuitBreaker.CooldownSeconds > 0 {
+		res.CBCooldown = time.Duration(wr.CircuitBreaker.CooldownSeconds) * time.Second
+	}
+	if wr.CircuitBreaker.HalfOpenMax > 0 {
+		res.CBHalfOpenMax = wr.CircuitBreaker.HalfOpenMax
+	}
+	return res
 }
 
 // WebResearchTimeout returns the per-request bound with the default applied.

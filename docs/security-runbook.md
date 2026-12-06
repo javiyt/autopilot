@@ -141,6 +141,44 @@ like a provider API key:
   timestamp. It never carries query text or fetched content; the sidecar
   log line stays url/status/size/class/counts-only.
 
+### Reliability guard (issue #60)
+
+- **Opt-in, disabled = byte-identical**: the guard engages only when
+  `web_research.enabled` is true AND at least one reliability field is
+  set; an all-zero reliability config builds no guard and writes no state
+  file (pre-#60 behavior exactly).
+- **Retries are transient-only and bounded**: `search-timeout`,
+  `search-unavailable`, `fetch-timeout`, `provider-error` and HTTP 429
+  (`fetch-status` with the 429 mark) retry within `max_attempts`
+  (1..10) with exponential backoff + full jitter; a 429's `Retry-After`
+  hint replaces backoff for that wait, clamped to
+  `retry_after_max_seconds` (parse cap 1h). `search-auth`,
+  `search-canceled`, `fetch-canceled`, `fetch-blocked`,
+  `fetch-tls-validation`, non-429 `fetch-status` and `budget-exhausted`
+  are terminal: returned as-is, never retried, never tripping the breaker.
+- **Per-provider rate limit and concurrency**: `rate_limit_rps` (0 = off)
+  bounds calls per provider key via a token bucket; `concurrency_limit`
+  (1..64) bounds in-flight calls per key, half-open probes included.
+- **Circuit breaker is transient-driven**: `failure_threshold`
+  consecutive transient failures trip it open; after `cooldown_seconds`
+  at most `half_open_max` probes run (probe success closes, probe failure
+  re-opens). While open the guard fails fast WITHOUT a provider call
+  (`search-unavailable` for search, `provider-error` for fetch) — an
+  exhausted/unhealthy backend is never hammered. Terminal outcomes and
+  cancellations neither trip nor reset it.
+- **One budget unit per consultation**: internal retries of ONE provider
+  consultation count as exactly one `per_task_provider_budget` unit;
+  cross-provider fallback remains the router's authority (issue #54).
+- **Durable state is content-free**: `<state_dir>/webresearch/providers.json`
+  (atomic write, versioned) carries per-provider breaker/rate counters and
+  RFC3339 timestamps ONLY — never URLs, queries, credentials or response
+  content. Missing/corrupt/version-mismatched files load as fresh zero
+  state; a persist failure never fails a research call. Rotate/inspect with
+  `jq . <state_dir>/webresearch/providers.json` (safe: nothing sensitive).
+- **Cancellation always wins**: gate/rate/backoff waits observe the
+  request context; a canceled context classifies `search-canceled` /
+  `fetch-canceled` (terminal) and runs no further attempt.
+
 ### Legacy inlined-token compromise
 
 If an earlier build inlined `PI_AUTOPILOT_TELEGRAM_TOKEN=` in the unit file:

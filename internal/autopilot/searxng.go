@@ -116,7 +116,11 @@ func (p *SearXNGProvider) Search(ctx context.Context, q SearchQuery) ([]SearchHi
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, newFailure(FailureSearchAuth, "searxng HTTP %d (credential rejected)", res.StatusCode)
 	case http.StatusTooManyRequests:
-		return nil, newFailure(FailureSearchUnavailable, "searxng HTTP 429 (rate limited)")
+		// Issue #60: carry the server's bounded Retry-After hint (the guard
+		// clamps it to retry_after_max_seconds).
+		fe := newFailure(FailureSearchUnavailable, "searxng HTTP 429 (rate limited)")
+		fe.retryAfter = parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
+		return nil, fe
 	default:
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return nil, newFailure(FailureSearchUnavailable, "searxng HTTP %d", res.StatusCode)
