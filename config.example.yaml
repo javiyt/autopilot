@@ -424,6 +424,32 @@ models:
 #   http_exceptions: []     # e.g. ["127.0.0.1:8080"] — plain http allowlist
 #                            # (exact host or host:port; loopback exception only,
 #                            #  never authorizes blocked ranges or metadata)
+#   --- Reliability guard (issue #60, OPT-IN) ---
+#   Absent/zero for every field below = pre-#60 behavior exactly (no guard,
+#   no state file). Setting ANY one engages the guard around every provider
+#   consultation (one search-backend call or one fetcher call); a guarded
+#   consultation still counts as ONE provider-budget unit, and the
+#   fallback policy above is unchanged.
+#   max_attempts: 3          # 1..10 attempts per consultation, default 3.
+#                            # Exponential backoff + full jitter between attempts.
+#   retry_backoff_ms: 500    # backoff base, default 500
+#   retry_max_backoff_ms: 15000  # backoff cap (>= retry_backoff_ms), default 15000
+#   retry_after_max_seconds: 30  # a 429 Retry-After replaces backoff for that
+#                                # wait, clamped here; default 30
+#   concurrency_limit: 8     # 1..64 in-flight calls per provider key, default 8
+#   rate_limit_rps: 0        # 1..10000 per-provider token bucket; 0 = off
+#   circuit_breaker:
+#     failure_threshold: 5   # 1..100 consecutive TRANSIENT failures, default 5.
+#                            # Terminal classes (search-auth, *_canceled,
+#                            # fetch-blocked, fetch-tls-validation, non-429
+#                            # fetch-status) never trip or reset it.
+#     cooldown_seconds: 30   # 1..600, default 30
+#     half_open_max: 1       # 1..concurrency_limit concurrent probes, default 1
+#   While the breaker is open the guard fails fast WITHOUT a provider call
+#   (search-unavailable / provider-error). Per-provider breaker/rate state
+#   persists to <state_dir>/webresearch/providers.json — content-free
+#   (counters + RFC3339 timestamps only; never URLs, queries or
+#   credentials). A missing/corrupt file loads as fresh zero state.
 
 # ======================= ALLOWED MODELS LIST (Telegram) =======================
 #

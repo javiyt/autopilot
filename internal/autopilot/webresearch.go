@@ -135,10 +135,17 @@ type ResearchReport struct {
 	Attempts []ResearchAttempt `json:"attempts,omitempty"` // issue #54: ordered attempt metadata
 }
 
-// researchAttemptTime returns the bounded attempt timestamp (RFC3339 UTC).
+// researchAttemptTime returns the bounded attempt timestamp (RFC3339 UTC)
+// from the given clock (nil clock = time.Now; issue #60 test seam).
 // Tests assert structure/order/fields, never exact timestamps.
-func researchAttemptTime() string {
-	return time.Now().UTC().Format(time.RFC3339)
+func researchAttemptTime(c Clock) string {
+	var now time.Time
+	if c == nil {
+		now = time.Now()
+	} else {
+		now = c.Now()
+	}
+	return now.UTC().Format(time.RFC3339)
 }
 
 // researchAttemptOK is the class recorded in ResearchAttempt for a
@@ -160,6 +167,15 @@ type Fetcher interface {
 type failureError struct {
 	Class   ResearchFailureClass
 	Message string
+	// rateLimited marks an HTTP 429 (issue #60): the fetch-status class
+	// alone does not distinguish 429 from other statuses, and retry
+	// eligibility depends on it (only 429 among statuses is transient).
+	// Never serialized.
+	rateLimited bool
+	// retryAfter carries the server's bounded Retry-After hint (429s only,
+	// parsed by the producing backend); 0 = none (the guard falls back to
+	// backoff). Never serialized.
+	retryAfter time.Duration
 }
 
 func (e *failureError) Error() string { return string(e.Class) + ": " + e.Message }
@@ -172,6 +188,25 @@ func newFailure(class ResearchFailureClass, format string, args ...any) *failure
 		msg = msg[:300] + "…"
 	}
 	return &failureError{Class: class, Message: msg}
+}
+
+// newRateLimitedFailure builds a typed failure marked as an HTTP 429
+// (retryable fetch-status) carrying an optional bounded Retry-After hint.
+func newRateLimitedFailure(class ResearchFailureClass, retryAfter time.Duration, format string, args ...any) *failureError {
+	fe := newFailure(class, format, args...)
+	fe.rateLimited = true
+	fe.retryAfter = retryAfter
+	return fe
+}
+
+// retryAfterOf extracts the bounded Retry-After hint from an error chain
+// (0 = none).
+func retryAfterOf(err error) time.Duration {
+	var fe *failureError
+	if errors.As(err, &fe) {
+		return fe.retryAfter
+	}
+	return 0
 }
 
 // failureClassOf extracts the research failure class from an error chain.

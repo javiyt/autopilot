@@ -200,7 +200,11 @@ func (p *CamofoxProvider) doJSON(ctx context.Context, method, path string, body 
 		// rejected key; 401 is the fixed auth class for the chain.
 		return newFailure(FailureSearchAuth, "camofox HTTP %d (access key rejected or missing)", res.StatusCode)
 	case http.StatusTooManyRequests:
-		return newFailure(FailureSearchUnavailable, "camofox HTTP 429 (rate limited or tab/session limit reached)")
+		// Issue #60: carry the server's bounded Retry-After hint (the guard
+		// clamps it to retry_after_max_seconds).
+		fe := newFailure(FailureSearchUnavailable, "camofox HTTP 429 (rate limited or tab/session limit reached)")
+		fe.retryAfter = parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
+		return fe
 	default:
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return newFailure(FailureSearchUnavailable, "camofox HTTP %d", res.StatusCode)

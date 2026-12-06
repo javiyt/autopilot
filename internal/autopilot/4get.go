@@ -139,7 +139,11 @@ func (p *fourgetProvider) Search(ctx context.Context, q SearchQuery) ([]SearchHi
 		// answer; 403 is the fixed auth class for the chain.
 		return nil, newFailure(FailureSearchAuth, "4get HTTP %d (pass rejected or missing)", res.StatusCode)
 	case http.StatusTooManyRequests:
-		return nil, newFailure(FailureSearchUnavailable, "4get HTTP 429 (rate limited)")
+		// Issue #60: carry the server's bounded Retry-After hint (the guard
+		// clamps it to retry_after_max_seconds).
+		fe := newFailure(FailureSearchUnavailable, "4get HTTP 429 (rate limited)")
+		fe.retryAfter = parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
+		return nil, fe
 	default:
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return nil, newFailure(FailureSearchUnavailable, "4get HTTP %d", res.StatusCode)

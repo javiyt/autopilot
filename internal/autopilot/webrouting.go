@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 )
 
-// Ordered provider routing (issue #49, issue #52, issue #54).
+// Ordered provider routing (issue #49, issue #52, issue #54, issue #60).
 //
 // The router runs providers sequentially in a deterministic, config-ordered
 // chain: the first provider that succeeds (even with an empty result list)
@@ -19,7 +20,16 @@ import (
 // fail-closed. A per-task budget caps the number of provider calls per
 // research task (each tool call is one task — the budget is consumed inside
 // Search, never on router state, so a long-lived sidecar router is safe
-// across many tool calls). There are no retries (AC-6).
+// across many tool calls).
+//
+// Issue #60: when the reliability guard is enabled (any web_research
+// reliability field set), each provider call — search backend AND fetcher —
+// is wrapped in guard.Run: bounded retries (transient classes only, backoff
+// + full jitter), bounded Retry-After, per-provider rate limit, per-provider
+// circuit breaker and per-provider concurrency cap. Retries are INTERNAL TO
+// ONE PROVIDER CONSULTATION: the chain, fallback policy, terminal classes
+// and budget semantics above are unchanged (AC-2), and one guarded
+// consultation counts as ONE budget unit regardless of its internal retries.
 
 // ResearchRouter runs the ordered provider chain plus the secure fetcher.
 type ResearchRouter struct {
@@ -38,6 +48,13 @@ type ResearchRouter struct {
 	// honored from this map — Search stops on them before consulting the
 	// policy.
 	fallback map[ResearchFailureClass]struct{}
+	// guard is the reliability guard (issue #60): nil = disabled (all-zero
+	// reliability config — pre-#60 behavior byte-identical). When set, it
+	// wraps every provider call (search backends and the fetcher).
+	guard *ProviderGuard
+	// clock drives attempt timestamps and the guard (issue #60 test seam;
+	// realClock in production).
+	clock Clock
 }
 
 // NewResearchRouter builds a router from the (validated) web_research
@@ -64,6 +81,7 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 		budget:     budget,
 		providers:  []SearchProvider{},
 		fallback:   make(map[ResearchFailureClass]struct{}, len(cfg.WebResearch.Fallback)),
+		clock:      realClock{},
 	}
 	// Explicit fallback policy (issue #54): only validated classes load
 	// here (validateWebResearch rejects the rest), so the map stays closed.
@@ -104,6 +122,17 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 		r.fetcher = r.camofox.NewFetcher(cfg.webResearchPolicy().MaxBytes)
 	} else {
 		r.fetcher = newSecureFetcher(cfg.webResearchPolicy())
+	}
+	// Reliability guard (issue #60): active only when the feature is
+	// enabled AND at least one reliability field is set (all-zero config
+	// keeps pre-#60 behavior byte-identical). The durable ledger lives
+	// under the operator state dir; content-free.
+	if webResearchReliabilityEnabled(cfg.WebResearch) {
+		statePath := ""
+		if cfg.StateDir != "" {
+			statePath = filepath.Join(cfg.StateDir, "webresearch", "providers.json")
+		}
+		r.guard = NewProviderGuard(cfg.WebResearch, statePath, r.clock)
 	}
 	return r, nil
 }
@@ -153,7 +182,21 @@ func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchRe
 			continue
 		}
 		remaining--
-		hits, err := p.Search(ctx, q)
+		// Issue #60: the guard wraps ONE provider consultation (bounded
+		// retries + breaker + rate limit + concurrency gate). The budget
+		// unit above is this single consultation, retries included.
+		var hits []SearchHit
+		do := func(ctx context.Context) error {
+			var err error
+			hits, err = p.Search(ctx, q)
+			return err
+		}
+		var err error
+		if r.guard != nil {
+			err = r.guard.Run(ctx, guardActionSearch, p.Name(), do)
+		} else {
+			err = do(ctx)
+		}
 		if err != nil {
 			lastErr = err
 			cls := failureClassOf(err)
@@ -165,7 +208,7 @@ func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchRe
 			report.Attempts = append(report.Attempts, ResearchAttempt{
 				Provider: p.Name(),
 				Class:    string(cls),
-				At:       researchAttemptTime(),
+				At:       researchAttemptTime(r.clock),
 			})
 			// Terminal classes never fall through (issue #54): a canceled
 			// context makes any further attempt fail immediately, and a
@@ -198,7 +241,7 @@ func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchRe
 		report.Attempts = append(report.Attempts, ResearchAttempt{
 			Provider: p.Name(),
 			Class:    researchAttemptOK,
-			At:       researchAttemptTime(),
+			At:       researchAttemptTime(r.clock),
 		})
 		return report, nil
 	}
@@ -222,7 +265,19 @@ func (r *ResearchRouter) Fetch(ctx context.Context, rawURL string) (*ResearchRep
 		report.Failures = append(report.Failures, ResearchFailure{Provider: "fetch", Class: string(FailureFetchBlocked), Message: "only absolute http(s) URLs are allowed"})
 		return report, newFailure(FailureFetchBlocked, "only absolute http(s) URLs are allowed")
 	}
-	doc, err := r.fetcher.Fetch(ctx, u)
+	// Issue #60: the guard wraps the single fetcher call (bounded retries
+	// + breaker + rate limit + concurrency gate, key "fetch").
+	var doc *FetchedDocument
+	do := func(ctx context.Context) error {
+		var err error
+		doc, err = r.fetcher.Fetch(ctx, u)
+		return err
+	}
+	if r.guard != nil {
+		err = r.guard.Run(ctx, guardActionFetch, "fetch", do)
+	} else {
+		err = do(ctx)
+	}
 	if err != nil {
 		report.Failures = append(report.Failures, ResearchFailure{
 			Provider: "fetch",

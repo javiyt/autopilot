@@ -207,7 +207,9 @@ func (f *secureFetcher) Fetch(ctx context.Context, u *url.URL) (*FetchedDocument
 	// Issue #52, AC-6: non-2xx responses carry no decoded content — the
 	// body is not read, extracted or echoed into the (bounded) failure.
 	if res.StatusCode == http.StatusTooManyRequests {
-		return nil, newFailure(FailureFetchStatus, "HTTP 429 from %s", res.Request.URL.Host)
+		// Issue #60: mark the 429 (retryable fetch-status) and carry the
+		// server's bounded Retry-After hint (the guard clamps it).
+		return nil, newRateLimitedFailure(FailureFetchStatus, parseRetryAfter(res.Header.Get("Retry-After"), time.Now()), "HTTP 429 from %s", res.Request.URL.Host)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, newFailure(FailureFetchStatus, "HTTP %d from %s", res.StatusCode, res.Request.URL.Host)
