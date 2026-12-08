@@ -113,6 +113,18 @@ type ResearchAttempt struct {
 	At       string `json:"at"`
 }
 
+// CacheProvenance is the additive omitempty provenance recorded on a
+// research report served from the result cache (issue #61): which provider
+// produced the cached data, when the data was originally fetched (RFC3339
+// UTC — the entry's stored_at) and when the cache hit was served (RFC3339
+// UTC). Nil (absent from the wire) on a fresh, non-cached result — the
+// pre-#61 report contract is unchanged.
+type CacheProvenance struct {
+	Provider string `json:"provider"`
+	CachedAt string `json:"cached_at"` // RFC3339 UTC (original fetch)
+	ServedAt string `json:"served_at"` // RFC3339 UTC (cache-hit response)
+}
+
 // ResearchReport is the bounded output of a research request (search or
 // fetch). Results / Docs / Failures are populated per outcome; the report is
 // always bounded and never carries raw provider internals.
@@ -124,6 +136,13 @@ type ResearchAttempt struct {
 //     fetch reports and failed searches).
 //   - Attempts: the ordered, bounded attempt metadata (one entry per
 //     provider consulted, plus one "ok" entry on success).
+//
+// Issue #61 added one more additive omitempty field:
+//
+//   - Cache: the cache-hit provenance (nil on a fresh result or when the
+//     cache is disabled — absent from the wire in both cases). A cache hit
+//     makes NO provider call, so a hit report carries no attempt entries;
+//     the provenance documents where the data came from instead.
 type ResearchReport struct {
 	Action   string            `json:"action,omitempty"`
 	Query    string            `json:"query,omitempty"`
@@ -133,6 +152,7 @@ type ResearchReport struct {
 	Docs     []FetchedDocument `json:"docs,omitempty"`
 	Failures []ResearchFailure `json:"failures,omitempty"`
 	Attempts []ResearchAttempt `json:"attempts,omitempty"` // issue #54: ordered attempt metadata
+	Cache    *CacheProvenance  `json:"cache,omitempty"`    // issue #61: cache-hit provenance
 }
 
 // researchAttemptTime returns the bounded attempt timestamp (RFC3339 UTC)

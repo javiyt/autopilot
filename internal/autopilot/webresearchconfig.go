@@ -3,6 +3,7 @@ package autopilot
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -78,6 +79,28 @@ type WebResearchCircuitBreaker struct {
 	HalfOpenMax int `yaml:"half_open_max"`
 }
 
+// WebResearchCache holds the bounded, TTL-based result cache policy
+// (issue #61): successful search hits and fetched documents are cached per
+// normalized query/URL + provider + project scope, and identical requests
+// inside the TTL window are served from the cache without a provider call.
+// All-zero disables the cache (byte-identical behavior to pre-#61); when
+// enabled, zero sub-fields take the documented defaults (see
+// resolveWebResearchCache). State persists to
+// <state_dir>/webresearch/cache/cache.json (0600, atomic writes, content-
+// free SHA256 keys — never query text or credentials).
+type WebResearchCache struct {
+	// TTLSeconds is the cache entry lifetime (0 -> default 300; 1..86400).
+	TTLSeconds int `yaml:"ttl_seconds"`
+	// MaxEntries bounds the number of cached entries (0 -> default 200;
+	// 1..10000). Least-recently-used entries are evicted first (oldest
+	// last-access, ties broken by key sort).
+	MaxEntries int `yaml:"max_entries"`
+	// MaxBytes bounds the total cached payload bytes (0 -> default 5 MiB;
+	// 1 KiB..50 MiB). Least-recently-used entries are evicted first; an
+	// entry larger than the bound is rejected (never cached).
+	MaxBytes int `yaml:"max_bytes"`
+}
+
 // WebResearch is the native web research feature (issue #49). The zero value
 // (Enabled=false) keeps sessions byte-identical to pre-#49 behavior (AC-1).
 type WebResearch struct {
@@ -147,6 +170,17 @@ type WebResearch struct {
 	RateLimitRPS int `yaml:"rate_limit_rps"`
 	// CircuitBreaker is the per-provider breaker policy.
 	CircuitBreaker WebResearchCircuitBreaker `yaml:"circuit_breaker"`
+
+	// --- Result cache (issue #61): bounded, TTL-based deduplication of
+	// successful search/fetch results at the router boundary. All-zero (the
+	// default) DISABLES the cache: behavior is byte-identical to pre-#61
+	// (no lookups, no state file, no provenance on the report). Setting ANY
+	// cache field activates it; zero sub-fields then take the documented
+	// defaults (see resolveWebResearchCache). The cache sits OUTSIDE the
+	// reliability guard: a cache hit consumes zero budget and zero guard
+	// resources. Only successful results are stored — credentials, auth
+	// failures (401/403) and non-2xx responses are never cached.
+	Cache WebResearchCache `yaml:"cache"`
 }
 
 const (
@@ -181,6 +215,19 @@ const (
 	webResearchCBCooldownLimit        = 600
 	webResearchDefaultCBHalfOpenMax   = 1
 	webResearchCBHalfOpenMaxLimit     = 64
+)
+
+// Result cache defaults (issue #61) — applied when the cache is enabled and
+// a sub-field is left zero. Documented in the WebResearch.Cache field
+// comments.
+const (
+	webResearchDefaultCacheTTL     = 300   // seconds
+	webResearchCacheTTLLimit       = 86400 // seconds (1 day)
+	webResearchDefaultCacheEntries = 200
+	webResearchCacheEntriesLimit   = 10000
+	webResearchDefaultCacheBytes   = 5 << 20  // 5 MiB
+	webResearchCacheBytesMin       = 1 << 10  // 1 KiB
+	webResearchCacheBytesLimit     = 50 << 20 // 50 MiB
 )
 
 // validateWebResearch enforces the web_research contract. Disabled configs
@@ -271,6 +318,20 @@ func validateWebResearch(cfg WebResearch) error {
 	if cb.HalfOpenMax > 0 && cfg.ConcurrencyLimit > 0 && cb.HalfOpenMax > cfg.ConcurrencyLimit {
 		return fmt.Errorf("web_research.circuit_breaker.half_open_max: must be <= concurrency_limit")
 	}
+	// Result cache bounds (issue #61): rejected at load like every other
+	// web_research field (fail closed, never a silent no-op policy).
+	cc := cfg.Cache
+	if cc.TTLSeconds < 0 || cc.TTLSeconds > webResearchCacheTTLLimit {
+		return fmt.Errorf("web_research.cache.ttl_seconds: must be between 0 (disabled/default) and %d", webResearchCacheTTLLimit)
+	}
+	if cc.MaxEntries < 0 || (cc.MaxEntries > 0 && cc.MaxEntries > webResearchCacheEntriesLimit) {
+		return fmt.Errorf("web_research.cache.max_entries: must be between 0 (disabled/default) and %d", webResearchCacheEntriesLimit)
+	}
+	if cc.MaxBytes < 0 ||
+		(cc.MaxBytes > 0 && cc.MaxBytes < webResearchCacheBytesMin) ||
+		cc.MaxBytes > webResearchCacheBytesLimit {
+		return fmt.Errorf("web_research.cache.max_bytes: must be between 0 (disabled/default) and %d", webResearchCacheBytesLimit)
+	}
 	// Explicit fallback policy (issue #54): validated enum. Only transient,
 	// provider-specific classes may trigger the next provider; terminal
 	// classes are recognized and refused by name, unknown values are
@@ -323,6 +384,56 @@ func (c Config) WebResearchRoleAllowed(role string) bool {
 		}
 	}
 	return false
+}
+
+// webResearchCacheStatePath derives the durable cache location:
+// <state_dir>/webresearch/cache/cache.json ("" when the state dir is empty
+// — the cache then keeps entries in memory only, like the guard's ledger).
+func webResearchCacheStatePath(stateDir string) string {
+	if stateDir == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, "webresearch", "cache", "cache.json")
+}
+
+// webResearchCacheEnabled reports whether the result cache (issue #61) is
+// active: the feature must be enabled AND at least one cache field must be
+// set. All-zero cache = disabled = pre-#61 byte-identical behavior (no
+// lookups, no state file, no provenance field on the report).
+func webResearchCacheEnabled(wr WebResearch) bool {
+	if !wr.Enabled {
+		return false
+	}
+	c := wr.Cache
+	return c.TTLSeconds != 0 || c.MaxEntries != 0 || c.MaxBytes != 0
+}
+
+// resolvedCache is the cache config with the documented defaults applied
+// (issue #61).
+type resolvedCache struct {
+	TTL        time.Duration
+	MaxEntries int
+	MaxBytes   int
+}
+
+// resolveWebResearchCache applies the documented defaults to the
+// (validated) cache fields; every zero sub-field takes its default.
+func resolveWebResearchCache(c WebResearchCache) resolvedCache {
+	res := resolvedCache{
+		TTL:        webResearchDefaultCacheTTL * time.Second,
+		MaxEntries: webResearchDefaultCacheEntries,
+		MaxBytes:   webResearchDefaultCacheBytes,
+	}
+	if c.TTLSeconds > 0 {
+		res.TTL = time.Duration(c.TTLSeconds) * time.Second
+	}
+	if c.MaxEntries > 0 {
+		res.MaxEntries = c.MaxEntries
+	}
+	if c.MaxBytes > 0 {
+		res.MaxBytes = c.MaxBytes
+	}
+	return res
 }
 
 // webResearchReliabilityEnabled reports whether the reliability guard

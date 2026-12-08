@@ -1,6 +1,7 @@
 package autopilot
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1653,4 +1655,353 @@ func data_of(dumpDir, name string, t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// --- Issue #61: bounded result cache at the router boundary ---
+
+// TestResearchRouterCacheActivation pins the activation rule: the router
+// builds a cache only when the feature is enabled AND at least one cache
+// field is set (all-zero config keeps pre-#61 behavior: nil cache).
+func TestResearchRouterCacheActivation(t *testing.T) {
+	base := newSearxngBase(t)
+	wr := WebResearch{
+		Enabled:      true,
+		AllowedRoles: []string{"investigate"},
+		Search:       WebResearchSearch{Backend: "searxng", BackendURL: base},
+	}
+
+	// All-zero cache: disabled.
+	r1, err := NewResearchRouter(Config{WebResearch: wr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.cache != nil {
+		t.Error("all-zero cache config must keep a nil cache on the router")
+	}
+
+	// Any field set: active.
+	wr2 := wr
+	wr2.Cache = WebResearchCache{TTLSeconds: 60}
+	r2, err := NewResearchRouter(Config{WebResearch: wr2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.cache == nil {
+		t.Error("a set cache field must activate the router cache")
+	}
+
+	// Feature disabled: never active.
+	if webResearchCacheEnabled(WebResearch{Enabled: false, Cache: WebResearchCache{TTLSeconds: 60}}) {
+		t.Error("feature off must disable the cache")
+	}
+}
+
+// newSearxngBase returns a loopback fake-SearXNG base URL for router tests.
+func newSearxngBase(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"results":[{"title":"t","url":"https://hit.example","snippet":"s"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestResearchSearchCacheDedup pins AC-1/AC-6/AC-12 at the router: a
+// normalized-equivalent query inside the TTL is served from the cache with
+// zero provider calls and additive provenance; after the TTL the provider
+// is consulted again. A fresh (miss) report carries NO cache field.
+func TestResearchSearchCacheDedup(t *testing.T) {
+	clk := newFakeClock(cacheBase)
+	var calls int
+	fp := fakeProvider{name: "fake", hits: []SearchHit{{URL: "https://r.example", Title: "x"}}, calls: &calls}
+	r := &ResearchRouter{
+		providers:  []SearchProvider{fp},
+		maxResults: 8,
+		budget:     5,
+		fallback:   map[ResearchFailureClass]struct{}{},
+		cache:      NewResearchResultCache(WebResearchCache{TTLSeconds: 300}, "", "", clk),
+		clock:      clk,
+	}
+
+	rep1, err := r.Search(context.Background(), SearchQuery{Query: "  Same Query  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("first search must hit the provider once, calls=%d", calls)
+	}
+	if rep1.Cache != nil {
+		t.Error("a fresh (miss) report must carry no cache provenance")
+	}
+	if b, _ := json.Marshal(rep1); strings.Contains(string(b), `"cache"`) {
+		t.Error("a fresh report must not serialize a cache key")
+	}
+	if rep1.Provider != "fake" {
+		t.Errorf("fresh report provider = %q, want fake", rep1.Provider)
+	}
+
+	// Normalized-equivalent query inside the TTL: cache hit, no provider call.
+	clk.Advance(30 * time.Second)
+	rep2, err := r.Search(context.Background(), SearchQuery{Query: "same query"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("a cache hit must not call the provider, calls=%d", calls)
+	}
+	if rep2.Cache == nil {
+		t.Fatal("a cache hit must carry provenance")
+	}
+	if rep2.Cache.Provider != "fake" {
+		t.Errorf("provenance provider = %q, want fake", rep2.Cache.Provider)
+	}
+	if rep2.Cache.CachedAt != cacheBase.UTC().Format(time.RFC3339) {
+		t.Errorf("cached_at must be the original fetch time: %q", rep2.Cache.CachedAt)
+	}
+	if rep2.Cache.ServedAt != clk.Now().UTC().Format(time.RFC3339) {
+		t.Errorf("served_at must be the hit time: %q", rep2.Cache.ServedAt)
+	}
+	if len(rep2.Attempts) != 0 {
+		t.Errorf("a cache hit makes no provider call: attempts=%v", rep2.Attempts)
+	}
+	if len(rep2.Results) != 1 || rep2.Results[0].URL != "https://r.example" {
+		t.Errorf("hit must serve the cached results: %+v", rep2.Results)
+	}
+
+	// After the TTL: provider consulted again, fresh report.
+	clk.Advance(300 * time.Second)
+	rep3, err := r.Search(context.Background(), SearchQuery{Query: "same query"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("after TTL the provider must be consulted again, calls=%d", calls)
+	}
+	if rep3.Cache != nil {
+		t.Error("a fresh report after TTL must carry no provenance")
+	}
+}
+
+// TestResearchFetchCacheDedup pins AC-1/AC-12 for fetch: normalized-
+// equivalent URLs (param order, fragment) deduplicate inside the TTL, and
+// NON-2xx responses are never cached (AC-2: an error fetch repeats).
+func TestResearchFetchCacheDedup(t *testing.T) {
+	var srvHits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		atomic.AddInt64(&srvHits, 1)
+		if strings.Contains(req.URL.Path, "/err") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html><head><title>P</title></head><body>body</body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+	fetcher := newSecureFetcher(allowLoopbackPolicy(srv.Listener.Addr().String()))
+
+	clk := newFakeClock(cacheBase)
+	r := &ResearchRouter{
+		providers:  nil,
+		fetcher:    fetcher,
+		maxResults: 8,
+		budget:     5,
+		fallback:   map[ResearchFailureClass]struct{}{},
+		cache:      NewResearchResultCache(WebResearchCache{TTLSeconds: 300}, "", "", clk),
+		clock:      clk,
+	}
+
+	rep1, err := r.Fetch(context.Background(), srv.URL+"/p?b=2&a=1#frag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.Cache != nil || atomic.LoadInt64(&srvHits) != 1 {
+		t.Fatalf("first fetch must be fresh: cache=%v hits=%d", rep1.Cache, srvHits)
+	}
+	if len(rep1.Docs) != 1 || rep1.Docs[0].StatusCode != 200 {
+		t.Fatalf("first fetch must return the doc: %+v", rep1.Docs)
+	}
+
+	// Normalized-equivalent URL inside the TTL: cache hit, zero server hits.
+	rep2, err := r.Fetch(context.Background(), srv.URL+"/p?a=1&b=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Cache == nil {
+		t.Fatal("normalized-equivalent fetch must be a cache hit")
+	}
+	if atomic.LoadInt64(&srvHits) != 1 {
+		t.Fatalf("a cache hit must not fetch, hits=%d", srvHits)
+	}
+	if len(rep2.Docs) != 1 || rep2.Docs[0].URL != srv.URL+"/p?b=2&a=1#frag" || rep2.Docs[0].ExtractedText != "P\nbody" {
+		t.Errorf("hit must serve the cached doc verbatim: %+v", rep2.Docs)
+	}
+
+	// Non-2xx: never cached — the error repeats on the next call.
+	if _, err := r.Fetch(context.Background(), srv.URL+"/err"); err == nil {
+		t.Fatal("500 fetch must fail")
+	}
+	if atomic.LoadInt64(&srvHits) != 2 {
+		t.Fatalf("error fetch must hit the server, hits=%d", srvHits)
+	}
+	if _, err := r.Fetch(context.Background(), srv.URL+"/err"); err == nil {
+		t.Fatal("500 fetch must fail again")
+	}
+	if atomic.LoadInt64(&srvHits) != 3 {
+		t.Fatalf("a non-2xx response must never be cached, hits=%d", srvHits)
+	}
+}
+
+// TestResearchCacheHitSkipsGuard pins the issue #61 placement: the cache
+// sits OUTSIDE the reliability guard — a cache hit consumes zero guard
+// resources (no ledger churn, no persistence, no breaker interaction).
+func TestResearchCacheHitSkipsGuard(t *testing.T) {
+	clk := newFakeClock(cacheBase)
+	var calls int
+	fp := fakeProvider{name: "fake", hits: []SearchHit{{URL: "https://g.example"}}, calls: &calls}
+	wr := WebResearch{
+		Enabled:      true,
+		AllowedRoles: []string{"investigate"},
+		Search:       WebResearchSearch{Backend: "searxng", BackendURL: "http://127.0.0.1:1"},
+		MaxAttempts:  2,
+		Cache:        WebResearchCache{TTLSeconds: 300},
+	}
+	stateDir := t.TempDir()
+	guardPath := filepath.Join(stateDir, "webresearch", "providers.json")
+	r := &ResearchRouter{
+		providers:  []SearchProvider{fp},
+		maxResults: 8,
+		budget:     5,
+		fallback:   map[ResearchFailureClass]struct{}{},
+		guard:      NewProviderGuard(wr, guardPath, clk),
+		cache:      NewResearchResultCache(wr.Cache, "", "", clk),
+		clock:      clk,
+	}
+
+	rep1, err := r.Search(context.Background(), SearchQuery{Query: "guard probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.Cache != nil || calls != 1 {
+		t.Fatalf("first search must be a fresh miss: cache=%v calls=%d", rep1.Cache, calls)
+	}
+	if _, err := os.Stat(guardPath); err != nil {
+		t.Fatalf("guard state must persist after the miss: %v", err)
+	}
+	guardBefore, err := os.ReadFile(guardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep2, err := r.Search(context.Background(), SearchQuery{Query: "guard probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Cache == nil || calls != 1 {
+		t.Fatalf("second search must be a cache hit with no provider call: cache=%v calls=%d", rep2.Cache, calls)
+	}
+	guardAfter, err := os.ReadFile(guardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(guardBefore, guardAfter) {
+		t.Error("a cache hit must not touch the guard's durable state")
+	}
+}
+
+// TestResearchStandaloneCacheDedup pins AC-1 across invocations: each
+// ResearchSearch call builds a fresh router, so dedup between calls must
+// come from the durable file — the provider is hit once for two equivalent
+// requests inside the TTL, and the second report carries provenance.
+func TestResearchStandaloneCacheDedup(t *testing.T) {
+	var srvHits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt64(&srvHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"results":[{"title":"t","url":"https://hit.example","snippet":"s"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	cfg := Config{
+		StateDir: t.TempDir(),
+		WebResearch: WebResearch{
+			Enabled:      true,
+			AllowedRoles: []string{"investigate"},
+			Search:       WebResearchSearch{Backend: "searxng", BackendURL: srv.URL},
+			Cache:        WebResearchCache{TTLSeconds: 300},
+		},
+	}
+	rep1, err := ResearchSearch(context.Background(), cfg, "dedup me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.Cache != nil || atomic.LoadInt64(&srvHits) != 1 {
+		t.Fatalf("first call must be fresh: cache=%v hits=%d", rep1.Cache, srvHits)
+	}
+	rep2, err := ResearchSearch(context.Background(), cfg, "  dedup me  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt64(&srvHits) != 1 {
+		t.Fatalf("equivalent second call must be served from the durable cache, hits=%d", srvHits)
+	}
+	if rep2.Cache == nil {
+		t.Fatal("second call must carry cache provenance")
+	}
+	if rep2.Cache.Provider != "searxng" {
+		t.Errorf("provenance provider = %q, want searxng", rep2.Cache.Provider)
+	}
+}
+
+// TestResearchCacheDisabledLeavesNoState pins AC-10: with the feature
+// enabled but the all-zero cache config, Search/Fetch behave exactly as
+// pre-#61 — no cache state file is created and reports carry no cache key.
+func TestResearchCacheDisabledLeavesNoState(t *testing.T) {
+	var srvHits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		atomic.AddInt64(&srvHits, 1)
+		if strings.Contains(req.URL.Path, "/search") {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"results":[{"title":"t","url":"https://hit.example","snippet":"s"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html><head><title>P</title></head><body>body</body></html>"))
+	}))
+	t.Cleanup(srv.Close)
+	stateDir := t.TempDir()
+	cfg := Config{
+		StateDir: stateDir,
+		WebResearch: WebResearch{
+			Enabled:        true,
+			AllowedRoles:   []string{"investigate"},
+			Search:         WebResearchSearch{Backend: "searxng", BackendURL: srv.URL},
+			HTTPExceptions: []string{srv.Listener.Addr().String()},
+		},
+	}
+	rep1, err := ResearchSearch(context.Background(), cfg, "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := ResearchSearch(context.Background(), cfg, "q") // no dedup: disabled
+	if err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt64(&srvHits) != 2 {
+		t.Fatalf("with the cache disabled every call must hit the provider, hits=%d", srvHits)
+	}
+	rep3, err := ResearchFetch(context.Background(), cfg, srv.URL+"/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, rep := range map[string]*ResearchReport{"search1": rep1, "search2": rep2, "fetch": rep3} {
+		if rep.Cache != nil {
+			t.Errorf("%s: disabled cache must not set provenance", name)
+		}
+		if b, _ := json.Marshal(rep); strings.Contains(string(b), `"cache"`) {
+			t.Errorf("%s: disabled cache must not serialize a cache key", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "webresearch", "cache")); !os.IsNotExist(err) {
+		t.Error("disabled cache must not create any cache state file")
+	}
 }
