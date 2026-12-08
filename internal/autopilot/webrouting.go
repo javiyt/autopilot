@@ -2,10 +2,12 @@ package autopilot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Ordered provider routing (issue #49, issue #52, issue #54, issue #60).
@@ -52,6 +54,12 @@ type ResearchRouter struct {
 	// reliability config — pre-#60 behavior byte-identical). When set, it
 	// wraps every provider call (search backends and the fetcher).
 	guard *ProviderGuard
+	// cache is the bounded result cache (issue #61): nil = disabled
+	// (all-zero cache config — pre-#61 behavior byte-identical). When set,
+	// Search/Fetch consult it BEFORE any provider call (a hit short-
+	// circuits: zero budget, zero guard resources) and store successful
+	// results after them. The cache sits OUTSIDE the reliability guard.
+	cache *ResearchResultCache
 	// clock drives attempt timestamps and the guard (issue #60 test seam;
 	// realClock in production).
 	clock Clock
@@ -134,6 +142,15 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 		}
 		r.guard = NewProviderGuard(cfg.WebResearch, statePath, r.clock)
 	}
+	// Result cache (issue #61): active only when the feature is enabled
+	// AND at least one cache field is set (all-zero config keeps pre-#61
+	// behavior byte-identical: no lookups, no state file, no provenance).
+	// The durable file lives under the per-project state dir
+	// (<state_dir>/webresearch/cache/cache.json) and the key mixes in the
+	// project id, so projects never share entries or files (AC-5).
+	if webResearchCacheEnabled(cfg.WebResearch) {
+		r.cache = NewResearchResultCache(cfg.WebResearch.Cache, cfg.SelectedProjectID, webResearchCacheStatePath(cfg.StateDir), r.clock)
+	}
 	return r, nil
 }
 
@@ -168,6 +185,22 @@ func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchRe
 	if len(r.providers) == 0 {
 		report.Failures = append(report.Failures, ResearchFailure{Provider: "-", Class: string(FailureSearchUnavailable), Message: "no search providers configured"})
 		return report, newFailure(FailureSearchUnavailable, "no search providers configured")
+	}
+	// Result cache (issue #61): consulted after validation, before the
+	// provider chain — a hit short-circuits with zero budget and zero
+	// guard resources (the guard never sees a cache hit). The key mixes in
+	// the producing provider, so a chain consults each member in order and
+	// the first live hit wins. A hit report carries cache provenance and
+	// NO attempt entries (no provider call was made).
+	if r.cache != nil {
+		if entry, ok := r.cache.GetSearch(r.ProviderOrder(), q.Query); ok {
+			if data, ok := decodeResearchCacheData(entry.Data); ok {
+				report.Provider = entry.Provider
+				report.Results = data.Hits
+				report.Cache = researchCacheProvenance(entry, r.clock)
+				return report, nil
+			}
+		}
 	}
 
 	remaining := r.budget // per-task budget (never on router state)
@@ -243,6 +276,12 @@ func (r *ResearchRouter) Search(ctx context.Context, q SearchQuery) (*ResearchRe
 			Class:    researchAttemptOK,
 			At:       researchAttemptTime(r.clock),
 		})
+		// Result cache (issue #61): store the SUCCESSFUL, clamped result
+		// (success includes an empty hit list — issue #53). Best effort:
+		// an oversized entry is silently not cached.
+		if r.cache != nil {
+			r.cache.StoreSearch(p.Name(), q.Query, report.Results)
+		}
 		return report, nil
 	}
 	if lastErr == nil {
@@ -264,6 +303,19 @@ func (r *ResearchRouter) Fetch(ctx context.Context, rawURL string) (*ResearchRep
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		report.Failures = append(report.Failures, ResearchFailure{Provider: "fetch", Class: string(FailureFetchBlocked), Message: "only absolute http(s) URLs are allowed"})
 		return report, newFailure(FailureFetchBlocked, "only absolute http(s) URLs are allowed")
+	}
+	// Result cache (issue #61): after URL validation, before the fetcher —
+	// a hit short-circuits (zero guard resources). The fetch key mixes in
+	// the "fetch" provider identity and normalizes the URL (sorted params,
+	// no fragment — AC-12).
+	if r.cache != nil {
+		if entry, ok := r.cache.GetFetch(rawURL); ok {
+			if data, ok := decodeResearchCacheData(entry.Data); ok {
+				report.Docs = []FetchedDocument{*data.Doc}
+				report.Cache = researchCacheProvenance(entry, r.clock)
+				return report, nil
+			}
+		}
 	}
 	// Issue #60: the guard wraps the single fetcher call (bounded retries
 	// + breaker + rate limit + concurrency gate, key "fetch").
@@ -287,5 +339,40 @@ func (r *ResearchRouter) Fetch(ctx context.Context, rawURL string) (*ResearchRep
 		return report, err
 	}
 	report.Docs = []FetchedDocument{*doc}
+	// Result cache (issue #61): store the SUCCESSFUL document (2xx only —
+	// the fetcher returns a doc only on 2xx; StoreFetch re-checks as
+	// defense in depth). Best effort.
+	if r.cache != nil {
+		r.cache.StoreFetch(rawURL, doc)
+	}
 	return report, nil
+}
+
+// researchCacheProvenance builds the additive cache-hit provenance from a
+// cache entry (issue #61, AC-6): the producing provider, the original
+// fetch time (entry stored_at) and the hit-serving time, all RFC3339 UTC.
+func researchCacheProvenance(e *cacheEntry, c Clock) *CacheProvenance {
+	return &CacheProvenance{
+		Provider: e.Provider,
+		CachedAt: e.StoredAt.UTC().Format(time.RFC3339),
+		ServedAt: researchAttemptTime(c),
+	}
+}
+
+// decodeResearchCacheData decodes a cached payload (issue #61). A missing
+// doc (fetch entries always carry one) fails the decode and the router
+// falls through to a fresh fetch; a missing hits list normalizes to an
+// empty, non-nil slice (wire-identical to a fresh empty success).
+func decodeResearchCacheData(data json.RawMessage) (*researchCacheData, bool) {
+	var d researchCacheData
+	if err := json.Unmarshal(data, &d); err != nil {
+		return nil, false
+	}
+	if d.Doc != nil {
+		return &d, true
+	}
+	if d.Hits == nil {
+		d.Hits = []SearchHit{}
+	}
+	return &d, true
 }

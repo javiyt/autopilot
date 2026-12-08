@@ -457,7 +457,28 @@ models:
 #   persists to <state_dir>/webresearch/providers.json — content-free
 #   (counters + RFC3339 timestamps only; never URLs, queries or
 #   credentials). A missing/corrupt file loads as fresh zero state.
-
+#   --- Result cache (issue #61, OPT-IN) ---
+#   Absent/zero for every field below = pre-#61 behavior exactly (no cache
+#   lookups, no state file, no provenance on the report). Setting ANY one
+#   engages the bounded, TTL-based result cache at the router, OUTSIDE the
+#   reliability guard: a cache hit short-circuits the provider/fetcher with
+#   zero budget and zero guard resources, and its report carries additive
+#   `cache` provenance (provider / cached_at / served_at, RFC3339 UTC).
+#   Identical requests are deduplicated: search keys are the normalized
+#   (lowercased, trimmed) query + provider, fetch keys the normalized URL
+#   (sorted params, no fragment) — both mixed with the project scope, so
+#   projects never share entries. Only successful results are cached:
+#   credentials, auth failures (401/403) and non-2xx responses are never
+#   stored; empty-but-successful search results ARE. State persists to
+#   <state_dir>/webresearch/cache/cache.json (0600, atomic writes, content-
+#   free SHA256 keys — never query text or credentials; a missing/corrupt
+#   file loads as an empty cache). Least-recently-used entries are evicted
+#   first (oldest last-access, ties by key sort); an entry larger than
+#   max_bytes is never cached.
+#   cache:
+#     ttl_seconds: 300      # 1..86400 entry lifetime, default 300
+#     max_entries: 200      # 1..10000 entries, default 200
+#     max_bytes: 5242880    # 1 KiB..50 MiB total payload, default 5 MiB
 # ======================= ALLOWED MODELS LIST (Telegram) =======================
 #
 # List of models that can be changed via Telegram (/use <role> <model>)
