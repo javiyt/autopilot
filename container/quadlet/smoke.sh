@@ -131,6 +131,24 @@ podman ps --format '{{.Names}}' 2>/dev/null | grep -q '^pi-autopilot$' \
     || fail "container pi-autopilot is not running after restart"
 ok "container pi-autopilot is alive after restart"
 
+# --- 4b. Persistent state survives restart (issue #150, AC-6) ---------------
+# The state volume must be reattached and writable after a restart/recreate:
+# the supervisor re-creates its lock file under /autopilot/state (the
+# persistent mount) at startup. The container user is fixed at 1000:1000;
+# the host UID may differ, so the assertion is on the persistent mount, not
+# on ownership. Bounded wait, fail-closed.
+i=0
+while [ $i -lt 30 ]; do
+    if podman exec pi-autopilot sh -c 'test -f /autopilot/state/supervisor.lock' 2>/dev/null; then
+        break
+    fi
+    i=$((i+1))
+    sleep 1
+done
+podman exec pi-autopilot sh -c 'test -f /autopilot/state/supervisor.lock' 2>/dev/null \
+    || fail "persistent state lost after restart: /autopilot/state/supervisor.lock missing"
+ok "persistent state survived restart (supervisor.lock re-created under /autopilot/state)"
+
 # --- 5. Takeover: a second supervisor over the same state dir must fail ------
 # Derive the state dir from the config (the Quadlet unit bind-mounts it).
 # The native supervisor (pi-autopilot run) over the same state dir must fail

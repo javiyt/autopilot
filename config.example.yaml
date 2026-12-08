@@ -23,16 +23,23 @@ milestone: ""
 label: ""
 
 # Directory for state and artifacts (relative to config)
-# 
-# Container deployment (issue #15): the Quadlet unit sets
-# Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state, and this value is
-# expanded by ReadConfig's env-var expansion. To keep ONE config file usable
-# both natively and in the container, set state_dir to a relative path (as
-# below) — it resolves against the config dir on the host, and the container
-# entrypoint overrides it via PI_AUTOPILOT_STATE_DIR. Alternatively, use an
-# explicit env reference: state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"
-# so the container's env override wins and the host default (./autopilot-state)
-# is used when the var is unset.
+#
+# Container deployment (issues #15/#150): the Quadlet unit sets
+# Environment=PI_AUTOPILOT_STATE_DIR=/autopilot/state, and ReadConfig expands
+# env references in state_dir. To keep ONE config file usable both natively and
+# in the container, prefer the explicit env reference:
+#   state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"
+# The supervisor resolves state_dir deterministically (issue #150):
+#   - natively: relative values resolve against the config dir (as today);
+#   - in the container: an omitted value or the portable default
+#     (./autopilot-state after the env var is unset) resolves to
+#     PI_AUTOPILOT_STATE_DIR when set, else the persistent state mount
+#     /autopilot/state; other relative values resolve against the config dir
+#     and then FAIL the startup guard when they land on the read-only config
+#     mount (/autopilot/config) — never a raw "read-only file system" mid-run.
+# Never point state_dir at the config directory: in the container it is
+# read-only. Explicit absolute paths are honored but must stay under /autopilot
+# (e.g. /autopilot/state) and be writable.
 state_dir: ./autopilot-state
 
 # Managed (isolated) Pi agent directory holding the generated models.json.

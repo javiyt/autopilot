@@ -86,6 +86,14 @@ type serviceInstallPlan struct {
 // else.
 func planServiceInstall(cfg Config, token string, goos string) (serviceInstallPlan, error) {
 	var p serviceInstallPlan
+	// Container state_dir resolution/guard (issue #150): the unit paths
+	// (secret file, logs, runner) live under the effective state dir;
+	// validate before rendering. Identity for native configs.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return p, err
+	}
+	cfg.StateDir = resolved
 	if strings.TrimSpace(token) == "" || strings.ContainsAny(token, "\r\n \t") {
 		return p, fmt.Errorf("telegram token must be a single non-empty value without whitespace (it came in empty or with CR/LF/whitespace; fix the PI_AUTOPILOT_TELEGRAM_TOKEN export)")
 	}

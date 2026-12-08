@@ -105,6 +105,14 @@ type Registry struct {
 // byte-identically to base HEAD. Corrupt or version-mismatched files fail
 // loudly; the file is never auto-repaired.
 func LoadRegistry(cfg Config, runner RegistryRunner) (*Registry, error) {
+	// Container state_dir resolution/guard (issue #150): the registry file
+	// and per-project state trees live under the effective state dir;
+	// validate before any state mutation. Identity for native configs.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = resolved
 	if len(cfg.Projects) == 0 {
 		return nil, errors.New("registry requires a multi-project config (projects:)")
 	}
@@ -821,6 +829,13 @@ func redactAPIKey(v string) string {
 // with a running supervisor (issue #23, plan §6). The caller closes the
 // returned file to release.
 func AcquireRegistryLock(cfg Config) (*os.File, error) {
+	// Container state_dir resolution/guard (issue #150): validate the lock
+	// target BEFORE mkdir/lock acquisition. Identity for native configs.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = resolved
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, err
 	}

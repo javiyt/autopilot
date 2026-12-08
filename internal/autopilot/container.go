@@ -432,6 +432,13 @@ func ContainerRestart() (string, error) {
 // (non-blocking flock on <state_dir>/supervisor.lock) to show whether the lock
 // is held (a supervisor is running) or free.
 func ContainerStatus(cfg Config) (string, error) {
+	// Container state_dir resolution/guard (issue #150): the lock probe
+	// targets the effective (resolved) state dir. Identity for native configs.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return "", err
+	}
+	cfg.StateDir = resolved
 	if goos := runtime.GOOS; goos != "linux" {
 		return "", fmt.Errorf("container deployment requires Linux (rootless Podman + systemd user manager), not %s", goos)
 	}

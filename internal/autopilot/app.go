@@ -68,6 +68,15 @@ type App struct {
 }
 
 func NewApp(cfg Config, botToken string) (*App, error) {
+	// Container state_dir resolution/guard (issue #150): validate the
+	// effective state dir BEFORE the first state mutation (MkdirAll below).
+	// Identity for native configs (relative dirs keep working-directory
+	// semantics).
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = resolved
 	for _, tool := range []string{"git", "gh", "pi"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			return nil, fmt.Errorf("%s not on PATH", tool)

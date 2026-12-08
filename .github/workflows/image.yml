@@ -59,6 +59,43 @@ jobs:
             --platform "${{ matrix.platform }}" \
             pi-autopilot-image:ci container/smoke.sh
 
+      - name: "Guard: read-only config state_dir fails early (issue #150)"
+        # The portable config with a RELATIVE non-default state_dir resolves
+        # against the read-only config mount. The entrypoint guard (and the
+        # Go resolver behind it) must fail BEFORE exec with the actionable
+        # diagnostic, on both architectures, as the image's unprivileged user.
+        run: |
+          set -eu
+          printf 'state_dir: ./bad-state\n' > guard-bad-config.yaml
+          OUT="$(docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$(pwd)/guard-bad-config.yaml:/autopilot/config/config.yaml:ro" \
+            -v pi-autopilot-guard-state:/autopilot/state \
+            pi-autopilot-image:ci 2>&1)" || true
+          printf '%s\n' "$OUT"
+          printf '%s' "$OUT" | grep -q 'read-only config mount' \
+            || { echo "entrypoint guard: actionable message missing"; exit 1; }
+          echo "guard: bad state_dir failed early with the actionable message"
+
+      - name: "Guard: portable default starts on the persistent state mount (issue #150)"
+        # The portable one-file config (env reference + relative default) with
+        # PI_AUTOPILOT_STATE_DIR unset must NOT trip the guard: the effective
+        # state dir is the persistent state mount, and the container proceeds
+        # past the guard to exec the supervisor (which then exits non-zero for
+        # its own operator-side reasons: no token/gh auth — that is expected
+        # and must not be the guard message).
+        run: |
+          set -eu
+          printf 'state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"\n' > guard-portable-config.yaml
+          OUT="$(docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$(pwd)/guard-portable-config.yaml:/autopilot/config/config.yaml:ro" \
+            -v pi-autopilot-guard-state:/autopilot/state \
+            pi-autopilot-image:ci 2>&1)" || true
+          printf '%s\n' "$OUT"
+          if printf '%s' "$OUT" | grep -q 'read-only config mount'; then
+            echo "portable default must not trip the config-mount guard"; exit 1
+          fi
+          echo "guard: portable default passed (effective state dir is /autopilot/state)"
+
       - name: Denylist scan (no credentials/config baked, AC-4)
         # Mirrors the release archive safety-scan denylist: nothing in the
         # image's /autopilot tree may be a secret, state file or personal YAML.
