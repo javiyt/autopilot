@@ -109,6 +109,14 @@ func NewSupervisor(cfg Config, botToken string) (*Supervisor, error) {
 // (issue #23 testability): newAppFn nil = production NewApp; tests inject a
 // fake so supervisor lifecycle tests need no git/gh/pi on PATH.
 func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, error)) (*Supervisor, error) {
+	// Container state_dir resolution/guard (issue #150): validate the
+	// effective state dir BEFORE the first state mutation or lock
+	// acquisition. Identity for native configs.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateDir = resolved
 	if len(cfg.Projects) == 0 {
 		return nil, errors.New("supervisor requires a multi-project config (projects:)")
 	}

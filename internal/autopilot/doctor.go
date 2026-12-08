@@ -12,6 +12,14 @@ import (
 )
 
 func Doctor(parent context.Context, cfg Config) (string, error) {
+	// Container state_dir resolution/guard (issue #150): the diagnostics
+	// report the effective (resolved) state dir and fail early when the
+	// container state target is unusable. Identity for native configs.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return "", err
+	}
+	cfg.StateDir = resolved
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	var lines []string
@@ -92,6 +100,13 @@ func coordinationDoctor(cfg Config) []string {
 // managed environment and verifies every role model resolves. It prints key
 // *sources* only — never key values (AC-3).
 func ManagedDoctor(parent context.Context, cfg Config) (string, error) {
+	// Container state_dir resolution/guard (issue #150): the managed Pi
+	// install lives under the effective state dir; validate before syncing.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return "", err
+	}
+	cfg.StateDir = resolved
 	if err := SyncManagedPi(cfg); err != nil {
 		return "", fmt.Errorf("managed Pi sync: %w", err)
 	}

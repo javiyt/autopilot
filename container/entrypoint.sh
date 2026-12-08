@@ -28,6 +28,47 @@ fail() { printf 'entrypoint: ERROR: %s\n' "$*" >&2; exit 1; }
 touch "${STATE_DIR}/.write-test-$$" 2>/dev/null || fail "state dir ${STATE_DIR} is not writable; mount it read-write."
 rm -f "${STATE_DIR}/.write-test-$$"
 
+# --- issue #150: state_dir must not resolve under the read-only config mount ---
+# The portable one-file config uses:
+#   state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"
+# When PI_AUTOPILOT_STATE_DIR is unset that expands to the RELATIVE default
+# ./autopilot-state. The supervisor resolves that portable default to the
+# persistent state mount (/autopilot/state), but any OTHER relative value
+# resolves against the read-only config dir (/autopilot/config) and would
+# otherwise fail mid-startup with a raw "read-only file system". Compute the
+# effective value here exactly like the supervisor's env expansion (sh expands
+# ${VAR} / ${VAR:-default} against the container environment) and fail early
+# with an actionable message before the supervisor starts. The supervisor's
+# own resolver (internal/autopilot/statedir.go) remains authoritative; this
+# guard only adds an earlier, bounded, human-readable failure.
+STATE_DIR_RAW="$(sed -n 's/^state_dir:[[:space:]]*//p' "${CONFIG_DIR}/config.yaml" 2>/dev/null | head -n 1 | tr -d '\r' | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/" || true)"
+if [ -n "$STATE_DIR_RAW" ]; then
+    # Best-effort env expansion; on any failure fall back to the raw value
+    # (the supervisor re-checks authoritatively and reports the exact cause).
+    # shellcheck disable=SC2046  # deliberate: expand ${VAR} / ${VAR:-default}
+    STATE_DIR_EFF="$(sh -c "printf '%s' \"$STATE_DIR_RAW\"" 2>/dev/null || true)"
+    [ -n "$STATE_DIR_EFF" ] || STATE_DIR_EFF="$STATE_DIR_RAW"
+    case "$STATE_DIR_EFF" in
+        ./autopilot-state|autopilot-state)
+            # Portable default with the env var unset: the supervisor resolves
+            # it to the persistent state mount.
+            STATE_DIR_EFF="/autopilot/state"
+            ;;
+        /*)
+            : # absolute: as-is
+            ;;
+        *)
+            # Other relative values resolve against the config dir.
+            STATE_DIR_EFF="/autopilot/config/$STATE_DIR_EFF"
+            ;;
+    esac
+    case "$STATE_DIR_EFF" in
+        /autopilot/config|/autopilot/config/*)
+            fail "state_dir resolves to $STATE_DIR_EFF under the read-only config mount; set state_dir to an absolute path under /autopilot (e.g. /autopilot/state) or export PI_AUTOPILOT_STATE_DIR, and bind-mount a read-write state volume to /autopilot/state"
+            ;;
+    esac
+fi
+
 # Ensure the managed Pi directories exist inside the state volume (the
 # supervisor would also create them, but pre-seeding makes first-run
 # ownership explicit for the unprivileged user).

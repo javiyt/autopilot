@@ -108,6 +108,12 @@ Key points:
   sets `PI_AUTOPILOT_STATE_DIR=/autopilot/state`; natively the env var is unset
   and the relative default `./autopilot-state` resolves against the config dir.
   One file, both deployments.
+  Since issue #150 the supervisor also resolves this deterministically in the
+  container: an omitted `state_dir` or the portable default resolves to
+  `PI_AUTOPILOT_STATE_DIR` when set, else `/autopilot/state` — never a path
+  under the read-only config mount `/autopilot/config`. Any other relative value
+  resolves against the config dir and is rejected at startup with an actionable
+  error (see section 10).
 - `api_key: "${OMLX_API_KEY}"` — environment reference, never a literal. The
   value is resolved from the Pi's environment at request time.
 - `base_url` — the Mac's LAN/Tailscale address. `https://` preferred; plain
@@ -318,3 +324,53 @@ one fails at start.
 The doctor appends a transport warning for plain `http://` off-LAN endpoints.
 The key travels only to the declared endpoint and never to logs, `models.json`,
 argv, or Telegram output.
+
+## 10. Troubleshooting
+
+### 10.1 `state_dir` resolves under the read-only config mount (issue #150)
+
+Symptom — the container fails at startup (supervisor or entrypoint) with a
+message like:
+
+```
+entrypoint: ERROR: state_dir resolves to /autopilot/config/autopilot-state under the read-only config mount; set state_dir to an absolute path under /autopilot (e.g. /autopilot/state) or export PI_AUTOPILOT_STATE_DIR, and bind-mount a read-write state volume to /autopilot/state
+```
+
+or the Go resolver's equivalent:
+
+```
+container state_dir /autopilot/config/autopilot-state is not writable: mkdir /autopilot/config/autopilot-state: read-only file system
+```
+
+Cause: the portable config's relative `state_dir` default (after the
+`PI_AUTOPILOT_STATE_DIR` env reference is unset) resolved against the read-only
+config mount `/autopilot/config` instead of the persistent state volume.
+
+Fix (pick one, in order of preference):
+
+1. Use the portable env reference and let the unit set the variable:
+   `state_dir: "${PI_AUTOPILOT_STATE_DIR:-./autopilot-state}"` — the Quadlet
+   unit sets `PI_AUTOPILOT_STATE_DIR=/autopilot/state`, so the effective value
+   is the persistent mount on both native and container deployments.
+2. Explicit absolute path: `state_dir: /autopilot/state` (must stay under
+   `/autopilot` and be writable).
+3. Export `PI_AUTOPILOT_STATE_DIR` in the unit's `Environment=` and reference it.
+
+Then bind-mount a read-write volume to `/autopilot/state` (the Quadlet unit
+already declares `Volume=autopilot-state.volume:/autopilot/state`). The
+supervisor validates the effective state dir before any state mutation, so a
+mis-configured path fails immediately with the message above — never a raw
+`read-only file system` mid-run, and never a credential value in the message.
+
+### 10.2 Persistent state across container restart/recreate
+
+The state volume (`autopilot-state.volume` for Quadlet) is reattached on every
+restart and recreate; `state.json`, worktrees, `service-secrets.env` and the
+managed Pi install must survive. Verify after a restart:
+
+```bash
+podman exec pi-autopilot test -f /autopilot/state/supervisor.lock
+```
+
+The CI volume round-trip (`.github/workflows/image.yml`) and the Quadlet host
+smoke (`container/quadlet/smoke.sh`, step 4b) assert this on every PR.

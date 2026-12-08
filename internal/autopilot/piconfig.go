@@ -440,6 +440,13 @@ func (p *piProvider) hasModel(id string) bool {
 // purge, and a fresh state tree needs the first install. Disabled blocks
 // purge any stale install and never invoke pi.
 func SyncManagedPi(cfg Config) error {
+	// Container state_dir resolution/guard (issue #150): the managed agent
+	// dir is created under the effective state dir; validate before mutating.
+	resolved, err := ResolveStateDir(cfg)
+	if err != nil {
+		return err
+	}
+	cfg.StateDir = resolved
 	data, err := BuildManagedModelsJSON(cfg)
 	if err != nil {
 		return err

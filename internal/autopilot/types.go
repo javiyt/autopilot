@@ -270,19 +270,17 @@ func ReadConfig(path string) (Config, error) {
 	if cfg.Repo != "" && !repoPattern.MatchString(cfg.Repo) {
 		return cfg, errors.New("repo must be owner/repo")
 	}
-	if cfg.StateDir == "" {
-		return cfg, errors.New("state_dir is required")
-	}
-	// Convert to absolute path if needed
-	if !filepath.IsAbs(cfg.StateDir) {
-		cfg.StateDir = filepath.Join(filepath.Dir(path), cfg.StateDir)
-	}
-	absStateDir, err := filepath.Abs(cfg.StateDir)
+	// Resolve the effective state dir (issue #150): native configs keep the
+	// historical config-dir-relative + Abs normalization byte-for-byte (an
+	// empty state_dir is rejected with "state_dir is required"); configs
+	// loaded from the container layout apply the portable-default rule and
+	// the container write-target guard (see statedir.go). cfg.Path is set
+	// first because container mode is detected from the config path.
+	cfg.Path = path
+	cfg.StateDir, err = resolveStateDirForLoad(path, cfg.StateDir)
 	if err != nil {
 		return cfg, err
 	}
-	cfg.StateDir = absStateDir
-	cfg.Path = path
 	if cfg.PollSeconds <= 0 {
 		cfg.PollSeconds = 60
 	}
