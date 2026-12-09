@@ -869,6 +869,70 @@ telegram_chat_id: 0
 #     #   budget:
 #     #     max_usd_per_month: 25
 #
+# # Raspberry Pi pilot profile (issue #115): local oMLX preferred, QwenCloud
+# # pay-as-you-go fallback DISABLED until explicitly authorized, conservative
+# # caps, cheaper implement model + stronger review model, health/failback and
+# # the opt-in daily Telegram digest. Budget totals cover Autopilot spend only
+# # (no other services, no taxes) unless explicitly accounted for.
+# inference:
+#   cloud:
+#     enabled: false                    # authorize only after the pilot plan
+#     budget:
+#       monthly_usd: 5                  # REQUIRED when enabled; pilot cap
+#       daily_usd: 1                    # conservative stop-loss
+#   tariffs:                            # pricing basis for estimates (#108)
+#     - provider: qwencloud
+#       currency: USD
+#       version: "2026-12"
+#       models:
+#         - id: qwen3-coder
+#           input_per_mtok: 100000
+#           output_per_mtok: 400000
+#   ledger:
+#     timezone: Europe/Madrid           # billing periods + daily digest tz
+#   providers:
+#     - name: mac-studio
+#       kind: local
+#       protocol: omlx
+#       base_url: http://mac-studio:8000/v1
+#       capabilities: [chat, thinking]
+#       models:
+#         - id: Qwen3.8-27B-4bit
+#           context_window: 32768
+#           max_output_tokens: 8192
+#       health:
+#         probe_timeout_seconds: 10
+#         max_failures: 3               # circuit breaker (#111)
+#         cooldown_seconds: 60
+#         saturation_failover_seconds: 0 # NEVER fail over on a busy local
+#     # Cloud fallback: catalog entry present but the GLOBAL GATE stays
+#     # closed until authorized; when enabled, admission (#110) enforces the
+#     # caps at the request boundary.
+#     # - name: qwencloud
+#     #   ... (see the cloud example above) ...
+# models:
+#   implement:
+#     provider: mac-studio
+#     id: Qwen3.8-27B-4bit              # low-cost implementation model
+#     candidates:                       # local-first failback (#112)
+#       - provider: mac-studio
+#         model: Qwen3.8-27B-4bit
+#       - provider: qwencloud
+#         model: qwen3-coder
+#   review:
+#     provider: mac-studio
+#     id: Qwen3.8-27B-4bit
+#     escalation:                       # bounded stronger-model escalation
+#       chain: [qwencloud/qwen3-coder]
+#       max_attempts: 2
+#       max_incremental_usd: 1.5
+#       min_failures: 2
+# reports:
+#   daily_summary:
+#     enabled: true                     # 08:00 Madrid digest (#114)
+#     time: "08:00"
+#     timezone: Europe/Madrid
+
 # projects:
 #   - id: autopilot
 #     # ... existing fields ...
