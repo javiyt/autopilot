@@ -70,7 +70,7 @@ case "$resp1" in
     text=$(printf '%s' "$resp1" | sed 's/.*"content":"\([^"]*\)".*/\1/')
     ;;
 esac
-printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$text"
+printf '{"type":"message_end","message":{"id":"msg-e2e-final","role":"assistant","stopReason":"stop","usage":{"input_tokens":120,"cached_input_tokens":64,"output_tokens":35},"content":[{"type":"text","text":"%s"}]}}\n' "$text"
 printf '{"type":"agent_settled","aborted":false}\n'
 `
 
@@ -166,6 +166,16 @@ inference:
         - id: qwen3.8-flash
           max_output_tokens: 8192
         - id: qwen4-max
+  tariffs:
+    - provider: qwencloud
+      currency: USD
+      version: 2026-12-01
+      models:
+        - id: qwen3.8-flash
+          input_per_mtok: 200000
+          cached_input_read_per_mtok: 40000
+          output_per_mtok: 1500000
+          reasoning_included_in_output: true
 models:
   investigate: {provider: ollama, id: qwen2.5:7b, thinking: low}
   plan:
@@ -230,6 +240,34 @@ telegram_chat_id: 12345
 	}
 	if res.Text != "TOOL_ROUNDTRIP_OK" {
 		t.Errorf("expected the post-tool-result answer, got %q", res.Text)
+	}
+
+	// Usage accounting (issue #108): the session's request is captured with
+	// the reported usage and priced by the configured tariff. Expected:
+	// uncached input 56 (120-64), cached read 64, output 35 ->
+	// 56*200000 + 64*40000 + 35*1500000 = 66.26e6 micro-scaled -> 66260 nano USD.
+	recs, err := autopilot.LoadUsage(autopilot.UsageLogPath(cfg))
+	if err != nil {
+		t.Fatalf("usage log: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected exactly 1 counted request, got %d: %+v", len(recs), recs)
+	}
+	rec := recs[0]
+	if !rec.UsageKnown || rec.Provider != "qwencloud" || rec.Model != "qwen3.8-flash" || rec.Role != "plan" {
+		t.Errorf("usage record context wrong: %+v", rec)
+	}
+	if rec.Currency != "USD" || rec.TariffVersion != "2026-12-01" || rec.CostSource != "tariff" {
+		t.Errorf("usage record pricing basis wrong: %+v", rec)
+	}
+	if rec.Tokens.Input != 120 || rec.Tokens.CachedInputRead != 64 || rec.Tokens.Output != 35 {
+		t.Errorf("usage tokens wrong: %+v", rec.Tokens)
+	}
+	if rec.EstimatedCostNanos != 66260 {
+		t.Errorf("estimated cost: got %d nanos, want 66260", rec.EstimatedCostNanos)
+	}
+	if rec.EventKey != "msg-e2e-final" {
+		t.Errorf("dedupe key must be the reported message ID, got %q", rec.EventKey)
 	}
 
 	mock.mu.Lock()
