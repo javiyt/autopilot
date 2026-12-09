@@ -216,6 +216,12 @@ func ManagedDoctor(parent context.Context, cfg Config) (string, error) {
 		lines = append(lines, "web research entry: verified (sha256 "+wh[:12]+"...)")
 		lines = append(lines, "web research backend: "+wr.Search.Backend+" ("+wr.Search.BackendURL+")")
 		lines = append(lines, "web research key source: "+webResearchKeySource(cfg))
+		// JSON API adapters (issue #66): identity, declared capabilities and
+		// credential *sources* only — never key values.
+		for _, ad := range wr.Adapters {
+			lines = append(lines, "web research adapter: "+ad.Name+" ("+strings.Join(ad.Capabilities, ", ")+") "+ad.BaseURL)
+			lines = append(lines, "web research adapter "+ad.Name+" key source: "+webResearchAdapterKeySource(ad))
+		}
 	}
 	// Live remote endpoint/model check (issue #5): unreachable or
 	// auth-failed remote endpoints are a hard doctor failure so the operator

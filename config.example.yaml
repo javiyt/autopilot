@@ -367,6 +367,12 @@ models:
 #     reject the whole config. External fallback (phase-2 providers, #64/#65)
 #     is opt-in and bound by this same policy. Each attempt is recorded as
 #     bounded, content-free metadata in the report (`attempts`).
+#   - JSON API adapters (issue #66): explicit trusted endpoints for JSON
+#     search/fetch APIs (e.g. an internal scraping service) with
+#     declarative request/response mapping, bounded parsing, auth via
+#     ${VAR} secret reference and declared capabilities. No scripts, no
+#     code-executing templates, no model-controlled endpoints — see the
+#     `adapters` block below for the full contract and an example.
 #   - Retrieval is https-only unless a host is listed in http_exceptions
 #     (exact host or host:port, loopback recommended); every redirect hop is
 #     re-validated, scheme downgrades are blocked, credentials never cross
@@ -417,6 +423,63 @@ models:
 #     #   api_key: "${CAMOFOX_ACCESS_KEY}"   # required when the server sets
 #     #                                       # CAMOFOX_ACCESS_KEY; child env
 #     #                                       # PI_AUTOPILOT_WEBRESEARCH_KEY_CAMOFOX
+#
+#   # --- JSON API adapters (issue #66, OPT-IN) ---
+#   # Explicit, operator-declared TRUSTED endpoints for JSON search/fetch
+#   # APIs (e.g. an internal scraping service). Absent/empty = pre-#66
+#   # behavior exactly. The mapping is declarative data — there are NO
+#   # scripts, NO code-executing templates and NO model-controlled
+#   # endpoints: the origin, path and parameter names come exclusively
+#   # from this config; the request data ({query}, {max_results} for
+#   # search, {url} for fetch — the only allowed placeholders) is
+#   # substituted as escaped query/body values. Constraints enforced at
+#   # config load (fail closed): max 10 adapters; unique bounded names
+#   # (no collision with backend/fetch identities); base_url must be a
+#   # bare http(s) origin; an adapter talks ONLY to that origin (cross-
+#   # origin redirects fail closed, so the credential — always
+#   # `Authorization: Bearer`, never argv/disk/logs — can never leave
+#   # it); responses are capped at 4 MiB and must be JSON; mapped hits
+#   # clamp to max_results; mapped fetch content truncates to
+#   # fetch_max_bytes with a truncation flag. Adapters are GLOBAL config:
+#   # per-project overrides (#65) inherit them unchanged and can never
+#   # declare, remove or alter them.
+#   #   - Search-capable adapters join the provider chain AFTER the
+#   #     primary backend, under the same budget, fallback, reliability
+#   #     guard and cache machinery (401/403 classify search-auth —
+#   #     terminal, never a fallback trigger).
+#   #   - Fetch-capable adapters are consulted, in config order, BEFORE
+#   #     the secure fetcher; each failure is a bounded report entry and
+#   #     the fetch falls through to the secure fetcher (cancellation is
+#   #     terminal).
+#   #
+#   # Integration example (scraping-service):
+#   adapters:
+#     - name: scraping-service
+#       base_url: https://scraping.internal.example   # bare origin only
+#       api_key: "${SCRAPING_API_KEY}"  # env reference (preferred) or
+#                                       # literal; sent only as
+#                                       # Authorization: Bearer
+#       capabilities: [search, fetch]   # declared capability gate: the
+#                                       # search/fetch block is required
+#                                       # iff the capability is declared
+#       search:
+#         method: GET                  # GET (default) or POST
+#         path: /search                # relative to base_url origin only
+#         query:                       # fixed parameters + allowed
+#           q: "{query}"               # placeholders ({query},
+#           limit: "{max_results}"     # {max_results} for search)
+#         results_path: results.items  # dot path to the result array
+#         fields:                      # per-hit mapping (url required;
+#           url: url                   # title/snippet optional dot-paths)
+#           title: title
+#           snippet: snippet
+#       fetch:
+#         method: POST
+#         path: /content
+#         body:                        # POST JSON body ({url} only)
+#           url: "{url}"
+#         content_path: data.content   # dot path to the document text
+#         title_path: data.title       # optional mapped title
 #   max_results: 8          # 1..50, default 8
 #   fetch_max_bytes: 1048576  # 1024..10485760, default 1 MiB
 #   per_task_provider_budget: 5  # 1..100 provider calls per task, default 5

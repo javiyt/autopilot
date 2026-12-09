@@ -60,6 +60,13 @@ type ResearchRouter struct {
 	// circuits: zero budget, zero guard resources) and store successful
 	// results after them. The cache sits OUTSIDE the reliability guard.
 	cache *ResearchResultCache
+	// fetchAdapters holds the fetch-capable JSON API adapters (issue #66)
+	// in config order: consulted, in order, BEFORE the secure fetcher —
+	// the first mapped document wins; adapter failures are recorded as
+	// bounded entries and the fetch falls through to the secure fetcher
+	// (the general mechanism), except cancellation, which is terminal.
+	// Empty (default) = pre-#66 fetch path, byte-identical.
+	fetchAdapters []*jsonAPIAdapter
 	// clock drives attempt timestamps and the guard (issue #60 test seam;
 	// realClock in production).
 	clock Clock
@@ -122,14 +129,32 @@ func NewResearchRouter(cfg Config) (*ResearchRouter, error) {
 			r.camofox = p
 		}
 	}
+	policy := cfg.webResearchPolicy()
+	// JSON API adapters (issue #66): operator-declared trusted endpoints
+	// join the chain AFTER the primary backend (deterministic config order,
+	// same budget/fallback/guard/cache machinery); fetch-capable adapters
+	// are collected for the fetch path. Fail closed: an adapter that cannot
+	// be built is an error, never a silently dropped provider.
+	for i := range cfg.WebResearch.Adapters {
+		ad, err := newJSONAPIAdapter(cfg.WebResearch.Adapters[i], cfg.WebResearchTimeout(), policy.MaxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("web research: %w", err)
+		}
+		if ad.search != nil {
+			r.providers = append(r.providers, ad)
+		}
+		if ad.fetch != nil {
+			r.fetchAdapters = append(r.fetchAdapters, ad)
+		}
+	}
 	// issue #59: the camofox backend fetches through its own
 	// browser-orchestrating fetcher (the secure plain-GET fetcher cannot
 	// drive the tab lifecycle the issue requires); every other backend
 	// keeps the secure fetcher unchanged.
 	if r.camofox != nil {
-		r.fetcher = r.camofox.NewFetcher(cfg.webResearchPolicy().MaxBytes)
+		r.fetcher = r.camofox.NewFetcher(policy.MaxBytes)
 	} else {
-		r.fetcher = newSecureFetcher(cfg.webResearchPolicy())
+		r.fetcher = newSecureFetcher(policy)
 	}
 	// Reliability guard (issue #60): active only when the feature is
 	// enabled AND at least one reliability field is set (all-zero config
@@ -317,26 +342,62 @@ func (r *ResearchRouter) Fetch(ctx context.Context, rawURL string) (*ResearchRep
 			}
 		}
 	}
+	// Fetch-capable JSON API adapters (issue #66): operator-declared fetch
+	// endpoints are consulted in config order BEFORE the secure fetcher;
+	// the first mapped document wins. Each failure is a bounded entry and
+	// the fetch falls through to the next adapter, then to the secure
+	// fetcher (the general mechanism — the fetch chain is deterministic,
+	// not governed by the search fallback policy, which is search-class
+	// only). Cancellation is terminal: a dead context stops the chain.
+	// With no adapters configured this loop is a no-op (pre-#66 path,
+	// byte-identical).
+	var doc *FetchedDocument
+	for _, ad := range r.fetchAdapters {
+		do := func(ctx context.Context) error {
+			var err error
+			doc, err = ad.Fetch(ctx, u)
+			return err
+		}
+		var gerr error
+		if r.guard != nil {
+			gerr = r.guard.Run(ctx, guardActionFetch, "fetch:"+ad.Name(), do)
+		} else {
+			gerr = do(ctx)
+		}
+		if gerr == nil {
+			break // the adapter produced the document — success ends the chain
+		}
+		report.Failures = append(report.Failures, ResearchFailure{
+			Provider: "fetch:" + ad.Name(),
+			Class:    string(failureClassOf(gerr)),
+			Message:  boundedError(gerr),
+		})
+		if failureClassOf(gerr) == FailureFetchCanceled {
+			return report, gerr
+		}
+	}
 	// Issue #60: the guard wraps the single fetcher call (bounded retries
 	// + breaker + rate limit + concurrency gate, key "fetch").
-	var doc *FetchedDocument
-	do := func(ctx context.Context) error {
+	if doc == nil {
+		do := func(ctx context.Context) error {
+			var err error
+			doc, err = r.fetcher.Fetch(ctx, u)
+			return err
+		}
 		var err error
-		doc, err = r.fetcher.Fetch(ctx, u)
-		return err
-	}
-	if r.guard != nil {
-		err = r.guard.Run(ctx, guardActionFetch, "fetch", do)
-	} else {
-		err = do(ctx)
-	}
-	if err != nil {
-		report.Failures = append(report.Failures, ResearchFailure{
-			Provider: "fetch",
-			Class:    string(failureClassOf(err)),
-			Message:  boundedError(err),
-		})
-		return report, err
+		if r.guard != nil {
+			err = r.guard.Run(ctx, guardActionFetch, "fetch", do)
+		} else {
+			err = do(ctx)
+		}
+		if err != nil {
+			report.Failures = append(report.Failures, ResearchFailure{
+				Provider: "fetch",
+				Class:    string(failureClassOf(err)),
+				Message:  boundedError(err),
+			})
+			return report, err
+		}
 	}
 	report.Docs = []FetchedDocument{*doc}
 	// Result cache (issue #61): store the SUCCESSFUL document (2xx only —
