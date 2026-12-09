@@ -194,6 +194,10 @@ func validateHybridInference(cfg Config) error {
 	if err := validateProjectCloudPolicies(cfg, providers); err != nil {
 		return err
 	}
+	// Tariff contract (issue #108): versioned, provider-scoped, non-negative.
+	if err := validateTariffs(cfg, providers); err != nil {
+		return err
+	}
 	// Global role candidates (already finalized: ids required, triage/recover
 	// inherited, providers auto-detected). Global candidates need only the
 	// global gate; per-project narrowing happens at selection/resolution.

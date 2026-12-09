@@ -72,6 +72,10 @@ type Inference struct {
 	// Cloud is the GLOBAL cloud authorization gate (issue #106). Default off:
 	// no cloud routing is valid while it is false, for any project.
 	Cloud CloudGate `yaml:"cloud"`
+	// Tariffs holds the versioned per-provider pricing tables (issue #108).
+	// Paid cloud requests are blocked while their model has no explicit
+	// tariff entry — unknown pricing is never treated as free.
+	Tariffs []Tariff `yaml:"tariffs"`
 }
 
 // Workers holds worker/resource policies. Enforced by the Supervisor

@@ -312,3 +312,68 @@ go test ./test/live/ -run QwenCloud -count=1
 It runs one zero-token probe (credential acceptance + catalog coverage) and
 one minimal chat completion capped at 64 output tokens — one bounded
 request, no retries, no answer-quality assertions.
+
+## Usage and cost accounting (issue #108)
+
+Every managed Pi request is accounted in `<state_dir>/usage.jsonl`
+(append-only JSONL). The unit is ONE provider request/attempt, captured
+from the `message_end` usage blocks of the managed JSONL stream — covering
+all roles (investigate/plan/implement/review/chat/triage), retries,
+failed and cancelled sessions, and compaction; local-only runs are
+accounted the same way.
+
+### Rules
+
+- **Counted once**: usage events deduplicate by the reported message ID, or
+  by a SHA-256 fingerprint of the record fields when the provider reports
+  no ID. A request reported by multiple events (streaming replays) is
+  counted exactly once.
+- **Unknown is explicit**: a session that spent tokens without reporting
+  usage records `usage_known: false, cost_source: "unknown"` — missing data
+  is never treated as free, in the ledger or in aggregations.
+- **Reported vs estimated**: the provider-reported charge
+  (`reported_cost_micro`) is kept separate from the local tariff estimate
+  (`estimated_cost_nanos` + `tariff_version`). Normal inference never
+  requires billing credentials.
+- **Fixed point, ceil rounding**: tariff prices are integer MICRO currency
+  units per MILLION tokens; costs are stored in NANO currency units and
+  rounded UP, so an estimate never rounds below the true cost.
+- **No double counting**: `input` is the TOTAL input count; cached read and
+  cache write are subsets. `reasoning` may be a subset of `output`
+  (OpenAI/Qwen semantics) — a tariff model declares
+  `reasoning_included_in_output: true` and reasoning is then never billed
+  a second time.
+- **Unknown pricing blocks paid requests**: a cloud request proceeds only
+  when an explicit tariff entry exists for its model; otherwise the request
+  is blocked with an actionable error. Local providers are never gated.
+
+### Tariff configuration
+
+```yaml
+inference:
+  tariffs:
+    - provider: qwencloud        # must name a catalog provider
+      currency: USD              # ISO 4217 (required)
+      version: 2026-12-01        # recorded with every estimate (required)
+      models:
+        - id: qwen3.8-flash      # exact model ID; prices in micro USD per 1M tokens
+          input_per_mtok: 200000            # $0.20 / 1M uncached input
+          cached_input_read_per_mtok: 40000 # cache-hit reads
+          cache_write_per_mtok: 0           # 0 = free at this revision (explicit)
+          output_per_mtok: 1500000          # $1.50 / 1M output
+          reasoning_per_mtok: 0
+          reasoning_included_in_output: true
+          context_tiers:          # optional long-context surcharges,
+            - max_context_tokens: 128000    # ascending; first tier covering
+              input_per_mtok: 200000        # the request context applies,
+            - max_context_tokens: 0         # 0 = unbounded
+              input_per_mtok: 400000
+              output_per_mtok: 3000000
+```
+
+Aggregation is available through `SummarizeUsage` / `GroupUsage` (token
+totals, per-currency cost totals, and separate `UnknownUsageRequests` /
+`TariffUnknownRequests` counters so missing data stays visible).
+
+The live smoke test (`test/live/qwencloud_live_test.go`, issue #107)
+remains token-capped; usage accounting adds no network calls of its own.

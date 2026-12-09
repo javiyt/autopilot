@@ -195,6 +195,12 @@ type piEvent struct {
 		StopReason string         `json:"stopReason"`
 		Error      string         `json:"errorMessage"`
 		Content    []messageBlock `json:"content"`
+		// Usage is the provider token-usage block (issue #108). Nil = the
+		// provider reported no usage: captured as explicit unknown.
+		Usage *piUsage `json:"usage"`
+		// ID identifies the message; used to deduplicate repeated usage
+		// reports of the same request.
+		ID string `json:"id"`
 	} `json:"message"`
 }
 
@@ -220,6 +226,14 @@ type PiResult struct {
 // disables alerts (pre-#64 behavior).
 func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath, evidencePath string, alerts *researchFailureAlerts, readOnly bool) PiResult {
 	result := PiResult{LogPath: logPath}
+	// Pricing gate (issue #108): a paid cloud request proceeds only with an
+	// explicit tariff entry — unknown model pricing is never treated as free.
+	// Local providers are free/self-hosted and not gated.
+	if err := cloudTariffGate(cfg, provider, model); err != nil {
+		result.Err = err
+		result.FailureKind = "execution"
+		return result
+	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
 		result.Err = err
 		return result
@@ -337,6 +351,10 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	}
 	var lastProgress atomic.Int64
 	lastProgress.Store(time.Now().UnixNano())
+	// Usage accounting (issue #108): capture the per-request usage blocks the
+	// stream reports and persist them at session end (every exit path, dedup
+	// by message ID or record fingerprint; failures are still counted).
+	usage := newUsageCollector(cfg, role, provider, model, strings.TrimSuffix(filepath.Base(logPath), ".log"))
 	var mu sync.Mutex
 	var stderrBuf bytes.Buffer
 	var fullText strings.Builder
@@ -376,6 +394,9 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 						log.Printf("[pi %s] <- tool %s finished (%d bytes)", role, event.ToolName, n)
 					case "message_end":
 						if event.Message.Role == "assistant" {
+							if event.Message.Usage != nil {
+								usage.add(event.Message.ID, event.Message.Usage)
+							}
 							stopReason = event.Message.StopReason
 							if event.Message.Error != "" {
 								finalError = event.Message.Error
@@ -536,5 +557,10 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 		result.FailureKind = kind
 		result.Err = fmt.Errorf("%w (%s): %s", result.Err, result.FailureKind, truncate(stderrText+" "+finalError, 1300))
 	}
+	// Usage accounting (issue #108): persist the counted requests on every
+	// exit path — successful, failed and cancelled. A session that spent
+	// tokens without reporting usage records explicit unknown usage, never
+	// zero-free. Accounting failures never destabilize the stage.
+	RecordAll(cfg, usage.finalize(result.Err != nil, result.Err != nil && result.FullText != ""))
 	return result
 }
