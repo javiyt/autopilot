@@ -61,7 +61,13 @@ type Supervisor struct {
 	// Pi sessions per inference backend across ALL runners. It is built once
 	// from the registry config and assigned to every runner. A legacy/multi
 	// config with no capacity keys yields a fully permissive pool (legacy no-op).
-	pool      *BackendPool
+	pool *BackendPool
+	// breakers is the single shared inference health circuit registry
+	// (issue #111): every runner probes with the SAME bounded state machine,
+	// so health/capacity knowledge is shared across project workers and a
+	// recovering Mac Studio is probed once (half-open single flight), not by
+	// every worker at once.
+	breakers  *CircuitBreakers
 	mu        sync.Mutex // guards runners, runnerIDs, runnerHandles
 	statePath string     // <global>/supervisor.json
 	lockFile  *os.File
@@ -188,6 +194,9 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 	// config. It is shared by every runner so a named backend's capacity is
 	// enforced across projects that resolve to the same PiProviderKey.
 	s.pool = NewBackendPool(BuildPoolSpec(cfg))
+	// Shared inference health breakers (issue #111): one registry for all
+	// runners — health state is shared across project workers.
+	s.breakers = NewCircuitBreakers(nil)
 	// Coordination (issue #24): distributed mode is explicit opt-in and fails
 	// closed at startup — a store that cannot be flocked is a fatal error,
 	// never a silent standalone fallback. The identity is durable 0600
@@ -405,6 +414,7 @@ func (s *Supervisor) launchProject(id string) error {
 	app.pollTelegram = false  // the Supervisor owns the single poll loop
 	app.multiMode = true      // registry-level commands are fail-close
 	app.pool = s.pool         // shared registry-wide backend pool (issue #20)
+	app.breakers = s.breakers // shared registry-wide health breakers (issue #111)
 
 	s.launchMu.Lock()
 	s.mu.Lock()
