@@ -957,6 +957,12 @@ func (a *App) step(ctx context.Context, s State) error {
 		if s.MergePolicy != "auto" {
 			return errors.New("merge stage forbidden by immutable manual policy")
 		}
+		// Main-health gate (issue #75): with an open incident, ordinary merges
+		// are blocked until main is demonstrably healthy; only the repair
+		// issue's own merge may land (its merge SHA is monitored next).
+		if inc := a.currentIncident(); inc != nil && s.Issue.Number != inc.RepairIssue {
+			return fmt.Errorf("main-health incident %s open (workflow %s failed on %s); ordinary merges blocked until main is healthy", inc.Key, inc.Workflow, shortenSHA(inc.SHA))
+		}
 		// A crash can happen AFTER GitHub accepted the squash merge but BEFORE
 		// we persisted its receipt. Reconcile the verified remote result first.
 		already, err := a.getPRGate(ctx, s.PRNumber)
@@ -967,6 +973,12 @@ func (a *App) step(ctx context.Context, s State) error {
 			if already.MergedAt == nil || already.MergeCommit == nil || already.MergeCommit.OID == "" ||
 				already.HeadRefOid != s.PublishedSHA || already.BaseRefName != s.BaseBranch {
 				return errors.New("a merged PR was found but identity/commit evidence differs")
+			}
+			// Register the merge commit SHA for main-health monitoring BEFORE
+			// the queue advances (issue #75): a crash between merge and
+			// registration is covered by this reconciliation path.
+			if err := a.registerMainHealthMerge(ctx, s, already.MergeCommit.OID); err != nil {
+				return err
 			}
 			report := fmt.Sprintf("# Merge (reconciled after restart)\n\nPR #%d\nPublished head: %s\nMerged at: %s\nMerge commit: %s\n", s.PRNumber, already.HeadRefOid, already.MergedAt.Format(time.RFC3339), already.MergeCommit.OID)
 			if err := a.recordHandoff(ctx, s, "merge", "report", report); err != nil {
@@ -1066,6 +1078,12 @@ func (a *App) step(ctx context.Context, s State) error {
 		}
 		if merged.State != "MERGED" || merged.MergedAt == nil || merged.MergeCommit == nil || merged.MergeCommit.OID == "" {
 			return errors.New("GitHub has not confirmed squash merge; refusing success")
+		}
+		// Register the ACTUAL merge commit SHA (never the PR head) for
+		// main-health monitoring before the ordinary queue advances
+		// (issue #75 AC-1).
+		if err := a.registerMainHealthMerge(ctx, s, merged.MergeCommit.OID); err != nil {
+			return err
 		}
 		report := fmt.Sprintf("# Merge\n\nPR #%d\nValidated head: %s\nReview: %s\nMerge state before: %s\nMerged at: %s\nMerge commit: %s\n", s.PRNumber, p.HeadRefOid, p.ReviewDecision, p.MergeStateStatus, merged.MergedAt.Format(time.RFC3339), merged.MergeCommit.OID)
 		if err := a.recordHandoff(ctx, s, "merge", "report", report); err != nil {

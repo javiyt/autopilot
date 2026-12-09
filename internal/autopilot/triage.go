@@ -843,13 +843,14 @@ func (a *App) nextTaskQueue(ctx context.Context, s State) ([]QueueIssue, []int, 
 		}
 		if queue, hasNew := openQueueFromBaseline(s.TriagedSeen, s.TriagedOrder, open); !hasNew && len(queue) > 0 {
 			log.Printf("triage: open issue set unchanged since the last triage; reusing the planned order without an LLM call")
-			return issues, queue, nil
+			return issues, prioritizeMainHealthRepairs(issues, queue), nil
 		}
 	}
 	issues, queue, _, err := a.planTaskQueueWithIssues(ctx, s, issues)
 	if err != nil {
 		return nil, nil, err
 	}
+	queue = prioritizeMainHealthRepairs(issues, queue)
 	seen := make([]int, 0, len(issues))
 	for _, issue := range issues {
 		seen = append(seen, issue.Number)

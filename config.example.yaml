@@ -278,6 +278,16 @@ models:
     id: qwen2.5:7b
     thinking: low
 
+  # recover is optional (issue #75): the dedicated recovery model for the
+  # post-merge main-health watchdog. It diagnoses a confirmed red main and
+  # produces the repair ticket content; it NEVER merges, pushes or creates
+  # GitHub issues directly (the supervisor does). An absent or empty entry
+  # inherits the plan model, so existing configs keep working.
+  recover:
+    provider: ""
+    id: qwen2.5:7b
+    thinking: medium
+
 # ======================= WEB SEARCH (OPTIONAL, DEFAULT OFF) =======================
 #
 # Pinned web-search extension for read-only stage sessions. Absent or
@@ -588,6 +598,44 @@ telegram_chat_id: 0
 #   ANTHROPIC_API_KEY=sk-... ./pi-autopilot run -config config.yaml
 #
 # Or configure directly in YAML under api_key
+
+# ======================= POST-MERGE CI WATCHDOG (issue #75, DEFAULT OFF) =======================
+#
+# ABSENT (below) = disabled, byte-identical legacy behavior: merges are fire
+# and forget and nothing monitors main after the merge call returns.
+#
+# When enabled, EVERY confirmed merge registers its actual GitHub merge
+# commit SHA (never the PR head) for asynchronous monitoring of the
+# push-triggered workflows GitHub runs on the base branch:
+#
+#   - Health is only ever confirmed by a SUCCESS conclusion per configured
+#     workflow selector. Pending runs stay monitoring; skipped, cancelled,
+#     neutral, missing and API errors are NEVER inferred green.
+#   - A confirmed failure (or runs missing past discovery_grace_seconds, or
+#     nothing healthy before timeout_seconds) opens ONE durable main-health
+#     incident: ordinary delivery work is safely suspended (its full stage
+#     state is persisted and restored on resolution), the recovery model
+#     (models.recover) diagnoses the failure with redacted evidence, and the
+#     supervisor creates ONE deduplicated repair issue that is prioritized
+#     over ordinary work. A bounded, deterministic rerun of failed runs is
+#     attempted first for transient infrastructure patterns (ci_rerun_patterns).
+#   - Normal work resumes only when the repair issue's own merge is itself
+#     healthy on main AND the repair pipeline finished (bounded by
+#     max_repair_attempts). An invalid diagnosis blocks and alerts instead of
+#     fabricating a ticket. /mainhealth shows the status; /mainhealth resume
+#     is the operator override (recorded as operator intervention).
+#
+# State lives in <state_dir>/mainhealth.json (watches, incident, history) and
+# <state_dir>/mainhealth-suspended.json (suspended delivery state), written
+# atomically; a restart resumes monitoring without duplicating repair issues.
+#
+# # main_health:
+# #   enabled: true
+# #   poll_seconds: 30                  # monitoring tick interval (default 30)
+# #   discovery_grace_seconds: 180      # allow workflows to appear before "missing" (default 180)
+# #   timeout_seconds: 3600             # unconfirmed health past this fails the watch (default 3600)
+# #   max_repair_attempts: 3            # bounded repair budget per incident (default 3)
+# #   workflows: []                     # optional workflow-name selectors; empty = every push workflow
 
 # ======================= MULTI-PROJECT REGISTRY (issue #18) =======================
 #

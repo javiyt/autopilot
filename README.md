@@ -29,7 +29,7 @@ Instead of subagents, the supervisor manages state, tools, artifacts, and transi
 | `review` | **New Pi read-only**, YAML reviewer model and decision `APPROVE` / `REQUEST_CHANGES` |
 | `publish` | **Go + Git + gh** commit, push, and create/update exactly one PR |
 | `ci` | **Go + gh** inspect CI for current SHA; retrieve logs and re-run only demonstrated infrastructure failures |
-| `merge` | **Go + gh**, only if merge policy saved at issue start was `auto` and controls remain green |
+| `merge` | **Go + gh**, only if merge policy saved at issue start was `auto` and controls remain green. With the post-merge watchdog enabled (issue #75), the confirmed merge commit SHA is also registered for main-health monitoring |
 | `report` | **Go + gh**, verify real status and draft factual report. In manual mode PR remains open |
 
 ### Handoffs
@@ -40,6 +40,16 @@ Instead of subagents, the supervisor manages state, tools, artifacts, and transi
 - `ci → implement` (CI fails)
 
 After CI correction, **local_verify, review, publish, and ci** repeat. Attempts are limited and prior reports are preserved.
+
+## Post-merge CI watchdog (issue #75, default off)
+
+Merges are only "done" when main is actually green. With `main_health.enabled: true`, every **confirmed** merge registers its **actual GitHub merge commit SHA** (never the PR head) and the supervisor monitors the push-triggered workflows GitHub runs on the base branch, asynchronously and durably:
+
+- **No green inference.** Health is only confirmed by a `success` conclusion per configured `workflows` selector (empty = every relevant push workflow). Pending runs keep the watch `monitoring`; skipped, cancelled, neutral, missing, superseded and API-error outcomes are never classified as success. Runs missing past `discovery_grace_seconds` (default 180) and watches unconfirmed past `timeout_seconds` (default 3600) fail as `missing`/`timeout`.
+- **Transient infrastructure failures** matching `ci_rerun_patterns` get a bounded deterministic rerun (`gh run rerun --failed`, max 2 per incident) instead of a repair ticket.
+- **Incidents.** A confirmed failure opens ONE durable incident (`<state_dir>/mainhealth.json`): ordinary work is safely suspended (full stage state persisted to `mainhealth-suspended.json` — never reset, cleaned or force-pushed), the dedicated **recovery model** (`models.recover`, inherits `plan` when absent) diagnoses the failure from redacted evidence, and the supervisor creates **one deduplicated repair issue** (marker + key + attempt), prioritized over ordinary work through the normal triage queue. The repair issue flows through the regular review/CI/merge gates — the model never pushes, merges or files tickets itself.
+- **Resumption.** Normal work resumes only when the repair issue's own merge is itself healthy on main **and** the repair pipeline finished. `max_repair_attempts` (default 3) bounds the budget; an invalid diagnosis **blocks and alerts** instead of fabricating a ticket. `/mainhealth` shows status; `/mainhealth resume` is the operator override, recorded as `operator_override` in the incident history.
+- **Crash-safe.** Watches, incidents and suspended state are written atomically; restarts resume monitoring without duplicating repair issues or losing suspended work. While the feature is disabled, behavior is byte-identical to today.
 
 ## Isolated Pi installation (managed models.json)
 
@@ -594,7 +604,7 @@ Bot: Retrying implement with a new Pi session.
 
 ### Available commands
 
-`/begin <repo> [milestone]` (alias `/start`), `/reset`, `/status`, `/models`, `/use <investigate|plan|verify|implement|review|chat|triage> <n>`, `/chat`, `/ask <question>`, `/exit`, `/fix <prompt>`, `/retry`, `/pause`, `/resume` and `/skip`. The bot only accepts messages from the chosen `telegram_chat_id`.
+`/begin <repo> [milestone]` (alias `/start`), `/reset`, `/status`, `/models`, `/use <investigate|plan|verify|implement|review|chat|triage> <n>`, `/chat`, `/ask <question>`, `/exit`, `/fix <prompt>`, `/retry`, `/pause`, `/resume`, `/skip` and `/mainhealth` (`/mainhealth resume` for the operator override). The bot only accepts messages from the chosen `telegram_chat_id`.
 
 ### Configuration in config.yaml
 

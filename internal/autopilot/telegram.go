@@ -352,13 +352,29 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Starting manual work on repo=%s, milestone=%s. The next issue(s) with label=%q will be processed.", repo, milestone, a.cfg.Label))
 	case "/help":
-		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
+		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/mainhealth: post-merge CI watchdog status (issue #75); /mainhealth resume overrides an incident (recorded)\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
 		if a.multiMode {
 			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all, /add <alias> <owner/repo>, /stop <id>, /start <id>, /remove <id> [purge], /inspect <id>."
 		}
 		reply(help)
 	case "/status":
 		reply(a.Status())
+	case "/mainhealth":
+		if !a.mainHealthEnabled() {
+			reply("Main-health watchdog is disabled for this project (main_health.enabled). Configure it in config.yaml; a green PR alone is not proof that main is healthy.")
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(rest)) {
+		case "":
+			reply(a.mainHealthStatusLine())
+		case "resume":
+			if err := a.mainHealthOperatorResume(); err != nil {
+				reply(err.Error())
+				return
+			}
+		default:
+			reply("Usage: /mainhealth (status) or /mainhealth resume (operator override; recorded as intervention)")
+		}
 	case "/models":
 		lines := []string{"Available models (use /use implement 2 or /use chat 3):"}
 		for i, model := range a.cfg.AllowedModels {
