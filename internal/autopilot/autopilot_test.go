@@ -230,7 +230,7 @@ printf '%s\n' '{"type":"compaction_end","errorMessage":"context length exceeded"
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cfg := testConfig(dir)
-	res := RunPi(context.Background(), cfg, dir, "review", "omlx", "reviewer", "low", "test", filepath.Join(dir, "output.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, dir, "review", "omlx", "reviewer", "low", "test", filepath.Join(dir, "output.jsonl"), "", nil, true)
 	if res.Err != nil {
 		t.Fatalf("Pi recovered internally but supervisor failed: %v", res.Err)
 	}
@@ -249,7 +249,7 @@ func TestPiReportsFailureWithoutSettlement(t *testing.T) {
 	cfg := testConfig(dir)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	res := RunPi(ctx, cfg, dir, "implement", "omlx", "coder", "off", "test", filepath.Join(dir, "output.jsonl"), "", false)
+	res := RunPi(ctx, cfg, dir, "implement", "omlx", "coder", "off", "test", filepath.Join(dir, "output.jsonl"), "", nil, false)
 	if res.Err == nil || res.FailureKind != "memory/context" {
 		t.Fatalf("expected OOM classification, got %+v", res)
 	}
@@ -267,7 +267,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cfg := testConfig(dir)
-	res := RunPi(context.Background(), cfg, dir, "review", "omlx", "reviewer", "low", "test", filepath.Join(dir, "output.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, dir, "review", "omlx", "reviewer", "low", "test", filepath.Join(dir, "output.jsonl"), "", nil, true)
 	if res.Err == nil {
 		t.Fatal("truncated final message must fail the stage")
 	}
@@ -295,7 +295,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cfg := testConfig(dir)
-	res := RunPi(context.Background(), cfg, dir, "review", "omlx", "reviewer", "low", "test", filepath.Join(dir, "output.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, dir, "review", "omlx", "reviewer", "low", "test", filepath.Join(dir, "output.jsonl"), "", nil, true)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res.Err)
 	}

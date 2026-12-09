@@ -263,7 +263,7 @@ func TestWebResearchSidecarEvidence(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "attempts", "investigate", "20250101T000000.000000000.research.json")
 	rec := newResearchEvidenceRecorder("investigate", path, nil, nil)
-	sc, err := startWebResearchSidecar(cfg, rec)
+	sc, err := startWebResearchSidecar(cfg, rec, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 	t.Setenv("AUTOPILOT_TEST_DUMP", dumpDir)
 
 	evidencePath := filepath.Join(stateDir, "artifacts", "42", "attempts", "investigate", "20250101T000000.000000000.research.json")
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), evidencePath, true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), evidencePath, nil, true)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res.Err)
 	}
@@ -370,7 +370,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 
 	// Role not granted web_research: no sidecar, no evidence — the path is
 	// ignored (defense in depth) and the previous attempt file stays put.
-	res = RunPi(context.Background(), cfg, stateDir, "implement", "omlx", "coder", "off", "test", filepath.Join(stateDir, "out2.jsonl"), evidencePath, false)
+	res = RunPi(context.Background(), cfg, stateDir, "implement", "omlx", "coder", "off", "test", filepath.Join(stateDir, "out2.jsonl"), evidencePath, nil, false)
 	if res.Err != nil {
 		t.Fatalf("implement session must succeed: %v", res.Err)
 	}

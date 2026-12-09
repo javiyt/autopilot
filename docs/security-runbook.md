@@ -197,6 +197,42 @@ for cross-stage citation. The invariants:
 - **Fail-safe loading**: a missing, corrupt, or foreign-version evidence file loads as absent — the handoff section is simply omitted, never an error, and never a crash; a corrupted NEWEST file does not hide older valid evidence (selection walks newest-first until one loads).
 - **Rotation/inspection**: `jq . <state_dir>/artifacts/<issue>/attempts/<phase>/*.research.json` is safe (redacted, no credentials). Deleting the files only removes citation context for future sessions — no state, lease or lock dependency.
 
+### Research-required gates and provider-failure alerts (issue #64)
+
+Tasks that depend on external contracts (third-party APIs, vendor docs,
+upstream versions) are gated on VERIFIED research. The invariants:
+
+- **Explicit handoff research status**: when the investigation reports
+  `STATUS: RESEARCH_REQUIRED`, every handoff manifest of the run carries a
+  `research` field: `required-verified` (loadable evidence exists),
+  `required-missing` (NO evidence — never green) or `degraded` (optional
+  research hit a provider failure). Legacy receipts and non-research runs
+  omit the field (byte-identical).
+- **Publication blocked without evidence**: the publish phase refuses to
+  publish a research-required issue while the run's attempt tree holds no
+  loadable evidence file. Failed requests record no evidence (#63), so an
+  all-provider failure cannot produce a green research-required handoff.
+  The block flows through the normal stage-failure path (bounded retries,
+  then a blocked publish with the operator notified); once evidence exists
+  again the gate opens and publication resumes. Review, CI and merge gates
+  are untouched — the gate only adds a blocking condition.
+- **Deduplicated operator alerts**: a failed research request (router
+  error or an all-attempts-failed report) notifies Telegram exactly once
+  per failure episode; the episode state (`research_alert_notified`,
+  `research_alert_since`, `research_degraded`) persists in `state.json`
+  and survives a supervisor restart (no duplicate alerts). The recovery
+  transition notifies once and resets the episode so a future failure
+  alerts again. `beginIssue` resets the whole research gate/episode for
+  every new task.
+- **Redacted, actionable diagnostics only**: alert messages carry the
+  failing action, `provider=class` pairs and the bounded router error —
+  with the check-log secret redaction set applied. Never credentials,
+  query text, URLs' content or fetched pages. Remediation pointer: the
+  web doctor (`pi-autopilot doctor`, issue #62).
+- **Default-off**: with `web_research` disabled, or without the
+  `RESEARCH_REQUIRED` marker, no gate, no stamp and no alert exists —
+  behavior is byte-identical to pre-#64.
+
 ### Legacy inlined-token compromise
 
 If an earlier build inlined `PI_AUTOPILOT_TELEGRAM_TOKEN=` in the unit file:

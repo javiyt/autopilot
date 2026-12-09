@@ -121,7 +121,7 @@ func TestWebSearchPhaseActivation(t *testing.T) {
 	if err := SyncWebSearchExtension(context.Background(), cfg); err != nil {
 		t.Fatalf("sync must install the pinned fake extension: %v", err)
 	}
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, true)
 	if res.Err != nil {
 		t.Fatalf("allowlisted session must succeed: %v", res.Err)
 	}
@@ -173,7 +173,7 @@ func TestWebSearchDisabledByDefault(t *testing.T) {
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
-			res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
+			res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, true)
 			if res.Err != nil {
 				t.Fatalf("session must succeed: %v", res.Err)
 			}
@@ -207,7 +207,7 @@ func TestWebSearchToolAllowlist(t *testing.T) {
 		{"review", true, "read,grep,find,ls"},
 	} {
 		t.Run(tc.role, func(t *testing.T) {
-			res := RunPi(context.Background(), cfg, stateDir, tc.role, "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", tc.readOnly)
+			res := RunPi(context.Background(), cfg, stateDir, tc.role, "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, tc.readOnly)
 			if res.Err != nil {
 				t.Fatalf("session must succeed: %v", res.Err)
 			}
@@ -223,7 +223,7 @@ func TestWebSearchToolAllowlist(t *testing.T) {
 			}
 		})
 	}
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, true)
 	if res.Err != nil {
 		t.Fatalf("allowlisted session must succeed: %v", res.Err)
 	}
@@ -317,7 +317,7 @@ func TestWebSearchIntegrity(t *testing.T) {
 		t.Fatal("manifest must be purged with the entry")
 	}
 	// No silent fallback: an allowlisted role fails closed.
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, true)
 	if res.Err == nil {
 		t.Fatal("allowlisted role must fail when the verified extension is gone")
 	}
@@ -338,7 +338,7 @@ func TestWebSearchCredentialSafety(t *testing.T) {
 	if err := SyncWebSearchExtension(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, true)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res.Err)
 	}
@@ -401,7 +401,7 @@ func TestWebSearchCredentialSafety(t *testing.T) {
 	t.Setenv("SEARXNG_API_KEY", secret)
 	cfg.WebSearch.rawAPIKey = "${SEARXNG_API_KEY}"
 	cfg.WebSearch.APIKey = secret
-	res = RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
+	res = RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", nil, true)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res.Err)
 	}

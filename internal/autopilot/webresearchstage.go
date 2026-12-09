@@ -22,9 +22,9 @@ import (
 // URL, status, size, and class only — NEVER fetched/searched content.
 
 const (
-	webResearchSidecarPath    = "/v1/research"
-	webResearchSidecarMaxBody = 1 << 20  // 1 MiB JSON request cap
-	webResearchSidecarMaxToken = 64       // hex chars (32 bytes)
+	webResearchSidecarPath     = "/v1/research"
+	webResearchSidecarMaxBody  = 1 << 20 // 1 MiB JSON request cap
+	webResearchSidecarMaxToken = 64      // hex chars (32 bytes)
 )
 
 // webResearchSidecar is the loopback-only research endpoint for one pi
@@ -41,6 +41,9 @@ type webResearchSidecar struct {
 	// request (issue #63); nil = no persistence (pre-#63 behavior).
 	// Flushed on shutdown, which runs on every RunPi exit path.
 	evidence *researchEvidenceRecorder
+	// alerts reports provider failures to the operator with episode
+	// dedup (issue #64); nil = no alerts (pre-#64 behavior).
+	alerts *researchFailureAlerts
 }
 
 // startWebResearchSidecar binds the sidecar to 127.0.0.1 with a fresh
@@ -48,7 +51,7 @@ type webResearchSidecar struct {
 // interface (loopback-only by construction). A misconfigured research stack
 // fails the start (RunPi fails the session — fail closed). evidence nil =
 // no evidence persistence for this session.
-func startWebResearchSidecar(cfg Config, evidence *researchEvidenceRecorder) (*webResearchSidecar, error) {
+func startWebResearchSidecar(cfg Config, evidence *researchEvidenceRecorder, alerts *researchFailureAlerts) (*webResearchSidecar, error) {
 	router, err := NewResearchRouter(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("web research: %w", err)
@@ -64,6 +67,7 @@ func startWebResearchSidecar(cfg Config, evidence *researchEvidenceRecorder) (*w
 		timeout:    cfg.WebResearchTimeout(),
 		maxResults: clampResearchLimit(0, cfg.WebResearch.MaxResults),
 		evidence:   evidence,
+		alerts:     alerts,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(webResearchSidecarPath, sc.handleResearch)
@@ -143,6 +147,15 @@ func (sc *webResearchSidecar) handleResearch(w http.ResponseWriter, r *http.Requ
 		report, rerr = sc.router.Search(ctx, SearchQuery{Query: req.Query, MaxResults: clampResearchLimit(req.MaxResults, sc.maxResults)})
 	case "fetch":
 		report, rerr = sc.router.Fetch(ctx, req.URL)
+	}
+	// Provider-failure alerts (issue #64): a failed request (router error, or
+	// a report whose every attempt failed) notifies the operator once per
+	// episode with redacted actionable diagnostics; a success during a
+	// failure episode is the recovery transition. Both are nil-safe.
+	if researchRequestFailed(report, rerr) {
+		sc.alerts.ReportFailure(action, report, rerr)
+	} else {
+		sc.alerts.ReportSuccess()
 	}
 	if report == nil {
 		report = &ResearchReport{}

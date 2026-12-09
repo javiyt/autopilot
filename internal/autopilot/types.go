@@ -871,11 +871,26 @@ type State struct {
 	RemoteReminderAt   time.Time `json:"remote_reminder_at,omitempty"`
 	// OOMCount is the separate bounded counter for provider OOM/context
 	// failures (issue #6): distinct from Attempts, which counts code-fix retries.
-	OOMCount       int       `json:"oom_count,omitempty"`
-	ChatMode       bool      `json:"chat_mode"`
-	ChatHistory    []string  `json:"chat_history,omitempty"`
-	TelegramOffset int64     `json:"telegram_offset"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	OOMCount int `json:"oom_count,omitempty"`
+	// ResearchRequired is true when the investigation reported
+	// STATUS: RESEARCH_REQUIRED (issue #64): the task depends on external
+	// contracts that must be verified through native web research. The
+	// publish gate blocks publication while the run has no loadable
+	// research evidence. Additive omitempty: old state files load false.
+	ResearchRequired bool `json:"research_required,omitempty"`
+	// ResearchDegraded is true while an optional-research provider failure
+	// episode is in effect (issue #64): handoffs record the explicit
+	// "degraded" research status. Reset on the recovery transition.
+	ResearchDegraded bool `json:"research_degraded,omitempty"`
+	// ResearchAlertNotified/ResearchAlertSince persist the provider-failure
+	// alert episode dedup (issue #64): one Telegram failure message per
+	// episode, reset on recovery, restart-safe like the remote-outage flags.
+	ResearchAlertNotified bool      `json:"research_alert_notified,omitempty"`
+	ResearchAlertSince    time.Time `json:"research_alert_since,omitempty"`
+	ChatMode              bool      `json:"chat_mode"`
+	ChatHistory           []string  `json:"chat_history,omitempty"`
+	TelegramOffset        int64     `json:"telegram_offset"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 func DefaultState(cfg Config) State {
