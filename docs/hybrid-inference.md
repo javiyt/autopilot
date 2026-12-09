@@ -554,3 +554,70 @@ a fresh cooldown; temporary model loading/saturation/rate-limit never
 trip; cancellation never trips; auth opens immediately with a surfaced
 reason; jitter is bounded (±10%) and deterministic; concurrent workers
 share one registry.
+
+## Budget-aware local-first stage routing and failover (issue #112)
+
+When a role carries an ordered `candidates:` list (issue #106), every
+stage session picks its route through ONE deterministic evaluation
+(`RouteStage`):
+
+1. **Project consent** — cloud candidates require the global gate AND the
+   project's opt-in/allowlist (`CloudProviderAllowed`). A project that
+   disallows cloud NEVER routes to QwenCloud: private code cannot reach the
+   provider through the router (verified by test).
+2. **Tariffs** — a cloud candidate without configured pricing is rejected
+   (`no-tariff`): paid requests are never assumed free.
+3. **Availability** — an endpoint with an open circuit (#111) is rejected
+   without probing.
+4. **Budget** — committed spend (settled current period + outstanding
+   reservations, #109/#110) at or above the provider ceiling rejects the
+   candidate. An unreadable ledger **fails closed**: paid work is never
+   routed through an unverifiable budget.
+5. **Capacity** — a candidate `max_tokens` above the model's output cap is
+   rejected.
+
+The first fully-permitted candidate in the operator's configured order
+wins — local-first when ordered so. The session is PINNED to the selected
+provider/model; the legacy #21 fallback pair is superseded by candidate
+routing when a candidate list exists.
+
+### Failover semantics
+
+- **Local → cloud**: a confirmed local outage (open circuit / unreachable)
+  moves the NEXT session to the first permitted cloud candidate. The failed
+  session is already safely terminated; branch/worktree (including
+  untracked changes), immutable artifacts and stage receipts are retained,
+  and the fresh Pi session resumes from the validated checkpoint/handoff —
+  the router NEVER replays irreversible GitHub actions.
+- **Cloud → local**: candidates are evaluated PER SESSION, never pinned
+  across stages — when the local backend recovers (#111 breaker closes),
+  the next stage boundary routes back automatically, including after cloud
+  budget exhaustion reverses at period rollover.
+- **No permitted candidate**: self-healing blockers (circuit open, budget
+  exhausted) pause the supervisor in the RECOVERABLE waiting state (the
+  remote-outage path: bounded backoff, no retry-counter burn, no tight
+  loop). Operator-actionable blockers (unauthorized, missing tariff) fail
+  visibly instead.
+
+### Per-attempt routing records
+
+Every decision is appended to `<state_dir>/routing-decisions.jsonl`
+(bounded, rotated at 5 MB): role, reason, selected provider/model,
+endpoint identity (`host:port`, never credentials) and every rejection
+with its deterministic reason. The audit record never contains credential
+material (tested).
+
+### Dependencies
+
+Task ordering uses the EXISTING scheduling support (the triage dependency
+graph from `Depends on #N` bodies). Advisory Markdown links are not
+enforced dependencies and the router never invents dependency edges from
+issue prose.
+
+### Tests
+
+Offline: local→cloud→local failover with fake breakers; budget exhaustion
+transient pause; unreadable ledger fails closed; missing tariff is
+operator-actionable; unauthorized cloud never selected (and the decision
+audit trail is durable and secret-free); capacity gate; legacy routing
+unchanged; concurrent projects; decision durability.
