@@ -233,6 +233,34 @@ upstream versions) are gated on VERIFIED research. The invariants:
   `RESEARCH_REQUIRED` marker, no gate, no stamp and no alert exists —
   behavior is byte-identical to pre-#64.
 
+### Per-project web research policy (issue #65)
+
+In multi-project configs each project may override the global
+`web_research` block (`projects[].web_research`). The invariants:
+
+- **Narrow-only overrides**: a project override can shrink the security
+  surface but never widen it — `allowed_roles` must be a subset of the
+  global grant, `http_exceptions` entries must already be in the global
+  allowlist, and `fetch_max_bytes` may only lower the global bound. A
+  widening override rejects the whole config at load (fail closed; the
+  error names the offending project).
+- **Global feature gate**: `web_research.enabled: false` forbids project
+  overrides entirely; a project may opt out with its own
+  `enabled: false` but never enable the feature on its own.
+- **Isolation**: per-project budgets, cache entries, evidence and guard
+  state live under each project's own state tree (cache keys mix in the
+  project id); concurrent projects cannot consume each other's budget or
+  evidence. Sidecar bearer tokens and camofox browser-session ids are
+  per session.
+- **Credentials stay out of durable registry state**: per-project
+  `search.api_key` follows the global `${VAR}` raw-capture rule (env
+  reference passes through; a literal key reaches only the Pi child
+  environment). Runtime-added registry entries carry no overrides, so no
+  credential can reach `registry.json`.
+- **Guard policy stays global**: reliability fields (issue #60) are not
+  overridable per project; a reliability key inside a project override is
+  a loud YAML error.
+
 ### Legacy inlined-token compromise
 
 If an earlier build inlined `PI_AUTOPILOT_TELEGRAM_TOKEN=` in the unit file:

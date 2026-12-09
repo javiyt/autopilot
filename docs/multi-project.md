@@ -69,6 +69,75 @@ workers:
 | `check_commands` | []string | inherit global | Empty list = inherit |
 | `auto_merge` | bool | inherit global | `null`/absent = inherit |
 | `models` | map | inherit global | Per-role override; absent roles inherit |
+| `web_research` | object | inherit global | Per-project web research override (issue #65); zero sub-fields inherit, set sub-fields override. See below |
+
+## Per-Project Web Research Policy (issue #65)
+
+Each project may override the global `web_research` block field-by-field:
+
+```yaml
+web_research:
+  enabled: true
+  allowed_roles: [investigate, plan]
+  search:
+    backend: searxng
+    backend_url: http://searxng:8080
+  per_task_provider_budget: 5
+  cache:
+    ttl_seconds: 300
+
+projects:
+  - id: alpha
+    repo: owner/alpha
+    # no block: inherits the global web_research verbatim
+  - id: beta
+    repo: owner/beta
+    web_research:
+      allowed_roles: [investigate]        # subset of the global grant
+      search:
+        backend_url: http://searxng-beta:8080
+        api_key: "${SEARXNG_BETA_API_KEY}" # ${VAR} reference or literal (child env only)
+      per_task_provider_budget: 3          # beta's own budget
+      cache:
+        ttl_seconds: 120                   # beta's own cache TTL
+      # enabled: false                     # opt beta out entirely
+```
+
+Isolation guarantees (concurrent projects never share research state):
+
+- **Budgets**: `per_task_provider_budget` is per project and per research
+  task; provider calls are consumed inside the project's own router, so one
+  project can never draw down a sibling's budget.
+- **Cache & evidence**: the result cache lives at
+  `<project state_dir>/webresearch/cache/cache.json` and its keys mix in the
+  project id — projects never serve or overwrite each other's entries.
+- **Guard state**: the reliability guard ledger
+  (`<project state_dir>/webresearch/providers.json`) is per project state
+  tree.
+- **Credentials**: a project `search.api_key` follows the same `${VAR}`
+  raw-capture rule as the global key — an env reference passes through the
+  inherited environment, a literal key is injected into the Pi child
+  environment only (never argv, disk or logs). Runtime-added registry
+  entries carry **no** overrides, so no credential can reach `registry.json`.
+- **Session identity**: each stage session gets its own loopback sidecar
+  with a fresh random bearer token, and the camofox backend mints one random
+  browser-session id per router — sessions of different projects (or of the
+  same project's different stages) never share tab/session state.
+
+Security invariant — **overrides can narrow, never silently widen** the
+global policy (enforced at config load, fail closed):
+
+| Surface | Rule |
+|---------|------|
+| `allowed_roles` | Must be a subset of the global grant (a project cannot grant a role the global block withholds) |
+| `http_exceptions` | Every entry must already appear in the global allowlist (no new plain-http hosts) |
+| `fetch_max_bytes` | May only lower the global fetched-body bound |
+| `enabled` | The feature gate is global: `web_research.enabled: false` forbids project overrides; a project may opt out with `enabled: false` |
+| Reliability fields (issue #60) | Not overridable — guard/rate-limit policy stays global (an unknown key in a project override rejects the config via `KnownFields`) |
+
+The merged per-project block passes the same `validateWebResearch` rules as
+a global config (ranges, backend allowlist, fallback enum, read-only roles);
+errors name the offending project.
 
 ## Resolution Order
 
@@ -201,6 +270,8 @@ project id / key.
 | `manual_repo`/`manual_milestone` set with `projects` | `manual mode is not supported in multi-project configs` |
 | Project `repo` malformed | `project %q: repo must be owner/repo` |
 | `workers.max_parallel` < 0 | `workers.max_parallel must be >= 0` |
+| Project `web_research` override widens the global security policy (role grant, http exception, fetch cap) | `projects[i] (<id>): web_research...` — fail closed (issue #65) |
+| Project `web_research` override while the global block is disabled | `projects[i] (<id>): web_research: per-project overrides require the global web_research.enabled: true` |
 | Unknown top-level key | unchanged — `KnownFields(true)` still rejects typos |
 
 ## Migration Semantics
