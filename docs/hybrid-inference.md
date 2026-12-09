@@ -796,3 +796,57 @@ and `stream_options.include_usage` for token accounting.
 Offline: local-only default rendering; uncapped-provider flagging; ledger
 warning degradation; concurrency/candidate/health summaries; legacy
 no-cloud output; secret-free payloads.
+
+## Unattended operation validation (issue #116, extends #25)
+
+`test/endtoend/unattended_e2e_test.go` proves the unattended
+inference-operation contract end to end — fully offline: fake
+OpenAI-compatible endpoints on loopback (plaintext allowed for loopback
+mocks only), an injectable fake breaker clock, isolated state dirs and
+zero live credentials.
+
+What it simulates and asserts:
+
+- **Multi-day local→cloud→local**: day 1 routes local; an overnight
+  outage trips the circuit (3 host-unavailable failures on the fake
+  clock); day 2 fails over to cloud and the paid request is admitted at
+  the request boundary BEFORE transmission; day 3 the half-open probe
+  succeeds past the jittered cooldown and local wins again automatically.
+  A cancellation never affects circuit state.
+- **Caps never exceeded**: repeated admissions stop at the monthly cap,
+  committed spend never exceeds it, and tampering with the routing audit
+  log (`routing-decisions.jsonl`) cannot lift the cap — the boundary
+  reads config + ledger only.
+- **No consent, no cloud**: with the global gate open but no project
+  cloud consent, the cloud candidate is unauthorized — even during an
+  outage the stage surfaces the failure instead of paying.
+- **Concurrent repositories**: 8 repos contend on one ledger document;
+  all admissions serialize under flock and nothing over-reserves or loses
+  outstanding holds.
+- **Restart safety**: budget position survives a fresh config load +
+  ledger reopen over the same state dir; delivered daily-summary dedupe
+  keys prevent duplicate deliveries after restart. A full sweep asserts
+  the API secret appears in NO durable artifact.
+- **Missing usage / unknown prices / ambiguous charges**: requests
+  without reported usage are counted explicitly (never assumed free),
+  tariff-unknown records stay visible, and uncertain estimated settlements
+  count toward spend conservatively (`UncertainMicro`).
+- **Kill switch**: after `/cloud off` cloud candidates are never selected
+  and the kill switch only narrows access — local inference keeps
+  running, and with local down the stage refuses instead of paying.
+
+Review/verification/CI/merge invariants are unchanged and covered by the
+existing e2e suite and unit tests (#110–#114); this suite adds the
+inference-operation dimension. The optional live smoke tests remain
+separately env-gated in `test/live/` and never run in normal CI. The same
+race-enabled suite runs on linux/amd64, linux/arm64 (Raspberry Pi) and
+darwin/arm64 in CI.
+
+### Measurable trial success criteria
+
+The reports from #114 turn the pilot into measurable outcomes:
+automatic switching (routing-decisions audit + provider-switch
+notifications, no duplicates), reconciled estimated vs actual spend
+(`/usage` reported vs estimated columns, unknown-usage count), spend vs
+cap (`/budget`), and cost per completed issue (`CostPerSuccessfulMerge`
+from `/usage` after merges, per the runbook's one-week USD 5 pilot).

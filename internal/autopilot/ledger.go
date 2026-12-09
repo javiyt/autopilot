@@ -71,6 +71,10 @@ func (lc LedgerConfig) ledgerLocation() (*time.Location, error) {
 	return time.LoadLocation(lc.Timezone)
 }
 
+// LedgerLocation resolves the configured billing timezone for callers
+// outside the package (e2e fixtures, ops tooling).
+func (lc LedgerConfig) LedgerLocation() (*time.Location, error) { return lc.ledgerLocation() }
+
 // Reservation is a conservative spend hold taken before a paid request.
 type Reservation struct {
 	ID            string    `json:"id"`
