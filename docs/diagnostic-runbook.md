@@ -356,3 +356,6 @@ response-contract mismatches are `degraded`.
   the pinned hash`): re-run `./pi-autopilot setup`.
 - Re-run `./pi-autopilot doctor -config config.yaml` until the `web doctor`
   summary is `healthy` (or acceptable `WARNING`s for optional backends).
+
+Full recovery/troubleshooting guide (deployment, secret rotation,
+failure-class table, gate recovery): [web-research-runbook.md](web-research-runbook.md) §6.

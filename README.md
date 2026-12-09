@@ -99,7 +99,7 @@ The initial install needs the npm registry (or git) reachable once from the supe
 
 ## Native web research (optional, default off)
 
-`config.yaml` may enable **native web research** — search and bounded fetch — for read-only stage sessions (issue #49):
+`config.yaml` may enable **native web research** — search and bounded fetch — for read-only stage sessions (issue #49). Operator guide (deployment, secret rotation, privacy, migration, recovery/troubleshooting): [docs/web-research-runbook.md](docs/web-research-runbook.md).
 
 ```yaml
 web_research:

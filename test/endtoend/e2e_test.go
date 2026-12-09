@@ -69,6 +69,10 @@ const stubPiScript = `#!/bin/sh
 #   PI_STUB_RECORD_DIR (issue #49) when set, each session appends one line to
 #                     $PI_STUB_RECORD_DIR/sessions.log describing --tools, -e
 #                     presence, and the web-research sidecar env vars.
+#   PI_STUB_RESEARCH (issue #67) when set AND the per-session sidecar env is
+#                     present, the session plays the research tool: one POST
+#                     to the sidecar /v1/research (search); the HTTP status is
+#                     appended to $PI_STUB_RECORD_DIR/research.log.
 model=""
 prev=""
 prompt=""
@@ -96,6 +100,19 @@ if [ -n "$record" ]; then
   [ -n "${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL:-}" ] && renv=1
   [ -n "${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_TOKEN:-}" ] && rtok=1
   echo "model=$model tools=$tools ext_entry=$eflag research_url=$renv research_token=$rtok" >> "$record/sessions.log"
+fi
+# Research-tool playback (issue #67): only research-capable sessions carry the
+# sidecar env, so this runs exactly where the generated pi-webresearch entry
+# would run. Loopback-only — the sidecar binds 127.0.0.1; no external network.
+if [ -n "${PI_STUB_RESEARCH:-}" ] && [ -n "${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL:-}" ]; then
+  rdir="${PI_STUB_RECORD_DIR:-.}"
+  mkdir -p "$rdir" 2>/dev/null
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer ${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_TOKEN}" \
+    -H 'Content-Type: application/json' \
+    -d '{"action":"search","query":"e2e sidecar probe"}' \
+    "${PI_AUTOPILOT_WEBRESEARCH_SIDECAR_URL}/v1/research" 2>/dev/null || echo 000)
+  echo "model=$model sidecar_status=$code" >> "$rdir/research.log"
 fi
 live="${PI_STUB_LIVE:-}"
 if [ -n "$live" ]; then

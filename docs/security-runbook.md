@@ -88,6 +88,10 @@ like a provider API key:
    PI_AUTOPILOT_WEBRESEARCH_KEY_SEARXNG)" for a literal key) — never the
    value.
 
+The camofox access key (`CAMOFOX_ACCESS_KEY`), the 4get "pass" token and
+the adapter keys rotate the same way; the per-backend summary lives in
+[web-research-runbook.md](web-research-runbook.md) §2.
+
 ### Web research invariants (issue #53)
 
 - The search credential travels only as an `Authorization: Bearer …`
