@@ -332,10 +332,17 @@ func validateProjectCloudPolicies(cfg Config, catalog map[string]InferenceProvid
 // offending location; for a project override (isProject) cloud candidates
 // additionally require the project's own cloud.enabled opt-in.
 func validateRoleCandidates(cfg Config, catalog map[string]InferenceProvider, where, primaryID string, candidates []ModelCandidate, cloud *ProjectCloud, isProject bool) error {
+	return validateRoleCandidatesForPlatform(cfg, catalog, where, primaryID, candidates, cloud, isProject, detectPlatform())
+}
+
+// validateRoleCandidatesForPlatform is validateRoleCandidates with an
+// injectable platform string so the omlx platform guard is testable on any
+// host (load-time validation always uses detectPlatform()).
+func validateRoleCandidatesForPlatform(cfg Config, catalog map[string]InferenceProvider, where, primaryID string, candidates []ModelCandidate, cloud *ProjectCloud, isProject bool, platform string) error {
 	if len(candidates) == 0 {
 		return nil
 	}
-	mac := isMacPlatform(detectPlatform())
+	mac := isMacPlatform(platform)
 	for i, c := range candidates {
 		cWhere := fmt.Sprintf("%s candidates[%d]", where, i)
 		prov, ok := catalog[c.Provider]

@@ -568,12 +568,26 @@ projects:
 }
 
 func TestHybridOmlxCandidatePlatformGuard(t *testing.T) {
-	// A base_url-less local omlx provider is the macOS built-in: on any
-	// other host a candidate referencing it must fail at load.
-	if isMacPlatform(detectPlatform()) {
-		t.Skip("omlx built-in is valid on macOS hosts")
+	// A base_url-less local omlx provider is the macOS built-in: a candidate
+	// referencing it must be rejected off-macOS and allowed on macOS. The
+	// platform is injected so the guard is exercised on every CI host.
+	catalog := map[string]InferenceProvider{
+		"builtin-omlx": {Name: "builtin-omlx", Kind: "local", Protocol: "omlx", Models: []ProviderModel{{ID: "qwen2.5:7b"}}},
 	}
-	catalog := `inference:
+	cands := []ModelCandidate{{Provider: "builtin-omlx", Model: "qwen2.5:7b"}}
+	cfg := Config{AllowedModels: []string{"qwen2.5:7b"}}
+
+	err := validateRoleCandidatesForPlatform(cfg, catalog, "models.plan", "qwen2.5:7b", cands, nil, false, "linux-arm64")
+	if err == nil || !strings.Contains(err.Error(), "macOS-only") {
+		t.Fatalf("omlx candidate off-macOS must be platform-guarded, got: %v", err)
+	}
+	if err := validateRoleCandidatesForPlatform(cfg, catalog, "models.plan", "qwen2.5:7b", cands, nil, false, "macos-arm64"); err != nil {
+		t.Fatalf("omlx built-in candidate on macOS must load: %v", err)
+	}
+
+	// End-to-end: the same rule fires through ReadConfig on a non-mac host.
+	if !isMacPlatform(detectPlatform()) {
+		catalogYAML := `inference:
   providers:
     - name: builtin-omlx
       kind: local
@@ -581,22 +595,19 @@ func TestHybridOmlxCandidatePlatformGuard(t *testing.T) {
       models:
         - id: qwen2.5:7b
 `
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	content := "repo: owner/repo\n" + catalog + `models:
-  plan:
-    provider: ollama
-    id: qwen2.5:7b
-    candidates:
-      - provider: builtin-omlx
-        model: qwen2.5:7b
-` + helperConfigBase("./state")
-	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := ReadConfig(path)
-	if err == nil || !strings.Contains(err.Error(), "macOS-only") {
-		t.Fatalf("omlx candidate must be platform-guarded, got: %v", err)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.yaml")
+		models := strings.Replace(helperConfigBase("./state"),
+			"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium",
+			"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium\n    candidates:\n      - provider: builtin-omlx\n        model: qwen2.5:7b", 1)
+		content := "repo: owner/repo\n" + catalogYAML + "\n" + models
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), "macOS-only") {
+			t.Fatalf("omlx candidate must be platform-guarded through ReadConfig, got: %v", err)
+		}
 	}
 }
 
