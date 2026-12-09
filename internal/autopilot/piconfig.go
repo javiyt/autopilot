@@ -249,6 +249,14 @@ func resolvePiCredentials(cfg Config) (map[string]piCredential, error) {
 			}
 		}
 	}
+	// Catalog providers referenced by a route (issue #107): register their
+	// credentials under the catalog name so literal LOCAL keys are injected
+	// as PI_AUTOPILOT_KEY_* and conflicts are detected like profile ones.
+	for _, ref := range catalogRefs(cfg) {
+		if err := registerCatalogCredential(creds, ref); err != nil {
+			return nil, err
+		}
+	}
 	return creds, nil
 }
 
@@ -335,6 +343,13 @@ func BuildManagedModelsJSON(cfg Config) ([]byte, error) {
 				return nil, err
 			}
 		}
+	}
+
+	// Catalog providers referenced by a role's candidates (issue #107):
+	// each becomes an isolated provider definition under its catalog name so
+	// a managed Pi session can route to it with --provider <catalog-name>.
+	if err := registerCatalogProviders(cfg, providers, creds, ensure, addModel); err != nil {
+		return nil, err
 	}
 
 	// allowed_models that no role profile names are registered under every

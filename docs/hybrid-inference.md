@@ -217,3 +217,98 @@ models.plan candidates[2]: model "qwen3-coder" is not in allowed_models
 models.plan candidates[0]: must match the role's declared model
   "Qwen3.8-27B-4bit" (got "qwen2.5:7b")
 ```
+## QwenCloud integration (issue #107)
+
+Issue #106 defined the catalog and gates; #107 wires a catalog cloud
+provider into the managed Pi integration. No second agent framework is
+involved: each catalog provider referenced by a role candidate list is
+registered as an isolated provider definition in the managed `models.json`
+under its catalog name, and a managed Pi session runs against it with
+`--provider <catalog-name> --model <id>`. The catalog name IS the registry
+key, so QwenCloud stays isolated from the legacy profile-based entries —
+existing oMLX/ollama sessions are untouched.
+
+### QwenCloud endpoint facts (verified against docs.qwencloud.com)
+
+| Fact | Value |
+| --- | --- |
+| Pay-as-you-go OpenAI-compatible base URL | `https://{region}.maas.qwencloudapi.com/compatible-mode/v1` |
+| Anthropic-compatible base URL | `https://{region}.maas.qwencloudapi.com/apps/anthropic` |
+| Regions | `ap-southeast-1` (Singapore), `cn-beijing`, `eu-central-1` (Frankfurt), `cn-hongkong`, `ap-northeast-1` (Tokyo), `us-east-1` (Virginia) |
+| Model IDs (examples) | `qwen4-max` (complex reasoning/coding), `qwen3.7-plus` (balanced), `qwen3.8-flash` (fast, cost-effective) |
+| Tool calling | OpenAI-compatible function calling, streaming and non-streaming; streaming usage in the last chunk with `stream_options.include_usage` |
+
+Region is **stated by the operator, never defaulted**: API keys are
+region-scoped, so a key from one region cannot call another region's
+endpoint — a mismatch returns HTTP 401, which the probe reports as a typed
+`auth` error pointing at the region/key mismatch. Marketing names are never
+assumed to be API model IDs: put exactly the IDs the regional endpoint
+serves into the provider catalog.
+
+### Minimal QwenCloud configuration
+
+```yaml
+inference:
+  cloud:
+    enabled: true          # global gate (off by default)
+  providers:
+    - name: qwencloud
+      kind: cloud
+      protocol: openai-compatible
+      base_url: https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1
+      region: ap-southeast-1
+      api_key: ${QWEN_API_KEY}      # env reference only — never a literal
+      credential_type: paid_api
+      capabilities: [chat, tools]   # every managed Pi session passes a tool allowlist
+      models:
+        - id: qwen3.8-flash
+          max_output_tokens: 8192
+        - id: qwen4-max             # stronger candidate for review/escalation
+models:
+  plan:
+    provider: ollama
+    id: qwen2.5:7b
+    thinking: medium
+    candidates:                     # local-first; cloud only as fallback
+      - provider: ollama
+        model: qwen2.5:7b
+        thinking: medium
+      - provider: qwencloud
+        model: qwen3.8-flash
+```
+
+Secret hygiene: the credential travels as `${QWEN_API_KEY}` in
+`models.json`; the value itself is read from the process environment at
+request time. Cloud endpoints must use TLS (`https`) — a plaintext cloud
+`base_url` fails the config with a typed `tls` error (loopback HTTP is the
+only exception, reserved for mocked/local test endpoints). No credential
+value is ever logged, passed in argv or embedded in a URL.
+
+### Typed provider errors and doctor
+
+`autopilot.CheckCloudProviders` / `ProbeCloudProvider` verify a provider
+**without spending inference tokens**: TLS policy, declared capabilities
+(fail closed on missing `chat`/`tools`), credential presence, endpoint
+reachability in the configured region, credential acceptance via
+`GET /models` and catalog coverage of the routed model IDs. Failures are
+typed `CloudProviderError`s (`missing-credential`, `auth`, `model`,
+`region`, `capability`, `tls`, `unreachable`), and `autopilot doctor`
+surfaces them per provider: every class is a hard failure except a routed
+model missing from an otherwise healthy catalog (a warning).
+
+### Optional paid smoke test (off by default)
+
+The live smoke test never runs in CI and never spends tokens unless the
+operator enables it:
+
+```
+AUTOPILOT_LIVE_QWENCLOUD=1 \
+AUTOPILOT_LIVE_QWENCLOUD_KEY=sk-... \
+AUTOPILOT_LIVE_QWENCLOUD_REGION=ap-southeast-1 \
+AUTOPILOT_LIVE_QWENCLOUD_MODEL=qwen3.8-flash \
+go test ./test/live/ -run QwenCloud -count=1
+```
+
+It runs one zero-token probe (credential acceptance + catalog coverage) and
+one minimal chat completion capped at 64 output tokens — one bounded
+request, no retries, no answer-quality assertions.
