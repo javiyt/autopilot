@@ -536,7 +536,9 @@ func ResolveRoleCandidates(cfg Config, role string) []ResolvedCandidate {
 // provider. Local providers are not gated here (they carry no cloud
 // authorization requirement).
 func (c Config) CloudProviderAllowed(provider string) bool {
-	if !c.Inference.Cloud.Enabled || !c.CloudEnabled {
+	// The runtime operator override (/cloud off, issue #114) can only
+	// NARROW access: it never re-enables anything the config gates closed.
+	if c.CloudDisabled || !c.Inference.Cloud.Enabled || !c.CloudEnabled {
 		return false
 	}
 	if len(c.CloudProviders) > 0 && !containsString(c.CloudProviders, provider) {

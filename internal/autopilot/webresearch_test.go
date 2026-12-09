@@ -914,7 +914,7 @@ func TestSecureFetcherEnvelope(t *testing.T) {
 		p := defaultFetchPolicy()
 		p.HTTPAllowlist = map[string]struct{}{
 			origin.Listener.Addr().String(): {},
-			"10.0.0.1:8080": {},
+			"10.0.0.1:8080":                 {},
 		}
 		f := newSecureFetcher(p)
 		u, _ := url.Parse(origin.URL)

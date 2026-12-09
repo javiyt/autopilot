@@ -417,4 +417,3 @@ func quoteEvidence(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ⏎ ")
 	return `"` + s + `"`
 }
-

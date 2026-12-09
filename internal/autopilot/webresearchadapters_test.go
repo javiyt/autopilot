@@ -583,7 +583,11 @@ func TestJSONAdapterConfigValidation(t *testing.T) {
 		{"missing-fields-url", func() WebResearchAdapter { a := valid(); a.Search.Fields.URL = ""; return a }(), "fields.url"},
 		{"invalid-fields-url", func() WebResearchAdapter { a := valid(); a.Search.Fields.URL = "a..b"; return a }(), "dot-path"},
 		{"bad-method", func() WebResearchAdapter { a := valid(); a.Search.Method = "DELETE"; return a }(), "GET or POST"},
-		{"bad-param-name", func() WebResearchAdapter { a := valid(); a.Search.Query = map[string]string{"q;drop": "{query}"}; return a }(), "parameter name"},
+		{"bad-param-name", func() WebResearchAdapter {
+			a := valid()
+			a.Search.Query = map[string]string{"q;drop": "{query}"}
+			return a
+		}(), "parameter name"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -806,6 +810,7 @@ web_research:
 		t.Fatalf("key source must report the env reference, never the value: %q", got)
 	}
 }
+
 // mustParseURL is the test seam for target URLs (fixtures never hit the
 // network for these targets — adapters map them into request parameters).
 func mustParseURL(t *testing.T, raw string) *url.URL {

@@ -681,3 +681,78 @@ Offline: routine work never escalates; deterministic triggers; at most
 `max_attempts`; infrastructure never escalates; cost cap; allowlist,
 candidate and consent gates; validation; usage-log cost accounting;
 notifier dedup.
+
+## Usage, budget and provider reports (issue #114)
+
+"Tell me what it did overnight and what it spent" — operator-visible usage,
+budget and inference-health reporting through the existing authorized
+Telegram command framework, with restart-safe scheduled digests.
+
+### Commands (authorized users only)
+
+- `/usage` — per provider/model aggregates from the usage log (#108):
+  request counts (failed and unknown-usage counted EXPLICITLY, never
+  folded into cost), input/cached/output/reasoning tokens, reported vs
+  estimated money kept separate, outstanding reservations, per-provider
+  budget remaining and cost per successful merge (never divides by zero;
+  with no confirmed merges it reports n/a and discloses the total).
+- `/budget` — every capped cloud provider: committed (settled +
+  outstanding) vs cap, remaining, exhaustion, and visible `ledger
+  UNAVAILABLE` rows when the ledger is unreadable (admission stays
+  closed; reports never invent numbers).
+- `/providers` — circuit-breaker snapshot (#111) per endpoint: state,
+  last failure class, consecutive failures. Endpoint identities only.
+- `/cloud on|off` — project-scoped privacy override. `off` refuses every
+  paid request at routing AND at the request-boundary admission
+  (`cloud_disabled`), while local-only inference keeps running; `on`
+  restores exactly the CONFIGURED scope (global gate, project consent,
+  budgets, tariffs). The override can only NARROW access — no command can
+  bypass hard budgets or privacy policy. Toggles are audited (durable
+  timestamp + note in project state).
+
+All payloads contain identities, counts and money only — never
+credentials, URLs with keys or source code. Unauthorized callers get the
+existing single access-denied reply and no state changes.
+
+### Scheduled daily summary (opt-in)
+
+```yaml
+reports:
+  daily_summary:
+    enabled: false       # default: local-only operation stays silent
+    time: "08:00"        # 24h local time
+    timezone: Europe/Madrid
+```
+
+The reports monitor ticks once a minute in the background. The delivered
+date key (in the configured IANA zone, DST-correct) is durable project
+state, so a restart never re-delivers the same day's summary. Offline
+Telegram drops the message without a delivery guarantee (documented
+limitation); the dedup key still prevents storms.
+
+### Deduplicated alerts
+
+Budget alerts fire at 80% (threshold) and 100% (exhaustion) of a
+provider's monthly cap — EXACTLY once per level per period
+(`<provider>:<period>:<level>` episode keys in project state). Provider-
+switch notifications fire once per actual routing transition (durable last
+routed provider), never per session.
+
+### Scope
+
+Reports cover the runner's project scope (usage log `project` field);
+`/usage` with no scope arguments reports the global aggregate. Concurrent
+repositories aggregate correctly: per-model rows merge across projects in
+the global view and filter cleanly per project, uncertain (unknown-usage)
+requests are disclosed explicitly, and the aggregates match the ledger
+fixtures (settled + outstanding totals under the ledger lock).
+
+### Tests
+
+Offline: fixture aggregates (concurrent projects, failed attempts,
+uncertain requests); cost-per-merge divide-by-zero guards; ledger
+fixture budget rows incl. unreadable-ledger visibility; secret-free
+health/usage/budget payloads; unauthorized denial with no state change;
+`/cloud off` refusing paid admission while local stays up; alert dedup
+per period; daily-summary schedule, timezone and restart dedup; config
+validation (HH:MM + IANA zone).

@@ -352,7 +352,7 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Starting manual work on repo=%s, milestone=%s. The next issue(s) with label=%q will be processed.", repo, milestone, a.cfg.Label))
 	case "/help":
-		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/mainhealth: post-merge CI watchdog status (issue #75); /mainhealth resume overrides an incident (recorded)\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue"
+		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/mainhealth: post-merge CI watchdog status (issue #75); /mainhealth resume overrides an incident (recorded)\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue\n/usage, /budget, /providers: usage, cloud budget and inference health reports (issue #114)\n/cloud on|off: allow/deny cloud inference for this project (privacy override; never widens configured scope)"
 		if a.multiMode {
 			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all, /add <alias> <owner/repo>, /stop <id>, /start <id>, /remove <id> [purge], /inspect <id>."
 		}
@@ -519,6 +519,16 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			return
 		}
 		reply(fmt.Sprintf("Manual config cleared. The app will resume auto-discover mode and look for issues with label=%q.", a.cfg.Label))
+	case "/usage":
+		// Usage/budget/health reports (issue #114): identities, tokens and
+		// money only — payloads never contain credentials or source code.
+		reply(a.USAGEReport())
+	case "/budget":
+		reply(FormatBudgetReport(BuildBudgetReport(a.cfg)))
+	case "/providers":
+		reply(FormatHealthReport(BuildHealthReport(a.breakers)))
+	case "/cloud":
+		a.handleCloudCommand(rest, reply)
 	default:
 		if strings.HasPrefix(cmd, "/") {
 			reply("Unknown command. Use /help.")

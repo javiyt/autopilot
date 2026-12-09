@@ -157,10 +157,10 @@ func TestResearchEvidenceFlushAtomicModeAndRedaction(t *testing.T) {
 func TestSanitizeEvidenceURL(t *testing.T) {
 	cases := map[string]string{
 		"https://user:pass@example.com/x": "https://example.com/x",
-		"https://example.com/a?b=c":        "https://example.com/a?b=c",
-		"":                                 "",
-		"   ":                              "",
-		"not a url at all":                 "not a url at all",
+		"https://example.com/a?b=c":       "https://example.com/a?b=c",
+		"":                                "",
+		"   ":                             "",
+		"not a url at all":                "not a url at all",
 	}
 	for in, want := range cases {
 		if got := sanitizeEvidenceURL(in); got != want {
@@ -457,17 +457,17 @@ func TestHandoffResearchEvidence(t *testing.T) {
 
 func TestSafeEvidencePhaseName(t *testing.T) {
 	cases := map[string]bool{
-		"investigate":  true,
-		"plan":         true,
-		"":             false,
-		".":            false,
-		"..":           false,
-		"../etc":       false,
-		"../.git":      false,
-		"a/b":          false,
-		"a\\b":         false,
-		"a\x00b":       false,
-		"plan..x":      false, // ".." anywhere is rejected (simple, safe rule)
+		"investigate": true,
+		"plan":        true,
+		"":            false,
+		".":           false,
+		"..":          false,
+		"../etc":      false,
+		"../.git":     false,
+		"a/b":         false,
+		"a\\b":        false,
+		"a\x00b":      false,
+		"plan..x":     false, // ".." anywhere is rejected (simple, safe rule)
 	}
 	for phase, want := range cases {
 		if got := safeEvidencePhaseName(phase); got != want {
@@ -483,7 +483,7 @@ func TestResearchEvidenceSummaryBound(t *testing.T) {
 		f.Records = append(f.Records, researchEvidenceRecord{
 			Action: "search", Query: strings.Repeat("q", 200), Provider: "searxng",
 			RetrievedAt: "2025-01-01T00:00:00Z",
-			Hits: []researchEvidenceHit{{Title: strings.Repeat("T", 150), URL: "https://example.com/" + fmt.Sprint(i), Snippet: strings.Repeat("S", 300)}},
+			Hits:        []researchEvidenceHit{{Title: strings.Repeat("T", 150), URL: "https://example.com/" + fmt.Sprint(i), Snippet: strings.Repeat("S", 300)}},
 		})
 	}
 	out := researchEvidenceSummary(f, "/tmp/evidence.research.json", researchEvidenceSummaryCap)

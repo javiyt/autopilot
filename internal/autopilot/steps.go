@@ -1079,6 +1079,9 @@ func (a *App) step(ctx context.Context, s State) error {
 		if merged.State != "MERGED" || merged.MergedAt == nil || merged.MergeCommit == nil || merged.MergeCommit.OID == "" {
 			return errors.New("GitHub has not confirmed squash merge; refusing success")
 		}
+		// Count the confirmed merge for cost-per-successful-merge
+		// reporting (issue #114).
+		_ = a.update(func(st *State) { st.MergedCount++ })
 		// Register the ACTUAL merge commit SHA (never the PR head) for
 		// main-health monitoring before the ordinary queue advances
 		// (issue #75 AC-1).

@@ -533,6 +533,10 @@ func (a *App) Work(ctx context.Context, once bool) error {
 	if a.mainHealthEnabled() {
 		go a.mainHealthMonitor(ctx)
 	}
+	// Reports monitor (issue #114): the opt-in daily summary and the
+	// deduplicated budget alerts run in the background — independent of Pi
+	// sessions, restart-safe via durable state.
+	go a.reportsMonitor(ctx)
 	var initialIssue int
 	for ctx.Err() == nil {
 		s := a.snapshot()
@@ -1316,8 +1320,9 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	// the operator's configured order; a recovered local backend wins the
 	// NEXT session automatically. Without candidates, #21 behavior is
 	// unchanged.
+	routeCfg := a.sessionConfigFor(s)
 	if len(profile.Candidates) > 0 {
-		decision := RouteStage(a.cfg, role, RouteOptions{
+		decision := RouteStage(routeCfg, role, RouteOptions{
 			Breakers:       a.breakers,
 			CommittedMicro: ledgerCommittedMicros(a.cfg),
 		})
@@ -1339,6 +1344,15 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		// resumes from the validated checkpoint/handoff; no irreversible
 		// action is ever replayed by the router.
 		profile = candidateProfile(profile, *decision.Selected)
+		// Provider-switch notification (issue #114): ONE notification per
+		// actual routing transition (deduplicated by the durable last
+		// provider — no notification storms).
+		if prev := s.LastRoutedProvider; prev != "" && prev != decision.Provider {
+			a.notify(fmt.Sprintf("Inference provider switch: %s -> %s (route: %s).", prev, decision.Provider, decision.Reason))
+		}
+		if decision.Provider != "" && s.LastRoutedProvider != decision.Provider {
+			_ = a.update(func(st *State) { st.LastRoutedProvider = decision.Provider })
+		}
 	}
 	// Model escalation (issue #113): after validated QUALITY failures
 	// (repeated phase failures, structured review rejection, exhausted
@@ -1357,7 +1371,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		if s.OOMCount >= 1 {
 			class = FailureOOM
 		}
-		model, rec, reason, ok := PlanEscalation(a.cfg, s, role, class)
+		model, rec, reason, ok := PlanEscalation(routeCfg, s, role, class)
 		escRec = rec
 		if ok {
 			escStart = time.Now().UTC()
@@ -1398,6 +1412,12 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 				})
 			}
 		}
+	}
+	// Cloud privacy override (issue #114): a legacy (non-candidate) cloud
+	// profile with /cloud off fails visibly — local-only keeps running.
+	if routeCfg.CloudDisabled && a.profileIsCloud(profile) {
+		msg := fmt.Sprintf("%s stage targets cloud provider %q but cloud inference is disabled (/cloud off): the request was NOT transmitted", role, profile.Provider)
+		return PiResult{Err: errors.New(msg)}, errors.New(msg)
 	}
 	// Session jsonl path is computed up front so both the pre-flight-unreachable
 	// fallback and the post-run fallback write into the same per-issue file.
@@ -1491,8 +1511,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	defer a.pool.Release(lease) // idempotent: safe even if released manually below
 	// Per-session config copy carrying the issue label for cost accounting
 	// (issue #110) — never mutate the shared App config.
-	sessionCfg := a.cfg
-	sessionCfg.IssueNumber = s.Issue.Number
+	sessionCfg := a.sessionConfigFor(s)
 	res := RunPi(ctx, sessionCfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, alerts, readOnly)
 	if escalated && !escStart.IsZero() {
 		// Incremental cost bound (issue #113): the escalated session's
@@ -1544,8 +1563,7 @@ func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt stri
 		return PiResult{}, false
 	}
 	defer a.pool.Release(fbLease)
-	sessionCfg := a.cfg
-	sessionCfg.IssueNumber = s.Issue.Number
+	sessionCfg := a.sessionConfigFor(s)
 	fbRes := RunPi(ctx, sessionCfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, evidencePath, alerts, readOnly)
 	if fbRes.Err != nil {
 		// Fallback also failed: the stage fails normally (primary error).
@@ -1629,4 +1647,11 @@ func (a *App) remotePreflight(ctx context.Context, role string, profile ModelPro
 		}
 	}
 	return nil, nil
+}
+
+// profileIsCloud reports whether a resolved stage profile routes to a cloud
+// catalog provider (used by the /cloud privacy override, issue #114).
+func (a *App) profileIsCloud(profile ModelProfile) bool {
+	prov, known := providerByName(a.cfg.Inference.Providers, profile.Provider)
+	return known && prov.Kind == "cloud"
 }

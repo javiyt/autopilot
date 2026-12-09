@@ -111,6 +111,14 @@ type Config struct {
 	// (issues #110). Runtime-only: callers pass a per-session copy so it is
 	// never mutated on the shared config. 0 = no issue label.
 	IssueNumber int
+	// CloudDisabled is the runtime project-scoped operator override set by
+	// the authorized /cloud off command (issue #114): cloud inference is
+	// refused at routing AND at the request-boundary admission. It can only
+	// NARROW access (privacy): no override ever widens it beyond the
+	// configured gates. Runtime-only; never mutated on the shared config.
+	CloudDisabled bool
+	// Reports configures the opt-in usage/budget reporting (issue #114).
+	Reports ReportsConfig `yaml:"reports"`
 	// PiAgentDir locates the managed Pi agent directory (models.json); when
 	// set relative it resolves under StateDir. Default: <state_dir>/pi/agent.
 	PiAgentDir string `yaml:"pi_agent_dir"`
@@ -1074,6 +1082,25 @@ type State struct {
 	// #113): attempts, current escalated model, last reason and recorded
 	// incremental spend. Additive omitempty: old state files load nil.
 	Escalations map[string]*EscalationRecord `json:"escalations,omitempty"`
+	// Reporting state (issue #114), all additive omitempty: old state files
+	// load zero values with no migration.
+	// LastDailySummary is the yyyy-mm-dd key (in the configured timezone)
+	// of the daily summary already delivered — restart-safe dedup.
+	LastDailySummary string `json:"last_daily_summary,omitempty"`
+	// MergedCount is the lifetime count of confirmed squash merges for
+	// cost-per-successful-merge reporting (never reset).
+	MergedCount int `json:"merge_count,omitempty"`
+	// BudgetAlerts dedupes threshold/exhaustion alerts per
+	// "<provider>:<period-key>:<cap>" episode.
+	BudgetAlerts map[string]bool `json:"budget_alerts,omitempty"`
+	// CloudDisabled is the durable project-scoped /cloud off override
+	// (issue #114); CloudToggledAt audits when it last changed.
+	CloudDisabled   bool      `json:"cloud_disabled,omitempty"`
+	CloudToggledAt  time.Time `json:"cloud_toggled_at,omitempty"`
+	CloudToggleNote string    `json:"cloud_toggle_note,omitempty"`
+	// LastRoutedProvider dedupes provider-switch notifications (issue #114):
+	// one notification per actual routing transition.
+	LastRoutedProvider string `json:"last_routed_provider,omitempty"`
 	// ResearchRequired is true when the investigation reported
 	// STATUS: RESEARCH_REQUIRED (issue #64): the task depends on external
 	// contracts that must be verified through native web research. The
@@ -1198,4 +1225,21 @@ type ModelEscalation struct {
 	// failures/review rounds (0 = 2). Context exhaustion always triggers
 	// after one episode.
 	MinFailures int `yaml:"min_failures"`
+}
+
+// ReportsConfig configures the opt-in reporting features (issue #114).
+type ReportsConfig struct {
+	// DailySummary is the opt-in daily usage/budget summary.
+	DailySummary DailySummaryConfig `yaml:"daily_summary"`
+}
+
+// DailySummaryConfig is one scheduled daily summary. Disabled by default:
+// local-only operation never sends scheduled messages.
+type DailySummaryConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Time is the local HH:MM delivery time in Timezone (24h).
+	Time string `yaml:"time"`
+	// Timezone is an IANA zone (e.g. Europe/Madrid); DST transitions are
+	// handled by the zone database. Empty with Enabled=false is fine.
+	Timezone string `yaml:"timezone"`
 }

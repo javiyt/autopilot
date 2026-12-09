@@ -484,6 +484,9 @@ type budgetCapExhausted struct {
 }
 
 func (e *budgetCapExhausted) Error() string {
+	if e.Cap == "cloud_disabled" {
+		return "cloud inference is disabled by operator command (/cloud off); the request was NOT transmitted — local-only inference keeps running"
+	}
 	return fmt.Sprintf("cloud budget cap %q exhausted: %.2f of %.2f USD committed — the request was NOT transmitted; deterministic stages and local inference keep running until reset or reconciliation", e.Cap, float64(e.Used)/1e6, float64(e.Limit)/1e6)
 }
 
@@ -606,6 +609,11 @@ func cloudAdmit(cfg Config, provider, model, role string, issueNumber int) (Rese
 	if !ok || prov.Kind != "cloud" {
 		return Reservation{}, nil
 	}
+	if cfg.CloudDisabled {
+		// Operator privacy override (/cloud off, issue #114): paid requests
+		// are refused at the boundary — local-only inference stays up.
+		return Reservation{}, &budgetCapExhausted{Cap: "cloud_disabled"}
+	}
 	l, err := OpenCostLedger(cfg)
 	if err != nil {
 		return Reservation{}, fmt.Errorf("cost ledger unavailable — paid requests are blocked while local-only inference remains available: %w", err)
@@ -710,4 +718,57 @@ func settleSession(l *CostLedger, cfg Config, reservation Reservation, records [
 		EstimatedMicro: estMicro,
 	}, loc)
 	return err
+}
+
+// LedgerTotalsSnapshot is the read-only view the reports consume
+// (issue #114): running period/daily totals, outstanding reservations and
+// the current spend for one provider.
+type LedgerTotalsSnapshot struct {
+	PeriodTotals     map[string]map[string]int64 // periodKey -> provider -> micro
+	DailyTotals      map[string]map[string]int64 // dayKey -> provider -> micro
+	Reservations     int
+	Provider         string
+	SettledMicro     int64
+	OutstandingMicro int64
+	BudgetMicro      int64
+	BudgetSet        bool
+	Err              error
+}
+
+// TotalsSnapshot reads the report view under the ledger lock (consistent
+// with admission transactions).
+func (l *CostLedger) TotalsSnapshot(provider string, loc *time.Location) LedgerTotalsSnapshot {
+	snap := LedgerTotalsSnapshot{Provider: provider}
+	err := l.withLock(func(doc *ledgerDoc) error {
+		snap.PeriodTotals = copyTotals(doc.PeriodTotals)
+		snap.DailyTotals = copyTotals(doc.DailyTotals)
+		snap.Reservations = len(doc.Reservations)
+		return nil
+	})
+	if err != nil {
+		snap.Err = err
+		return snap
+	}
+	settled, outstanding, budgetMicro, budgetSet, err := l.Spend(provider, loc)
+	if err != nil {
+		snap.Err = err
+		return snap
+	}
+	snap.SettledMicro = settled
+	snap.OutstandingMicro = outstanding
+	snap.BudgetMicro = budgetMicro
+	snap.BudgetSet = budgetSet
+	return snap
+}
+
+func copyTotals(in map[string]map[string]int64) map[string]map[string]int64 {
+	out := make(map[string]map[string]int64, len(in))
+	for k, m := range in {
+		cp := make(map[string]int64, len(m))
+		for p, v := range m {
+			cp[p] = v
+		}
+		out[k] = cp
+	}
+	return out
 }
