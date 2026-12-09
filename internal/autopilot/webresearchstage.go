@@ -37,13 +37,18 @@ type webResearchSidecar struct {
 	srv        *http.Server
 	router     *ResearchRouter
 	logf       func(format string, args ...any)
+	// evidence collects the bounded source records of every successful
+	// request (issue #63); nil = no persistence (pre-#63 behavior).
+	// Flushed on shutdown, which runs on every RunPi exit path.
+	evidence *researchEvidenceRecorder
 }
 
 // startWebResearchSidecar binds the sidecar to 127.0.0.1 with a fresh
 // random token and serves until shutdown. It never listens on a non-loopback
 // interface (loopback-only by construction). A misconfigured research stack
-// fails the start (RunPi fails the session — fail closed).
-func startWebResearchSidecar(cfg Config) (*webResearchSidecar, error) {
+// fails the start (RunPi fails the session — fail closed). evidence nil =
+// no evidence persistence for this session.
+func startWebResearchSidecar(cfg Config, evidence *researchEvidenceRecorder) (*webResearchSidecar, error) {
 	router, err := NewResearchRouter(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("web research: %w", err)
@@ -58,6 +63,7 @@ func startWebResearchSidecar(cfg Config) (*webResearchSidecar, error) {
 		router:     router,
 		timeout:    cfg.WebResearchTimeout(),
 		maxResults: clampResearchLimit(0, cfg.WebResearch.MaxResults),
+		evidence:   evidence,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(webResearchSidecarPath, sc.handleResearch)
@@ -75,8 +81,15 @@ func startWebResearchSidecar(cfg Config) (*webResearchSidecar, error) {
 	return sc, nil
 }
 
-// shutdown stops the sidecar immediately (session end).
+// shutdown stops the sidecar immediately (session end). The evidence
+// recorder flushes FIRST, best effort: a dead stage session still persists
+// the bounded source records it collected (issue #63, failure recovery).
 func (sc *webResearchSidecar) shutdown() {
+	if sc.evidence != nil {
+		if err := sc.evidence.Flush(); err != nil {
+			sc.logf("web research evidence flush failed: %s", boundedError(err))
+		}
+	}
 	if sc.srv != nil {
 		sc.srv.Close()
 	}
@@ -141,6 +154,12 @@ func (sc *webResearchSidecar) handleResearch(w http.ResponseWriter, r *http.Requ
 		sc.logf("web research sidecar: %s failed url=%s query=%q class=%s failures=%d attempts=%d", action, req.URL, req.Query, class, len(report.Failures), len(report.Attempts))
 		writeJSONBody(w, http.StatusBadGateway, report)
 		return
+	}
+	// Evidence (issue #63): successful requests only — the bounded source
+	// record (query/URL, provider, retrieval timestamp, digest, extracts)
+	// is collected in memory and flushed on sidecar shutdown.
+	if sc.evidence != nil {
+		sc.evidence.AddReport(action, report)
 	}
 	switch action {
 	case "fetch":

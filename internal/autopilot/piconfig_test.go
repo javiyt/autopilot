@@ -506,7 +506,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 	cfg := testConfig(stateDir)
 	const secret = "SENTINEL-SECRET-DO-NOT-LEAK"
 	cfg.Models["plan"] = ModelProfile{Provider: "openai-compatible", BaseURL: "http://llm.example.com/v1", ID: "planner", APIKey: secret}
-	res := RunPi(context.Background(), cfg, dir, "plan", PiProviderKey(cfg.Models["plan"]), "planner", "medium", "test", filepath.Join(dir, "out.jsonl"), false)
+	res := RunPi(context.Background(), cfg, dir, "plan", PiProviderKey(cfg.Models["plan"]), "planner", "medium", "test", filepath.Join(dir, "out.jsonl"), "", false)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res)
 	}

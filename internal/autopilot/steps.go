@@ -399,7 +399,7 @@ func (a *App) recoverReviewVerdict(ctx context.Context, s State, issue Issue, an
 		return PiResult{Err: err}, err
 	}
 	defer a.pool.Release(lease)
-	res := RunPi(ctx, a.cfg, a.checkout, "review", PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, true)
+	res := RunPi(ctx, a.cfg, a.checkout, "review", PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, "", true)
 	if res.Err != nil {
 		return res, fmt.Errorf("marker recovery pass failed: %w (log: %s)", res.Err, res.LogPath)
 	}

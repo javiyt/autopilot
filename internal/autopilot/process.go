@@ -211,7 +211,11 @@ type PiResult struct {
 
 // RunPi consumes JSONL continuously, including during large tool outputs. A run is
 // successful only after agent_settled, not merely agent_end (which can retry).
-func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath string, readOnly bool) PiResult {
+// evidencePath (issue #63): when non-empty AND the role is granted
+// web_research, the per-session sidecar persists bounded research evidence
+// to this attempt artifact (the supervisor computes it under
+// attempts/<phase>/); "" disables persistence (pre-#63 behavior).
+func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath, evidencePath string, readOnly bool) PiResult {
 	result := PiResult{LogPath: logPath}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
 		result.Err = err
@@ -270,7 +274,15 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 			result.FailureKind = "execution"
 			return result
 		}
-		sc, err := startWebResearchSidecar(cfg)
+		// Evidence persistence (issue #63): the recorder collects bounded
+		// source records in memory and flushes on sidecar shutdown (every
+		// exit path); operator secret values are redacted before the write.
+		var evidence *researchEvidenceRecorder
+		if evidencePath != "" {
+			secrets := collectCheckSecrets(cfg, os.Getenv("TELEGRAM_BOT_TOKEN"))
+			evidence = newResearchEvidenceRecorder(role, evidencePath, secrets, nil)
+		}
+		sc, err := startWebResearchSidecar(cfg, evidence)
 		if err != nil {
 			result.Err = fmt.Errorf("web research sidecar unavailable for role %s: %w", role, err)
 			result.FailureKind = "execution"

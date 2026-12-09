@@ -153,8 +153,32 @@ func (a *App) handoffContext(s State) string {
 			context += "Earlier factual artifact: " + file + "\n"
 		}
 	}
+	// Web research evidence (issue #63): the completed phase's bounded
+	// source records (query/URL, provider, retrieval timestamp, digest,
+	// short extracts) become citable in this fresh session WITHOUT injecting
+	// whole pages. A missing or corrupt evidence file simply omits the
+	// section (fail-safe); the paths are supervisor-derived (traversal-safe).
+	if ev := a.researchEvidenceContext(s.Issue.Number, h.FromPhase); ev != "" {
+		context += ev + "\n"
+	}
 	context += "Raw GitHub issue: " + a.artifact(s.Issue.Number, "issue.json") + "\n"
 	return context + "END HANDOFF\n\n"
+}
+
+// researchEvidenceContext builds the bounded handoff-prompt section for the
+// newest loadable research evidence file of one stage phase ("" when the
+// phase produced none, the phase name is unsafe, or the issue has no
+// artifacts). The section carries citations + persisted short extracts
+// only — never whole pages — and labels the content as untrusted.
+func (a *App) researchEvidenceContext(issueNumber int, phase string) string {
+	if issueNumber <= 0 || !safeEvidencePhaseName(phase) {
+		return ""
+	}
+	f, name, ok := latestResearchEvidence(a.artifact(issueNumber, filepath.Join("attempts", phase)))
+	if !ok {
+		return ""
+	}
+	return researchEvidenceSummary(f, a.artifact(issueNumber, filepath.Join("attempts", phase, name)), researchEvidenceSummaryCap)
 }
 
 func safeArtifactRelative(name string) bool {
