@@ -1,6 +1,7 @@
 package autopilot
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -181,6 +182,173 @@ type WebResearch struct {
 	// resources. Only successful results are stored — credentials, auth
 	// failures (401/403) and non-2xx responses are never cached.
 	Cache WebResearchCache `yaml:"cache"`
+}
+
+// WebResearchOverride is the per-project web_research override (issue #65).
+// It rides on a projects[] entry (Project.WebResearch) and merges OVER the
+// global web_research block: every zero field inherits the global value, and
+// every set field is an explicit per-project override. The reliability guard
+// fields (issue #60) are deliberately NOT overridable — guard/rate-limit
+// policy stays global; only the guard's durable state is already per-project
+// (each project's own state dir), so concurrent projects never share it.
+//
+// Security invariant (issue #65 AC-1): a project override can NARROW the
+// global security policy but can never silently WIDEN it. resolveProjectWebResearch
+// enforces at config load (fail closed, never a silent widening):
+//
+//   - allowed_roles must be a subset of the global grant;
+//   - http_exceptions entries must already be in the global allowlist;
+//   - fetch_max_bytes may only LOWER the global fetched-body bound.
+type WebResearchOverride struct {
+	// Enabled: nil => inherit (global is on). false opts THIS project out
+	// of web research (its roles never get the tool); true is accepted only
+	// because the global block is enabled (the feature gate stays global).
+	Enabled *bool `yaml:"enabled"`
+	// AllowedRoles: nil => inherit the global grant; a set list replaces it
+	// and must be a subset of the global allowed_roles.
+	AllowedRoles []string `yaml:"allowed_roles"`
+	// Search overrides the provider slot field-by-field: zero fields inherit
+	// the global search block. api_key follows the same ${VAR} raw-capture
+	// pattern as the global key (ReadConfig captures rawAPIKey before
+	// expansion; the key value itself never reaches argv, disk or logs).
+	Search WebResearchSearch `yaml:"search"`
+	// MaxResults: 0 => inherit (1..50).
+	MaxResults int `yaml:"max_results"`
+	// FetchMaxBytes: 0 => inherit; a set value may only LOWER the global
+	// bound (never widen the fetched-body cap).
+	FetchMaxBytes int `yaml:"fetch_max_bytes"`
+	// PerTaskProviderBudget: 0 => inherit (1..100). The per-project budget is
+	// the point of the override: each project's research tasks draw on their
+	// own budget, never a sibling's.
+	PerTaskProviderBudget int `yaml:"per_task_provider_budget"`
+	// Fallback: nil => inherit; a set list replaces the global policy and is
+	// validated by the same enum (only transient classes; terminal classes
+	// and unknown values reject the config).
+	Fallback []string `yaml:"fallback"`
+	// TimeoutSeconds: 0 => inherit (5..600).
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// HTTPExceptions: nil => inherit; a set list replaces the global allowlist
+	// and every entry must already appear in the global list (no new hosts).
+	HTTPExceptions []string `yaml:"http_exceptions"`
+	// Cache overrides the result-cache policy field-by-field: zero sub-fields
+	// inherit the global cache block. Cache/guard state files live under each
+	// project's own state dir, so overrides never share cache entries.
+	Cache WebResearchCache `yaml:"cache"`
+}
+
+// resolveProjectWebResearch merges a project override over the global
+// (defaults-applied, validated) web_research block and validates the merged
+// result. ov == nil returns the global block unchanged (inherit).
+//
+// Fail-closed rules (issue #65 AC-1): the global block must be enabled (the
+// feature gate is global; projects may only opt out), override integers must
+// be non-negative (a negative value is a loud error, never a silently
+// dropped one), and the security surfaces (allowed_roles, http_exceptions,
+// fetch_max_bytes) may only narrow. The merged block then passes the same
+// validateWebResearch rules as a global config.
+func resolveProjectWebResearch(global WebResearch, ov *WebResearchOverride) (WebResearch, error) {
+	if ov == nil {
+		return global, nil
+	}
+	if !global.Enabled {
+		return global, errors.New("web_research: per-project overrides require the global web_research.enabled: true (the feature gate is global; projects may only opt out with enabled: false)")
+	}
+	// Negative override values are rejected here: the merge treats zero as
+	// "inherit", so a negative would otherwise be silently dropped.
+	if ov.MaxResults < 0 {
+		return global, fmt.Errorf("web_research.max_results: must be >= 0 (0 inherits the global value)")
+	}
+	if ov.FetchMaxBytes < 0 {
+		return global, fmt.Errorf("web_research.fetch_max_bytes: must be >= 0 (0 inherits the global value)")
+	}
+	if ov.PerTaskProviderBudget < 0 {
+		return global, fmt.Errorf("web_research.per_task_provider_budget: must be >= 0 (0 inherits the global value)")
+	}
+	if ov.TimeoutSeconds < 0 {
+		return global, fmt.Errorf("web_research.timeout_seconds: must be >= 0 (0 inherits the global value)")
+	}
+	if ov.Cache.TTLSeconds < 0 || ov.Cache.MaxEntries < 0 || ov.Cache.MaxBytes < 0 {
+		return global, fmt.Errorf("web_research.cache: sub-fields must be >= 0 (0 inherits the global value)")
+	}
+	merged := global
+	if ov.Enabled != nil {
+		merged.Enabled = *ov.Enabled
+	}
+	if ov.AllowedRoles != nil {
+		for _, role := range ov.AllowedRoles {
+			found := false
+			for _, g := range global.AllowedRoles {
+				if g == role {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return global, fmt.Errorf("web_research.allowed_roles: project override grants %q, which the global allowed_roles (%s) does not — a project cannot widen role grants beyond the global allowlist", role, strings.Join(global.AllowedRoles, ", "))
+			}
+		}
+		merged.AllowedRoles = ov.AllowedRoles
+	}
+	if ov.Search.Backend != "" {
+		merged.Search.Backend = ov.Search.Backend
+	}
+	if ov.Search.BackendURL != "" {
+		merged.Search.BackendURL = ov.Search.BackendURL
+	}
+	if ov.Search.APIKey != "" {
+		merged.Search.APIKey = ov.Search.APIKey
+		merged.Search.rawAPIKey = ov.Search.rawAPIKey
+	}
+	if ov.MaxResults > 0 {
+		merged.MaxResults = ov.MaxResults
+	}
+	if ov.FetchMaxBytes > 0 {
+		if global.FetchMaxBytes > 0 && ov.FetchMaxBytes > global.FetchMaxBytes {
+			return global, fmt.Errorf("web_research.fetch_max_bytes: project override %d raises the global bound %d — a project cannot widen the fetched-body cap beyond the global policy", ov.FetchMaxBytes, global.FetchMaxBytes)
+		}
+		merged.FetchMaxBytes = ov.FetchMaxBytes
+	}
+	if ov.PerTaskProviderBudget > 0 {
+		merged.PerTaskProviderBudget = ov.PerTaskProviderBudget
+	}
+	if ov.Fallback != nil {
+		merged.Fallback = ov.Fallback
+	}
+	if ov.TimeoutSeconds > 0 {
+		merged.TimeoutSeconds = ov.TimeoutSeconds
+	}
+	if ov.HTTPExceptions != nil {
+		for _, exc := range ov.HTTPExceptions {
+			found := false
+			for _, g := range global.HTTPExceptions {
+				if g == exc {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return global, fmt.Errorf("web_research.http_exceptions: project override %q is not in the global allowlist (%s) — a project cannot add plain-http exceptions beyond the global policy", exc, strings.Join(global.HTTPExceptions, ", "))
+			}
+		}
+		merged.HTTPExceptions = ov.HTTPExceptions
+	}
+	cc := merged.Cache
+	if ov.Cache.TTLSeconds > 0 {
+		cc.TTLSeconds = ov.Cache.TTLSeconds
+	}
+	if ov.Cache.MaxEntries > 0 {
+		cc.MaxEntries = ov.Cache.MaxEntries
+	}
+	if ov.Cache.MaxBytes > 0 {
+		cc.MaxBytes = ov.Cache.MaxBytes
+	}
+	merged.Cache = cc
+	// The merged block passes the same rules as a global config (ranges,
+	// backend allowlist, fallback enum, read-only roles).
+	if err := validateWebResearch(merged); err != nil {
+		return global, err
+	}
+	return merged, nil
 }
 
 const (

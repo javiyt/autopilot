@@ -256,6 +256,13 @@ func ReadConfig(path string) (Config, error) {
 			}
 			p.Models[role] = profile
 		}
+		// Per-project web research credential (issue #65): same ${VAR}
+		// raw-capture pattern as the global web_research key.
+		if p.WebResearch != nil {
+			wr := *p.WebResearch
+			wr.Search.rawAPIKey = wr.Search.APIKey
+			p.WebResearch = &wr
+		}
 		cfg.Projects[i] = p
 	}
 	for i, b := range cfg.Inference.Backends {
@@ -562,6 +569,18 @@ func (c Config) ExpandEnvironmentVariables() Config {
 				profile.Fallback = &fb
 			}
 			p.Models[role] = profile
+		}
+		// Per-project web_research override (issue #65): same expansion as
+		// the global block (rawAPIKey is preserved for webResearchEnv).
+		if p.WebResearch != nil {
+			wr := *p.WebResearch
+			wr.Search.Backend = expandEnv(wr.Search.Backend)
+			wr.Search.BackendURL = expandEnv(wr.Search.BackendURL)
+			wr.Search.APIKey = expandEnv(wr.Search.APIKey)
+			for j := range wr.HTTPExceptions {
+				wr.HTTPExceptions[j] = expandEnv(wr.HTTPExceptions[j])
+			}
+			p.WebResearch = &wr
 		}
 		cfg.Projects[i] = p
 	}

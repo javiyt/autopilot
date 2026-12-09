@@ -29,6 +29,15 @@ type Project struct {
 	// backend's max_concurrent_sessions: a runner is blocked only when ITS OWN
 	// sessions fill this cap. 0 (absent) = unlimited (legacy no-op).
 	MaxInferenceSessions int `yaml:"max_inference_sessions"`
+	// WebResearch is the per-project web_research override (issue #65).
+	// nil => inherit the global web_research block verbatim. A set override
+	// merges over the global block field-by-field and can NARROW the global
+	// security policy (role grants, http_exceptions, fetch cap) but never
+	// widen it: security-widening overrides reject the whole config at load
+	// (fail closed). Overrides are config.yaml-only — runtime-added registry
+	// entries (registry.json) carry no overrides and always inherit the
+	// global block, so no credential can reach the durable registry file.
+	WebResearch *WebResearchOverride `yaml:"web_research"`
 }
 
 // InferenceBackend is a named inference endpoint that project model profiles
@@ -195,6 +204,19 @@ func validateProjects(cfg Config) error {
 			if strings.HasPrefix(b, a+string(filepath.Separator)) || strings.HasPrefix(a, b+string(filepath.Separator)) {
 				return fmt.Errorf("work directories must not nest: %s and %s", a, b)
 			}
+		}
+	}
+
+	// Per-project web_research overrides (issue #65): resolve every override
+	// against the global block at load. An invalid or security-widening
+	// override rejects the whole config (fail closed, never a silent
+	// widening); the same resolution runs again in SelectProject.
+	for i, p := range cfg.Projects {
+		if p.WebResearch == nil {
+			continue
+		}
+		if _, err := resolveProjectWebResearch(cfg.WebResearch, p.WebResearch); err != nil {
+			return fmt.Errorf("projects[%d] (%s): %w", i, p.ID, err)
 		}
 	}
 
@@ -370,6 +392,18 @@ func (c Config) SelectProject(id string) (Config, error) {
 		eff.StateDir = filepath.Clean(eff.StateDir)
 	} else {
 		eff.StateDir = filepath.Join(c.StateDir, selected.ID)
+	}
+
+	// Web research (issue #65): resolve the project override over the global
+	// block (nil override => the global block verbatim). The merged config is
+	// re-validated here too (defense in depth for registry-provided projects);
+	// errors carry the project id like the model finalization below.
+	if selected.WebResearch != nil {
+		mergedWR, err := resolveProjectWebResearch(c.WebResearch, selected.WebResearch)
+		if err != nil {
+			return c, fmt.Errorf("project %q: %v", selected.ID, err)
+		}
+		eff.WebResearch = mergedWR
 	}
 
 	// Model merge: per-role — project role entry wins wholesale per role;
