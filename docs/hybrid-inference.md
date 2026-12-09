@@ -377,3 +377,58 @@ totals, per-currency cost totals, and separate `UnknownUsageRequests` /
 
 The live smoke test (`test/live/qwencloud_live_test.go`, issue #107)
 remains token-capped; usage accounting adds no network calls of its own.
+
+## Shared inference cost ledger (issue #109)
+
+One durable source of truth for cloud spending across all managed
+repositories and concurrent workers: `<state_dir>/ledger/cost-ledger.json`,
+mutated strictly under an exclusive flock on `<state_dir>/ledger/ledger.lock`
+(the same lock primitive the supervisor uses) and persisted atomically
+(temp file + fsync + rename) — a crash leaves the old or the new document,
+never a torn one.
+
+### Primitives and durability guarantees
+
+- **Reserve / Settle / Release** are atomic transactional primitives.
+  Reservations are conservative pre-request holds; settlements book the
+  real (or uncertain) charge and mark their reservation settled.
+- **Idempotent settlement**: every settlement carries a request key
+  (derived from the #108 usage event keys). Duplicate settlements — retries,
+  replayed events, a second controller — are rejected, never double-charged.
+- **Restart-safe**: outstanding reservations survive restarts and keep
+  blocking spend; monthly period totals are running totals, so a restart
+  never resets monthly spending.
+- **Pruning preserves budget totals**: `retention_days` removes DETAIL
+  (settlements, settled reservations) but never touches `PeriodTotals`, and
+  never prunes outstanding reservations.
+- **Aggregation**: `Aggregate` groups settlements by
+  day/period/project/issue/provider/model with the ledger's explicit
+  timezone and per-record currency; uncertain charges are counted
+  conservatively and stay visible (`UncertainMicro`).
+
+### Budget enforcement
+
+`inference.providers[].budget.max_usd_per_month` bounds each cloud
+provider: a paid request is blocked while settled + outstanding spend in
+the current billing period (explicit `inference.ledger.timezone`, default
+UTC) reaches the budget. **A ledger that cannot be read or written BLOCKS
+new paid work** (fail closed); local-only inference never touches the
+ledger and remains available.
+
+### Single-controller guarantee (read this)
+
+The flock coordinates every process sharing the SAME ledger directory on
+the SAME host. **Independent local ledgers on multiple hosts do NOT enforce
+a global limit** — a shared cloud budget across hosts requires a shared
+transactional coordinator or exclusive ledger ownership on one host.
+
+```yaml
+inference:
+  ledger:
+    timezone: Europe/Madrid   # IANA zone for day/month billing periods
+    retention_days: 365       # detail retention; period totals always kept
+```
+
+The ledger stores accounting metadata only — never prompts, code,
+authorization headers or secrets (the usage capture upstream already
+excludes them).

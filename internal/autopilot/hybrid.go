@@ -198,6 +198,13 @@ func validateHybridInference(cfg Config) error {
 	if err := validateTariffs(cfg, providers); err != nil {
 		return err
 	}
+	// Ledger contract (issue #109): explicit billing timezone, sane retention.
+	if _, err := cfg.Inference.Ledger.ledgerLocation(); err != nil {
+		return fmt.Errorf("inference.ledger.timezone %q is not a valid IANA zone: %w", cfg.Inference.Ledger.Timezone, err)
+	}
+	if cfg.Inference.Ledger.RetentionDays < 0 {
+		return fmt.Errorf("inference.ledger.retention_days must be >= 0 (0 keeps detail forever)")
+	}
 	// Global role candidates (already finalized: ids required, triage/recover
 	// inherited, providers auto-detected). Global candidates need only the
 	// global gate; per-project narrowing happens at selection/resolution.

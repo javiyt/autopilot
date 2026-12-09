@@ -76,6 +76,9 @@ type Inference struct {
 	// Paid cloud requests are blocked while their model has no explicit
 	// tariff entry — unknown pricing is never treated as free.
 	Tariffs []Tariff `yaml:"tariffs"`
+	// Ledger configures the durable shared cost ledger (issue #109): billing
+	// timezone and detail retention. Budget enforcement reads it.
+	Ledger LedgerConfig `yaml:"ledger"`
 }
 
 // Workers holds worker/resource policies. Enforced by the Supervisor
