@@ -1266,6 +1266,16 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		sessionsDir = a.artifact(s.Issue.Number, "sessions")
 	}
 	path := filepath.Join(sessionsDir, fmt.Sprintf("%s-%s.jsonl", role, session))
+	// Research evidence path (issue #63): one immutable attempt artifact per
+	// stage session, under the issue's attempts tree, named by the CURRENT
+	// phase so the next session's handoff can find it by the handoff's
+	// from_phase. "" when there is no issue, the role is not granted
+	// web_research, or the phase name is unsafe (traversal defense in
+	// depth) — all of which keep pre-#63 behavior byte-identical.
+	evidencePath := ""
+	if s.Issue.Number > 0 && a.cfg.WebResearchRoleAllowed(role) && safeEvidencePhaseName(s.Phase) {
+		evidencePath = a.artifact(s.Issue.Number, filepath.Join("attempts", s.Phase, session+".research.json"))
+	}
 	// Remote no-fallback pre-flight (issue #5): when the role's profile points
 	// at a user-declared remote endpoint, verify it is reachable and accepts
 	// the credential *before* launching Pi. A down remote endpoint must fail
@@ -1279,7 +1289,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	if err, preflight := a.remotePreflight(ctx, role, profile); err != nil {
 		unreachable := preflight != nil && preflight.Status == StatusUnreachable
 		if unreachable && profile.HasFallback() {
-			if res, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path,
+			if res, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path, evidencePath,
 				"primary pre-flight unreachable"); done {
 				return res, nil
 			}
@@ -1331,7 +1341,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		return PiResult{Err: err}, err
 	}
 	defer a.pool.Release(lease) // idempotent: safe even if released manually below
-	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, readOnly)
+	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, readOnly)
 	if res.Err == nil {
 		return res, nil
 	}
@@ -1340,7 +1350,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	// At most one fallback session per stage attempt; if the fallback also
 	// fails the stage fails normally (retry → block on the primary).
 	if profile.HasFallback() && ClassifyFailure(res.Err.Error()) == "connection/transient" {
-		if fbRes, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path,
+		if fbRes, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path, evidencePath,
 			res.Err.Error()); done {
 			return fbRes, nil
 		}
@@ -1357,7 +1367,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 // It returns the fallback PiResult and done=true when the fallback completed
 // (success or failure); done=false means no fallback lease could be acquired,
 // in which case the caller surfaces the primary error.
-func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt string, readOnly bool, dir string, profile ModelProfile, path string, reason string) (PiResult, bool) {
+func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt string, readOnly bool, dir string, profile ModelProfile, path, evidencePath string, reason string) (PiResult, bool) {
 	fb := *profile.Fallback
 	fbKey := PiProviderKey(fb)
 	// Announce the fallback activation (AC-3: log + Telegram).
@@ -1370,7 +1380,7 @@ func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt stri
 		return PiResult{}, false
 	}
 	defer a.pool.Release(fbLease)
-	fbRes := RunPi(ctx, a.cfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, readOnly)
+	fbRes := RunPi(ctx, a.cfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, evidencePath, readOnly)
 	if fbRes.Err != nil {
 		// Fallback also failed: the stage fails normally (primary error).
 		log.Printf("issue %d: %s fallback %s/%s also failed: %s", s.Issue.Number, role, fb.Provider, fb.ID, fbRes.Err.Error())

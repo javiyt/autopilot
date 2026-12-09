@@ -93,7 +93,7 @@ func TestWebResearchDisabledByDefault(t *testing.T) {
 			if env := webResearchEnv(cfg); env != nil {
 				t.Fatalf("disabled feature must inject no env: %v", env)
 			}
-			res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), true)
+			res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
 			if res.Err != nil {
 				t.Fatalf("session must succeed: %v", res.Err)
 			}
@@ -133,7 +133,7 @@ func TestWebResearchActivation(t *testing.T) {
 	if _, err := os.Stat(webResearchManifestPath(stateDir)); err != nil {
 		t.Fatalf("manifest must exist: %v", err)
 	}
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
 	if res.Err != nil {
 		t.Fatalf("allowed session must succeed: %v", res.Err)
 	}
@@ -186,7 +186,7 @@ func TestWebResearchToolAllowlist(t *testing.T) {
 		{"review", true, "read,grep,find,ls"},
 	} {
 		t.Run(tc.role, func(t *testing.T) {
-			res := RunPi(context.Background(), cfg, stateDir, tc.role, "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), tc.readOnly)
+			res := RunPi(context.Background(), cfg, stateDir, tc.role, "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", tc.readOnly)
 			if res.Err != nil {
 				t.Fatalf("session must succeed: %v", res.Err)
 			}
@@ -311,7 +311,7 @@ func TestWebResearchIntegrity(t *testing.T) {
 	if _, err := os.Stat(webResearchManifestPath(stateDir)); !os.IsNotExist(err) {
 		t.Fatal("manifest must be purged with the entry")
 	}
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
 	if res.Err == nil {
 		t.Fatal("allowed role must fail when the generated entry is gone")
 	}
@@ -376,7 +376,7 @@ func TestWebResearchCredentialSafety(t *testing.T) {
 	if err := SyncWebResearchEntry(cfg); err != nil {
 		t.Fatal(err)
 	}
-	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), true)
+	res := RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res.Err)
 	}
@@ -431,7 +431,7 @@ func TestWebResearchCredentialSafety(t *testing.T) {
 	t.Setenv("RESEARCH_KEY", secret)
 	cfg.WebResearch.Search.rawAPIKey = "${RESEARCH_KEY}"
 	cfg.WebResearch.Search.APIKey = secret
-	res = RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), true)
+	res = RunPi(context.Background(), cfg, stateDir, "investigate", "omlx", "reviewer", "low", "test", filepath.Join(stateDir, "out.jsonl"), "", true)
 	if res.Err != nil {
 		t.Fatalf("session must succeed: %v", res.Err)
 	}
@@ -469,7 +469,7 @@ func TestWebResearchSidecar(t *testing.T) {
 		AllowedRoles: []string{"plan"},
 		Search:       WebResearchSearch{Backend: "searxng", BackendURL: searxng.URL},
 	}
-	sc, err := startWebResearchSidecar(cfg)
+	sc, err := startWebResearchSidecar(cfg, nil)
 	if err != nil {
 		t.Fatalf("sidecar must start: %v", err)
 	}
@@ -567,7 +567,7 @@ func TestWebResearchSidecar(t *testing.T) {
 	t.Run("fetch-ok-allowlisted", func(t *testing.T) {
 		cfg2 := cfg
 		cfg2.WebResearch.HTTPExceptions = []string{fetchPage.Listener.Addr().String()}
-		sc2, err := startWebResearchSidecar(cfg2)
+		sc2, err := startWebResearchSidecar(cfg2, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -601,7 +601,7 @@ func TestWebResearchSidecar(t *testing.T) {
 		cfg3 := cfg
 		cfg3.WebResearch.TimeoutSeconds = 1
 		cfg3.WebResearch.HTTPExceptions = []string{hang.Listener.Addr().String()}
-		sc3, err := startWebResearchSidecar(cfg3)
+		sc3, err := startWebResearchSidecar(cfg3, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
