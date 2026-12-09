@@ -304,3 +304,55 @@ pi: /usr/local/bin/pi
 ```
 (or `not-found` lines for missing tools — this is a launch smoke, not an
 error). The full `pi-autopilot doctor` remains the authoritative gate.
+
+## 6. Web research provider diagnostics (web doctor)
+
+When `web_research.enabled: true`, the full `pi-autopilot doctor` runs the
+web provider diagnostics (issue #62) AFTER the managed Pi check and appends
+a `web doctor: <status> (backend: <name>)` summary plus one line per
+component (`search`, `fetch`, `registration`):
+
+- **search**: ONE bounded probe search (10s cap, or the configured shorter
+  `timeout_seconds`) against `search.backend_url`. The provider itself
+  verifies connectivity, the credential and the documented JSON contract,
+  so a healthy probe proves all three. Latency is reported per probe.
+- **fetch**: no network for the plain backends — the secure envelope is
+  validated locally (https-only, SSRF gate, body cap, timeout). For the
+  camofox backend the fetch path IS the control endpoint, so the check
+  inherits the search probe outcome (no second probe).
+- **registration**: local verification of the supervisor-generated Pi entry
+  (`webresearch.json` manifest + entry content hash).
+
+`doctor --brief` is untouched: PATH-only, fully offline, no web probes.
+
+### 6.1 Statuses and exit code
+
+| Status | Meaning | Doctor exit |
+| --- | --- | --- |
+| `healthy` | probe + envelope + entry all verified | 0 |
+| `degraded` | reachable but wrong: 401/403 auth, JSON contract/schema mismatch, invalid `backend_url`, unregistered/tampered Pi entry | 0 with `WARNING:` lines |
+| `unavailable` | provider unreachable: dial failure, DNS, timeout, cancellation | non-zero (hard failure, like remote endpoints) |
+
+The distinction is deliberate: **401/403 is an auth failure** (the service
+is up — fix the credential), **not a network or configuration failure**;
+network failures are `unavailable`; invalid local config and
+response-contract mismatches are `degraded`.
+
+**Symptom**: `doctor` exits non-zero with
+`web search: unavailable: searxng unreachable: ... (fix: check network reachability ...)`. The single configured backend being unreachable makes every research stage fail, so the operator fixes the network before any stage burns an attempt.
+
+**Remediation**:
+- `unavailable`: verify the backend service is up and the route/firewall
+  allows the supervisor host to reach `backend_url` (DNS, port, VPN).
+- `degraded` auth (`HTTP 401`/`403` in the detail): refresh the credential —
+  the fix line names the field and the key *source* (`env: VAR` or
+  `literal in YAML`), never the key value. camofox:
+  `web_research.search.api_key` must be the server's `CAMOFOX_ACCESS_KEY`;
+  4get: the "pass" token is required only on captcha-protected instances.
+- `degraded` schema (e.g. `4get status "error"`, `non-JSON content`): the
+  instance answers but violates the documented contract — check the backend
+  version/format settings (SearXNG must have `json` in `formats`).
+- `degraded` registration (`manifest missing`, `stale`, `no longer matches
+  the pinned hash`): re-run `./pi-autopilot setup`.
+- Re-run `./pi-autopilot doctor -config config.yaml` until the `web doctor`
+  summary is `healthy` (or acceptable `WARNING`s for optional backends).

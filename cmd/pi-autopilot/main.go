@@ -53,7 +53,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  run: optional -once to process one issue then exit")
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
-	fmt.Fprintln(os.Stderr, "  doctor: check local binaries and registered Pi models (--brief: PATH-only, no auth/endpoints/model)")
+	fmt.Fprintln(os.Stderr, "  doctor: check local binaries and registered Pi models; with web_research.enabled also probes web provider connectivity/auth/schema and Pi registration (unavailable = failure, degraded = WARNING) (--brief: PATH-only, no auth/endpoints/model, fully offline)")
 	fmt.Fprintln(os.Stderr, "  setup: sync the managed (isolated) Pi installation from config.yaml and validate it")
 	fmt.Fprintln(os.Stderr, "  discover-chat: show Telegram chat IDs after sending /start to your bot")
 	fmt.Fprintln(os.Stderr, "  service <install|uninstall|start|stop|restart|status>: manage the user-level system service (launchd or systemd user); -dry-run renders everything without applying")

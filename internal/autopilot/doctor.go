@@ -43,6 +43,25 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 		return "", err
 	}
 	lines = append(lines, strings.Split(managed, "\n")...)
+	// Web provider diagnostics (issue #62): an OPTIONAL section — rendered
+	// only when web_research.enabled (ManagedDoctor above already reports
+	// "web research: disabled" for the default-off feature). Unavailable
+	// components are a hard doctor failure like remote endpoints (the
+	// single configured backend being unreachable makes every research
+	// stage fail); degraded components print bounded WARNING lines with
+	// actionable remediation. doctor --brief (DoctorBrief) never runs this.
+	webReport, err := WebDoctor(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	if webReport.Enabled {
+		for _, c := range webReport.Checks {
+			if c.Status == WebDoctorUnavailable {
+				return "", fmt.Errorf("web %s: unavailable: %s (fix: %s)", c.Component, c.Detail, c.Remediation)
+			}
+		}
+		lines = append(lines, webDoctorLines(webReport)...)
+	}
 	return strings.Join(lines, "\n"), nil
 }
 

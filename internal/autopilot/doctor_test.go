@@ -37,8 +37,9 @@ func TestDoctorBriefPlatformAndTools(t *testing.T) {
 			t.Fatalf("line %d %q: value %q is neither a path nor not-found", i+1, line, rest)
 		}
 	}
-	// Brief never mentions credentials, auth, or endpoints.
-	for _, banned := range []string{"authenticated", "key", "endpoint", "token", "secret"} {
+	// Brief never mentions credentials, auth, or endpoints — and (issue
+	// #62) never the web provider diagnostics: brief stays fully offline.
+	for _, banned := range []string{"authenticated", "key", "endpoint", "token", "secret", "web"} {
 		if strings.Contains(strings.ToLower(out), banned) {
 			t.Fatalf("brief doctor must not probe/report credentials or endpoints; found %q in:\n%s", banned, out)
 		}
