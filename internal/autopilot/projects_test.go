@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -667,7 +668,9 @@ projects:
 		t.Errorf("Milestone differs: %q vs %q", eff1.Milestone, eff2.Milestone)
 	}
 	for role := range eff1.Models {
-		if eff1.Models[role] != eff2.Models[role] {
+		// ModelProfile carries reference fields (candidates, fallback), so
+		// compare by deep equality rather than ==.
+		if !reflect.DeepEqual(eff1.Models[role], eff2.Models[role]) {
 			t.Errorf("Model %s differs: %+v vs %+v", role, eff1.Models[role], eff2.Models[role])
 		}
 	}

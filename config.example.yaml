@@ -804,3 +804,78 @@ telegram_chat_id: 0
 # lease state (held (gen N) / none / held-by <owner>) in distributed mode;
 # doctor reports store reachability (probe-only) and the issued identity.
 # Full semantics, recovery runbook and rollback: docs/multi-instance.md.
+
+# ======================= HYBRID INFERENCE / CLOUD PROVIDERS (issue #106) =======================
+#
+# Optional opt-in configuration for 24/7 Raspberry Pi operation with a paid
+# remote provider as a local-first fallback. DISABLED BY DEFAULT: with no
+# block here, routing is exactly the local/single-provider setup above.
+#
+# - inference.providers: catalog of named endpoints (local or cloud) with
+#   protocol, region (never defaulted), env-backed credentials (literal
+#   cloud keys are rejected), model catalog (context/output limits,
+#   request deadlines, tariff references), capabilities, health policy
+#   and budget scope.
+# - inference.cloud.enabled: GLOBAL cloud gate (default false).
+# - projects[].cloud: per-project opt-in (requires the global gate) with an
+#   optional provider allowlist and budget scope. One project's opt-in never
+#   affects another.
+# - models.<role>.candidates: ordered local-first routing candidates
+#   referencing the catalog; the first must match the role's declared model.
+#   Cloud candidates are rejected at load while any gate is closed.
+# - credential_type: paid_api (default, pay-as-you-go) or subscription
+#   (rejected unless unattended: true attests the terms permit unattended use).
+#
+# Full schema, security rules and a ready local-first example:
+# docs/hybrid-inference.md
+#
+# inference:
+#   cloud:
+#     enabled: false                  # keep false for local-only operation
+#   providers:
+#     - name: mac-studio
+#       kind: local
+#       protocol: omlx
+#       base_url: http://mac-studio:8000/v1
+#       api_key: "${OMLX_API_KEY}"
+#       capabilities: [chat, thinking]
+#       models:
+#         - id: Qwen3.8-27B-4bit
+#           context_window: 32768
+#           max_output_tokens: 8192
+#       health:
+#         probe_timeout_seconds: 10
+#         max_failures: 3
+#         cooldown_seconds: 60
+#     # Provider-agnostic cloud example (QwenCloud pay-as-you-go):
+#     # - name: qwencloud
+#     #   kind: cloud
+#     #   protocol: openai-compatible
+#     #   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+#     #   region: ap-southeast-1
+#     #   api_key: "${QWEN_API_KEY}"        # env reference required
+#     #   credential_type: paid_api
+#     #   tariff_reference: https://www.alibabacloud.com/pricing
+#     #   capabilities: [chat, tools]
+#     #   models:
+#     #     - id: qwen3-coder
+#     #       context_window: 131072
+#     #       max_output_tokens: 16384
+#     #   budget:
+#     #     max_usd_per_month: 25
+#
+# projects:
+#   - id: autopilot
+#     # ... existing fields ...
+#     # cloud:                          # per-project opt-in (needs global gate)
+#     #   enabled: true
+#     #   providers: [qwencloud]        # optional allowlist
+#     #   max_usd_per_month: 10
+#     # models:
+#     #   plan:
+#     #     # ... role override ...
+#     #     candidates:                 # ordered local-first
+#     #       - provider: mac-studio
+#     #         model: Qwen3.8-27B-4bit
+#     #       - provider: qwencloud
+#     #         model: qwen3-coder

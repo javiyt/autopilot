@@ -273,6 +273,35 @@ of burning the stage's code-fix retry counter:
   errors, and rejected credentials keep their existing retry → block
   behavior.
 
+## Hybrid inference and cloud providers (issue #106, default off)
+
+The controller prefers local inference 24/7 (Raspberry Pi supervisor +
+remote Mac Studio/oMLX). An optional paid remote provider can be configured
+as a **local-first fallback**, but cloud use is double opt-in and disabled
+by default — globally (`inference.cloud.enabled`) and per project
+(`projects[].cloud.enabled`). With both gates closed, behavior is
+byte-identical to the local-only setup above.
+
+- **Provider catalog** (`inference.providers`): named endpoints with kind
+  (local/cloud), protocol, OpenAI/Anthropic-compatible endpoint, region
+  (never defaulted), env-backed credentials (literal cloud keys are
+  rejected), model catalog with context/output limits, request deadlines and
+  tariff references, capabilities, health policy and budget scope.
+- **Paid API vs subscription**: `credential_type: subscription` is rejected
+  unless `unattended: true` attests that the provider terms expressly permit
+  unattended use; `paid_api` (pay-as-you-go) is the default.
+- **Ordered candidates** (`models.<role>.candidates`): per-phase routing
+  preference lists referencing the catalog — first candidate is the primary,
+  later ones are authorized fallbacks. Unknown providers/models and unsafe
+  cloud policies reject the config at load (fail closed).
+- **Per-project isolation**: each project opts in/out independently and can
+  override role routing (including an allowlist of cloud providers) without
+  affecting another project.
+
+Runtime failover, usage capture and circuit breakers build on this contract
+in #107/#108/#111. Full schema, security rules and an illustrative
+local-first config with env secrets: **[docs/hybrid-inference.md](docs/hybrid-inference.md)**.
+
 ## Operations documentation
 
 Step-by-step runbooks for deploying, securing, diagnosing, and smoke-testing
@@ -296,6 +325,9 @@ as the source of truth for behavior:
   blocked stages, architecture-dependent checks.
 - **[Smoke-test checklist](docs/smoke-test-checklist.md)** — end-to-end
   issue → PR → CI → merge validation, manual and auto merge-policy variants.
+- **[Hybrid inference](docs/hybrid-inference.md)** — opt-in cloud provider
+  configuration: provider catalog, double cloud gate, per-project auth and
+  local-first candidate routing (issue #106, default off).
 
 ## Linux Installation
 
