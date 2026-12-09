@@ -265,6 +265,9 @@ func validateProjects(cfg Config) error {
 					return fmt.Errorf("project %q model %q fallback: cannot mix backend with explicit provider or base_url", p.ID, role)
 				}
 			}
+			if err := validateEscalation(profile, fmt.Sprintf("project %q model %q", p.ID, role)); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -285,6 +288,9 @@ func validateProjects(cfg Config) error {
 				if fb.Backend != "" && (fb.Provider != "" || fb.BaseURL != "") {
 					return fmt.Errorf("models.%s fallback: cannot mix backend with explicit provider or base_url", role)
 				}
+			}
+			if err := validateEscalation(profile, "models."+role); err != nil {
+				return err
 			}
 		}
 	}

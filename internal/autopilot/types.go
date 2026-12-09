@@ -44,6 +44,10 @@ type ModelProfile struct {
 	// unreachable) runs exactly one bounded fallback session with this profile.
 	// Absent/nil = no fallback (byte-identical to today, AC-8).
 	Fallback *ModelProfile `yaml:"fallback"`
+	// Escalation is the optional bounded model escalation chain (issue
+	// #113): stronger models promoted after validated quality failures.
+	// Empty/absent = disabled (local-only, inexpensive default).
+	Escalation *ModelEscalation `yaml:"escalation"`
 	// Candidates is the optional ordered routing preference list for this
 	// phase (issue #106). Entries reference the inference.providers catalog
 	// by provider name + catalog model id; candidates[0] must match this
@@ -1066,6 +1070,10 @@ type State struct {
 	// OOMCount is the separate bounded counter for provider OOM/context
 	// failures (issue #6): distinct from Attempts, which counts code-fix retries.
 	OOMCount int `json:"oom_count,omitempty"`
+	// Escalations holds the durable per-role escalation records (issue
+	// #113): attempts, current escalated model, last reason and recorded
+	// incremental spend. Additive omitempty: old state files load nil.
+	Escalations map[string]*EscalationRecord `json:"escalations,omitempty"`
 	// ResearchRequired is true when the investigation reported
 	// STATUS: RESEARCH_REQUIRED (issue #64): the task depends on external
 	// contracts that must be verified through native web research. The
@@ -1170,4 +1178,24 @@ func atomicBytes(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// ModelEscalation configures the bounded escalation chain for a role
+// (issue #113). Presence of a non-empty Chain is the opt-in; everything
+// else disables escalation.
+type ModelEscalation struct {
+	// Chain is the ordered list of stronger model ids to promote to.
+	// Entry N applies to escalation attempt N (clamped to the last entry).
+	// Legacy roles: every entry must be in allowed_models. Roles with a
+	// candidate list: entries must appear among the candidates.
+	Chain []string `yaml:"chain"`
+	// MaxAttempts bounds escalated sessions per issue per role (0 = 2).
+	MaxAttempts int `yaml:"max_attempts"`
+	// MaxIncrementalUSD caps the recorded incremental spend of escalated
+	// sessions (0 = no USD cap; the attempt bound still applies).
+	MaxIncrementalUSD float64 `yaml:"max_incremental_usd"`
+	// MinFailures is the deterministic trigger threshold for repeated
+	// failures/review rounds (0 = 2). Context exhaustion always triggers
+	// after one episode.
+	MinFailures int `yaml:"min_failures"`
 }
