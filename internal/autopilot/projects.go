@@ -29,6 +29,11 @@ type Project struct {
 	// backend's max_concurrent_sessions: a runner is blocked only when ITS OWN
 	// sessions fill this cap. 0 (absent) = unlimited (legacy no-op).
 	MaxInferenceSessions int `yaml:"max_inference_sessions"`
+	// Cloud is the per-project cloud authorization (issue #106).
+	// nil => cloud disabled for this project (the default, including for
+	// newly added projects). A project may only use cloud providers when the
+	// global inference.cloud gate is open AND this block opts in.
+	Cloud *ProjectCloud `yaml:"cloud"`
 	// WebResearch is the per-project web_research override (issue #65).
 	// nil => inherit the global web_research block verbatim. A set override
 	// merges over the global block field-by-field and can NARROW the global
@@ -55,9 +60,18 @@ type InferenceBackend struct {
 	MaxConcurrentSessions int `yaml:"max_concurrent_sessions"`
 }
 
-// Inference holds the named backend registry.
+// Inference holds the named backend registry, the provider catalog and the
+// global cloud gate (issues #18 and #106).
 type Inference struct {
 	Backends []InferenceBackend `yaml:"backends"`
+	// Providers is the inference provider catalog (issue #106): named
+	// endpoints with protocol, env-backed credentials, model catalog, health
+	// policy and budget scope. Model candidates reference providers by name.
+	// Empty = the catalog feature is unused (legacy configs unaffected).
+	Providers []InferenceProvider `yaml:"providers"`
+	// Cloud is the GLOBAL cloud authorization gate (issue #106). Default off:
+	// no cloud routing is valid while it is false, for any project.
+	Cloud CloudGate `yaml:"cloud"`
 }
 
 // Workers holds worker/resource policies. Enforced by the Supervisor
@@ -291,6 +305,13 @@ func validateInferenceAndWorkers(cfg Config) error {
 		return fmt.Errorf("workers.max_parallel must be >= 0")
 	}
 
+	// Hybrid inference / cloud provider configuration (issue #106): provider
+	// catalog, cloud gates and candidate routes. Runs in both legacy and
+	// multi-project mode.
+	if err := validateHybridInference(cfg); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -404,6 +425,14 @@ func (c Config) SelectProject(id string) (Config, error) {
 			return c, fmt.Errorf("project %q: %v", selected.ID, err)
 		}
 		eff.WebResearch = mergedWR
+	}
+
+	// Cloud authorization state (issue #106): the selected project inherits
+	// the global gate only when it also opted in; its allowlist (when set)
+	// narrows which cloud providers this effective config may use.
+	eff.CloudEnabled = c.Inference.Cloud.Enabled && selected.Cloud != nil && selected.Cloud.Enabled
+	if selected.Cloud != nil && len(selected.Cloud.Providers) > 0 {
+		eff.CloudProviders = append([]string(nil), selected.Cloud.Providers...)
 	}
 
 	// Model merge: per-role — project role entry wins wholesale per role;

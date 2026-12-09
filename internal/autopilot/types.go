@@ -44,6 +44,12 @@ type ModelProfile struct {
 	// unreachable) runs exactly one bounded fallback session with this profile.
 	// Absent/nil = no fallback (byte-identical to today, AC-8).
 	Fallback *ModelProfile `yaml:"fallback"`
+	// Candidates is the optional ordered routing preference list for this
+	// phase (issue #106). Entries reference the inference.providers catalog
+	// by provider name + catalog model id; candidates[0] must match this
+	// profile's ID (the primary). Cloud candidates require the global and
+	// (per project) cloud gates. Empty = legacy single-model routing.
+	Candidates []ModelCandidate `yaml:"candidates"`
 }
 
 // WebSearch configures the optional pinned web-search extension (issue #7).
@@ -80,8 +86,17 @@ type Config struct {
 	// legacy single-project mode. Non-empty = multi mode (top-level repo
 	// must be empty, manual_repo/manual_milestone rejected).
 	Projects []Project `yaml:"projects"`
-	// Inference holds named backends referenced by project model profiles.
+	// Inference holds named backends referenced by project model profiles,
+	// the provider catalog and the global cloud gate (issue #106).
 	Inference Inference `yaml:"inference"`
+	// CloudEnabled records whether the effective config may use cloud
+	// providers (issue #106): the global inference.cloud gate AND — in
+	// multi-project mode — the selected project's cloud.enabled. Set by
+	// ReadConfig (legacy) / SelectProject (multi). Not a YAML field.
+	CloudEnabled bool
+	// CloudProviders is the selected project's cloud allowlist (issue #106);
+	// empty = every cloud provider the gates allow. Not a YAML field.
+	CloudProviders []string
 	// Workers holds worker/resource policies. Validated and stored, but NOT
 	// enforced (no scheduling yet).
 	Workers Workers `yaml:"workers"`
@@ -357,6 +372,13 @@ func ReadConfig(path string) (Config, error) {
 		b.rawAPIKey = b.APIKey
 		cfg.Inference.Backends[i] = b
 	}
+	// Provider catalog credentials (issue #106): same raw-capture pattern so
+	// validation can tell ${VAR} references from literal keys on cloud
+	// providers.
+	for i, p := range cfg.Inference.Providers {
+		p.rawAPIKey = p.APIKey
+		cfg.Inference.Providers[i] = p
+	}
 
 	// Expand environment variables before validation
 	cfg = cfg.ExpandEnvironmentVariables()
@@ -589,6 +611,11 @@ func ReadConfig(path string) (Config, error) {
 	if err := validateProjects(cfg); err != nil {
 		return cfg, err
 	}
+	// Legacy-mode cloud authorization state (issue #106): with no project
+	// registry the global gate alone decides. Multi-project configs get this
+	// per selected project in SelectProject.
+	cfg.CloudEnabled = cfg.Inference.Cloud.Enabled
+	cfg.CloudProviders = nil
 	return cfg, nil
 }
 
@@ -729,6 +756,21 @@ func (c Config) ExpandEnvironmentVariables() Config {
 		b.BaseURL = expandEnv(b.BaseURL)
 		b.APIKey = expandEnv(b.APIKey)
 		cfg.Inference.Backends[i] = b
+	}
+
+	// Expand inference provider catalog (issue #106)
+	for i, p := range cfg.Inference.Providers {
+		p.Name = expandEnv(p.Name)
+		p.BaseURL = expandEnv(p.BaseURL)
+		p.Region = expandEnv(p.Region)
+		p.APIKey = expandEnv(p.APIKey)
+		p.TariffReference = expandEnv(p.TariffReference)
+		for j, m := range p.Models {
+			m.ID = expandEnv(m.ID)
+			m.TariffReference = expandEnv(m.TariffReference)
+			p.Models[j] = m
+		}
+		cfg.Inference.Providers[i] = p
 	}
 
 	return cfg
