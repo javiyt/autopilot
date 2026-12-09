@@ -226,13 +226,28 @@ type PiResult struct {
 // disables alerts (pre-#64 behavior).
 func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath, evidencePath string, alerts *researchFailureAlerts, readOnly bool) PiResult {
 	result := PiResult{LogPath: logPath}
-	// Pricing gate (issue #108): a paid cloud request proceeds only with an
-	// explicit tariff entry — unknown model pricing is never treated as free.
-	// Local providers are free/self-hosted and not gated.
-	if err := cloudTariffGate(cfg, provider, model); err != nil {
+	// Paid-request gate (issues #108/#109): known tariff AND healthy ledger
+	// AND budget headroom. A ledger failure blocks new paid work; local-only
+	// inference never reaches this gate.
+	if err := cloudPaidGate(cfg, provider, model); err != nil {
 		result.Err = err
 		result.FailureKind = "execution"
 		return result
+	}
+	// Ledger reservation (issue #109): a conservative pre-request hold for
+	// catalog cloud providers, settled on every exit path below.
+	var cloudLedger *CostLedger
+	var cloudReservation Reservation
+	if prov, ok := providerByName(cfg.Inference.Providers, provider); ok && prov.Kind == "cloud" {
+		if l, err := OpenCostLedger(cfg); err == nil {
+			if r, err := reserveForCloud(l, cfg, provider, model, role); err == nil {
+				cloudLedger, cloudReservation = l, r
+			} else {
+				log.Printf("ledger: reservation failed: %v", err)
+			}
+		} else {
+			log.Printf("ledger: cannot open (%v); paid accounting degraded", err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
 		result.Err = err
@@ -561,6 +576,15 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	// exit path — successful, failed and cancelled. A session that spent
 	// tokens without reporting usage records explicit unknown usage, never
 	// zero-free. Accounting failures never destabilize the stage.
-	RecordAll(cfg, usage.finalize(result.Err != nil, result.Err != nil && result.FullText != ""))
+	usageRecords := usage.finalize(result.Err != nil, result.Err != nil && result.FullText != "")
+	RecordAll(cfg, usageRecords)
+	// Ledger settlement (issue #109): book the session's spend against the
+	// pre-flight reservation on every exit path. Failed sessions with no
+	// reported usage settle their hold as an uncertain (conservative) charge.
+	if cloudLedger != nil {
+		if err := settleSession(cloudLedger, cfg, cloudReservation, usageRecords, result.Err != nil); err != nil {
+			log.Printf("ledger: settlement failed (%v) — the request stays reserved (outstanding) until reconciled", err)
+		}
+	}
 	return result
 }

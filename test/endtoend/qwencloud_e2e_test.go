@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/javimartin/pi-autopilot/internal/autopilot"
 )
@@ -268,6 +269,25 @@ telegram_chat_id: 12345
 	}
 	if rec.EventKey != "msg-e2e-final" {
 		t.Errorf("dedupe key must be the reported message ID, got %q", rec.EventKey)
+	}
+
+	// Cost ledger (issue #109): the session's reservation was settled with
+	// the priced usage (66260 nano USD -> 67 micro USD, ceil) and no
+	// reservation remains outstanding.
+	ledger, err := autopilot.OpenCostLedger(cfg)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	settled, outstanding, _, _, err := ledger.Spend("qwencloud", time.UTC)
+	if err != nil {
+		t.Fatalf("ledger spend: %v", err)
+	}
+	if settled != 67 || outstanding != 0 {
+		t.Errorf("ledger accounting: settled=%d outstanding=%d, want 67/0", settled, outstanding)
+	}
+	out, _ := ledger.Outstanding()
+	if len(out) != 0 {
+		t.Errorf("reservation must be settled, still outstanding: %+v", out)
 	}
 
 	mock.mu.Lock()
