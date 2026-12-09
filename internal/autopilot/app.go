@@ -39,6 +39,11 @@ type App struct {
 	// every runner (shared registry-wide) and is nil for a standalone legacy
 	// App, where every acquisition is an immediate no-op (feature-off).
 	pool *BackendPool
+	// breakers is the shared inference health circuit registry (issue #111):
+	// bounded, jittered, fake-clock-deterministic state machine guarding the
+	// remote pre-flight. The Supervisor shares ONE registry across all runners;
+	// standalone Apps get their own. Nil disables the breaker (legacy no-op).
+	breakers *CircuitBreakers
 	// beginAllowed is the single-project exception to the multi-project /begin
 	// fail-close (issue #23, AC-4): a single-project registry keeps the legacy
 	// in-project /begin semantics (re-target the sole runner's repo, back up
@@ -129,6 +134,9 @@ func NewApp(cfg Config, botToken string) (*App, error) {
 	}
 
 	a := &App{cfg: cfg, checkout: filepath.Join(cfg.StateDir, "worktrees", fmt.Sprintf("issue-%d", s.Issue.Number)), statePath: statePath, state: s, lockFile: lockFile}
+	// Inference health breakers (issue #111): standalone Apps carry their own
+	// registry; the Supervisor replaces this with the shared one.
+	a.breakers = NewCircuitBreakers(nil)
 	// Immutable per-project identity (AC-7): derived from the materialized
 	// effective config, never mutated by the runner afterwards.
 	a.ctx = BuildProjectCtx(cfg)
@@ -1392,6 +1400,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	sessionCfg := a.cfg
 	sessionCfg.IssueNumber = s.Issue.Number
 	res := RunPi(ctx, sessionCfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, alerts, readOnly)
+	a.recordSessionHealth(profile, res.Err, ctx)
 	if res.Err == nil {
 		return res, nil
 	}
@@ -1441,6 +1450,36 @@ func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt stri
 	return fbRes, true
 }
 
+// recordSessionHealth feeds one Pi session outcome into the shared circuit
+// registry (issue #111). Cancellation and context errors are never health
+// signals (AC-3: user cancellation never triggers fallback — and never
+// opens a circuit); connection/transient failures count as host-unavailable;
+// credential/auth failures open the circuit with a sticky reason so they
+// are surfaced, not silently retried into paid requests. Everything else
+// (execution/OOM/memory) is left out: the breaker guards endpoint HEALTH,
+// not session quality.
+func (a *App) recordSessionHealth(profile ModelProfile, sessionErr error, ctx context.Context) {
+	if a.breakers == nil || profile.BaseURL == "" || profile.Provider == "ollama" {
+		return
+	}
+	key := hostPortOf(profile.BaseURL)
+	if sessionErr == nil {
+		a.breakers.RecordSuccess(key)
+		return
+	}
+	if errors.Is(sessionErr, context.Canceled) || ctx.Err() == context.Canceled {
+		return // cancellation is not a health signal
+	}
+	switch ClassifyFailure(sessionErr.Error()) {
+	case "connection/transient":
+		a.breakers.RecordFailure(key, ClassHostUnavailable, sessionErr)
+	default:
+		if strings.Contains(strings.ToLower(sessionErr.Error()), "credential") || strings.Contains(strings.ToLower(sessionErr.Error()), "auth") {
+			a.breakers.RecordFailure(key, ClassAuth, sessionErr)
+		}
+	}
+}
+
 // remotePreflight probes the role's remote endpoint before a Pi session is
 // launched. Only profiles with an explicit non-default base_url (a user-
 // declared remote endpoint) are checked; local providers and provider
@@ -1454,11 +1493,34 @@ func (a *App) remotePreflight(ctx context.Context, role string, profile ModelPro
 	if profile.BaseURL == "" || profile.Provider == "ollama" {
 		return nil, nil
 	}
+	key := hostPortOf(profile.BaseURL)
+	// Circuit breaker (issue #111): an open circuit denies WITHOUT probing —
+	// bounded probe frequency while the Mac Studio is down — and a half-open
+	// circuit admits exactly one recovery probe. Catalog provider health
+	// policy (max_failures / cooldown) drives the per-endpoint bounds.
+	if a.breakers != nil {
+		if prov, ok := providerByName(a.cfg.Inference.Providers, profile.Provider); ok {
+			a.breakers.SetPolicy(key, BreakerPolicy{MaxFailures: prov.Health.MaxFailures, Cooldown: time.Duration(prov.Health.CooldownSeconds) * time.Second})
+		}
+		if allowed, _, reason := a.breakers.Allow(key); !allowed {
+			return fmt.Errorf("%s stage: %s", role, reason), &RemoteCheckResult{ProviderKey: key, Status: StatusUnreachable, Message: reason}
+		}
+	}
 	var cfg Config
 	cfg.Models = map[string]ModelProfile{"preflight": profile}
 	for _, res := range CheckRemoteEndpoints(ctx, nil, cfg) {
 		if res.Status == StatusUnreachable || res.Status == StatusAuthFailed {
+			if a.breakers != nil {
+				class := ClassHostUnavailable
+				if res.Status == StatusAuthFailed {
+					class = ClassAuth
+				}
+				a.breakers.RecordFailure(key, class, nil)
+			}
 			return fmt.Errorf("%s stage: remote endpoint %s: %s — not falling back to a local provider; fix the endpoint or its credential", role, hostPortOf(profile.BaseURL), res.Message), &res
+		}
+		if a.breakers != nil {
+			a.breakers.RecordSuccess(key)
 		}
 	}
 	return nil, nil

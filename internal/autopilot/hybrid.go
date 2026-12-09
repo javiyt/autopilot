@@ -119,6 +119,12 @@ type ProviderHealth struct {
 	ProbeTimeoutSeconds int `yaml:"probe_timeout_seconds"`
 	MaxFailures         int `yaml:"max_failures"`
 	CooldownSeconds     int `yaml:"cooldown_seconds"`
+	// SaturationFailoverSeconds is the EXPLICIT policy for prolonged backend
+	// saturation (issue #111): 0 (default) NEVER fails over to cloud for a
+	// busy/saturated local backend — transient load keeps the work local.
+	// A positive value allows cloud failover only once the backend has been
+	// continuously saturated for at least that long.
+	SaturationFailoverSeconds int `yaml:"saturation_failover_seconds"`
 }
 
 // ProviderBudget scopes a provider's spend ceiling (informational until #108).
@@ -316,7 +322,7 @@ func validateProviderCatalog(providers []InferenceProvider) (map[string]Inferenc
 				return nil, fmt.Errorf("provider %q: unknown capability %q (use chat, thinking, tools or vision)", p.Name, cap)
 			}
 		}
-		if p.Health.ProbeTimeoutSeconds < 0 || p.Health.MaxFailures < 0 || p.Health.CooldownSeconds < 0 {
+		if p.Health.ProbeTimeoutSeconds < 0 || p.Health.MaxFailures < 0 || p.Health.CooldownSeconds < 0 || p.Health.SaturationFailoverSeconds < 0 {
 			return nil, fmt.Errorf("provider %q: health limits must not be negative", p.Name)
 		}
 		if p.Budget.MaxUSDPerMonth < 0 {

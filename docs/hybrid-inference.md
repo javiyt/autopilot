@@ -493,3 +493,64 @@ tools with the same API key, provider-side billing anomalies (retries
 billed server-side) and taxes are out of scope. Use a **dedicated API
 key/account** for autopilot and provider-side spend controls where
 available — documented as the required operational practice.
+
+## Inference health circuit breakers (issue #111)
+
+The supervisor KNOWS when the Mac Studio (or any remote inference
+endpoint) is genuinely unavailable and recovers automatically when it
+returns — extending the #6 remote pre-flight and sharing health state
+across every project worker of the process (#20 pool).
+
+### State machine
+
+`closed → open` after `health.max_failures` consecutive trip-class
+failures; `open → half-open` once the (jittered) `health.cooldown_seconds`
+elapses; the half-open state admits **exactly one** in-flight recovery
+probe (no thundering herd when the Mac boots); probe success closes,
+failure re-opens with a fresh cooldown.
+
+- **Bounded and cheap**: the probe is the existing zero-token
+  `GET /models` pre-flight — never a paid generation. Open circuits deny
+  WITHOUT probing, so probe frequency is bounded by the cooldown.
+- **Deterministic jitter**: the cooldown carries a ±10% adjustment derived
+  from the endpoint key hash — no `rand` source, fully reproducible under
+  fake-clock tests.
+- **Classification** (`ClassifyProbeFailure`): unavailable host, model
+  loading, saturation, auth, invalid config, rate limit, cancellation and
+  deadline are distinct. TRANSIENT classes (model loading, saturation,
+  rate limit) and cancellations NEVER trip the breaker — a temporarily
+  busy backend stays the preferred local route by default, and a user
+  cancellation is never a health signal (AC-3).
+- **Auth/invalid config open IMMEDIATELY** with a sticky, credential-free
+  reason: surfaced to the operator, never silently turned into paid
+  requests (AC-2).
+- **Session outcomes feed the same registry**: connection/transient
+  failures count as host-unavailable; credential/auth failures count as
+  auth; success closes. Shared registry: one per Supervisor, every runner
+  probes through it.
+
+### Prolonged saturation policy (explicit opt-in)
+
+```yaml
+inference:
+  providers:
+    - name: mac-studio
+      kind: local
+      health:
+        max_failures: 3
+        cooldown_seconds: 60
+        saturation_failover_seconds: 0   # default: NEVER cloud on busy
+```
+
+`0` (default) keeps saturated backends local regardless of duration. A
+positive value is the ONLY way cloud may take over for saturation, and
+only once saturation has persisted that long (`SaturationFailoverDecides`).
+
+### Tests
+
+Fake-clock-driven, fully offline: shutdown trips after the threshold;
+startup recovers via a single half-open probe; failed probes re-open with
+a fresh cooldown; temporary model loading/saturation/rate-limit never
+trip; cancellation never trips; auth opens immediately with a surfaced
+reason; jitter is bounded (±10%) and deterministic; concurrent workers
+share one registry.
