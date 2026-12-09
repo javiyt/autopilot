@@ -756,3 +756,43 @@ health/usage/budget payloads; unauthorized denial with no state change;
 `/cloud off` refusing paid admission while local stays up; alert dedup
 per period; daily-summary schedule, timezone and restart dedup; config
 validation (HH:MM + IANA zone).
+
+## Hybrid doctor and Raspberry deployment (issue #115)
+
+The full `doctor` grew a FREE hybrid-inference section (`hybridDoctor`):
+cloud gate state (local-only default visible), tariff validation, cost
+ledger usability + current position (outstanding reservations, settled
+total under the lock), per-provider cap positions (uncapped cloud
+providers are flagged — their admissions would be refused), routing
+candidate summary, health/failback policy, the concurrency ceiling
+(issue #20) and an explicit guarantee line: doctor issues ZERO-TOKEN
+capability checks only and NEVER paid generation requests. A ledger
+permission problem degrades to an actionable WARNING (admission fails
+closed on its own); legacy single-backend installations keep the old
+output with no cloud mentions at all. Secrets are never printed: key
+SOURCES, identities and cap numbers only.
+
+Operation on Raspberry Pi OS ARM64 (native systemd or rootless Podman),
+credential setup (env files, rotation), persistent state mounts and
+backup, network/TLS/privacy, diagnosis commands, the one-week USD 5
+pilot checklist (with cost per successful merge from `/usage`) and the
+immediate `/cloud off` kill-switch are documented in
+`docs/raspberry-runbook.md`. The commented Raspberry pilot profile in
+`config.example.yaml` shows: local oMLX preferred, QwenCloud fallback
+present but gate-closed until authorized, conservative caps, cheaper
+implement model with bounded stronger-model escalation, health/failback
+policy and the opt-in daily Telegram digest.
+
+### Verified endpoint facts
+
+Endpoint and streaming facts re-verified 2026-12 against the official
+Alibaba Cloud Model Studio documentation: OpenAI-compatible
+`dashscope-intl.aliyuncs.com/compatible-mode/v1` (international),
+workspace-scoped `{WorkspaceId}.{region}.maas.aliyuncs.com/compatible-mode/v1`
+and `stream_options.include_usage` for token accounting.
+
+### Tests
+
+Offline: local-only default rendering; uncapped-provider flagging; ledger
+warning degradation; concurrency/candidate/health summaries; legacy
+no-cloud output; secret-free payloads.

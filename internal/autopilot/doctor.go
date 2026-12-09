@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,6 +39,9 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	lines = append(lines, "GitHub: authenticated")
 	_ = out
 	lines = append(lines, coordinationDoctor(cfg)...)
+	// Free hybrid-inference diagnostics (issue #115): no paid requests, no
+	// secrets — the cloud capability probes stay zero-token catalog checks.
+	lines = append(lines, hybridDoctor(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err
@@ -256,4 +260,111 @@ func ManagedDoctor(parent context.Context, cfg Config) (string, error) {
 		return "", fmt.Errorf("cloud provider %s (%s): %s", res.Provider, roles, res.Err.Error())
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// hybridDoctor renders the FREE hybrid-inference diagnostics (issue #115):
+// ledger usability and current position, budget caps, cloud gate state,
+// tariff validity, failback/candidate policy, health policy and the
+// concurrency ceiling. It NEVER makes paid generation requests — the cloud
+// capability probes in ManagedDoctor are zero-token catalog checks only —
+// and it never prints secrets: key *sources* only, cap numbers, identities.
+func hybridDoctor(cfg Config) []string {
+	if len(cfg.Inference.Providers) == 0 {
+		return []string{"inference: legacy single-backend mode (no hybrid catalog)"}
+	}
+	lines := []string{"inference: hybrid catalog (" + strconv.Itoa(len(cfg.Inference.Providers)) + " providers)"}
+	cloud := cfg.Inference.Cloud
+	if !cloud.Enabled {
+		lines = append(lines, "cloud gate: disabled (local-only by default; paid requests stay refused)")
+	} else {
+		lines = append(lines, fmt.Sprintf("cloud gate: enabled (monthly cap %.2f USD, daily cap %.2f USD)",
+			cloud.Budget.MonthlyUSD, cloud.Budget.DailyUSD))
+	}
+	// Tariffs: validate the configured pricing table (free, offline).
+	provByName := map[string]InferenceProvider{}
+	for _, prov := range cfg.Inference.Providers {
+		provByName[prov.Name] = prov
+	}
+	if err := validateTariffs(cfg, provByName); err != nil {
+		lines = append(lines, "WARNING: tariffs: "+err.Error())
+	} else {
+		lines = append(lines, fmt.Sprintf("tariffs: %d provider(s) priced (versioned)", len(cfg.Inference.Tariffs)))
+	}
+	// Ledger: free open + read-only position check under the lock; a
+	// permission problem is a WARNING here (admission fails closed anyway)
+	// but a hard signal for the operator on a fresh Pi deployment.
+	if cfg.StateDir != "" {
+		l, err := OpenCostLedger(cfg)
+		if err != nil {
+			lines = append(lines, "WARNING: cost ledger: "+err.Error()+" (paid requests blocked; local inference unaffected)")
+		} else {
+			loc, _ := cfg.Inference.Ledger.ledgerLocation()
+			snap := l.TotalsSnapshot("", loc)
+			if snap.Err != nil {
+				lines = append(lines, "WARNING: cost ledger unreadable: "+errText(snap.Err)+" (paid requests blocked)")
+			} else {
+				lines = append(lines, fmt.Sprintf("cost ledger: usable (timezone %q), %d outstanding reservation(s) [settled total %s]",
+					ledgerTZLabel(cfg), snap.Reservations, FormatUSD(totalMicro(snap)*1000)))
+			}
+		}
+	}
+	// Per-provider positions: cap + committed (numbers only, no secrets).
+	for _, p := range cfg.Inference.Providers {
+		kind := p.Kind
+		extra := ""
+		if p.Kind == "cloud" {
+			if p.Budget.MaxUSDPerMonth > 0 {
+				extra = fmt.Sprintf(", cap %.2f USD/month", p.Budget.MaxUSDPerMonth)
+			} else {
+				extra = ", NO cap (cloud admissions would be refused by the budget gate)"
+			}
+		}
+		lines = append(lines, fmt.Sprintf("provider %s: %s%s", p.Name, kind, extra))
+	}
+	// Failback / candidate policy summary (free, static).
+	candidates := 0
+	for _, m := range cfg.Models {
+		if len(m.Candidates) > 0 {
+			candidates++
+		}
+	}
+	lines = append(lines, fmt.Sprintf("routing: %d role(s) with ordered candidates (local-first failback)", candidates))
+	// Health policy: circuit breakers are configured per provider.
+	policy := 0
+	for _, p := range cfg.Inference.Providers {
+		if p.Health.MaxFailures > 0 || p.Health.SaturationFailoverSeconds > 0 {
+			policy++
+		}
+	}
+	lines = append(lines, fmt.Sprintf("health: %d provider(s) with explicit circuit/failback policy", policy))
+	// Concurrency policy (issue #20): the ceiling that composes with the
+	// per-backend session caps.
+	w := cfg.Workers
+	if w.MaxInference > 0 || w.MaxParallel > 0 || w.MaxLocalJobs > 0 {
+		lines = append(lines, fmt.Sprintf("concurrency: max_parallel=%d max_inference=%d max_local_jobs=%d (0=unlimited)",
+			w.MaxParallel, w.MaxInference, w.MaxLocalJobs))
+	} else {
+		lines = append(lines, "concurrency: unlimited (defaults)")
+	}
+	lines = append(lines, "cloud probes: zero-token capability checks only; doctor NEVER issues paid generation requests")
+	return lines
+}
+
+func errText(err error) string { return err.Error() }
+
+func totalMicro(snap LedgerTotalsSnapshot) int64 {
+	total := int64(0)
+	for _, m := range snap.PeriodTotals {
+		for _, v := range m {
+			total += v
+		}
+	}
+	return total
+}
+
+func ledgerTZLabel(cfg Config) string {
+	if cfg.Inference.Ledger.Timezone == "" {
+		return "UTC (default)"
+	}
+	return cfg.Inference.Ledger.Timezone
 }
