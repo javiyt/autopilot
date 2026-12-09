@@ -1305,6 +1305,38 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		}()
 	}
 	profile := a.modelFor(s, role)
+	// Candidate routing (issue #112): when the role carries an ordered
+	// catalog candidate list, pick the route deterministically — consent,
+	// availability (circuit breakers), tariffs, committed budget and model
+	// capacity evaluated per session attempt; the decision (reason,
+	// endpoint identity, model) is recorded per attempt. Local-first order is
+	// the operator's configured order; a recovered local backend wins the
+	// NEXT session automatically. Without candidates, #21 behavior is
+	// unchanged.
+	if len(profile.Candidates) > 0 {
+		decision := RouteStage(a.cfg, role, RouteOptions{
+			Breakers:       a.breakers,
+			CommittedMicro: ledgerCommittedMicros(a.cfg),
+		})
+		recordRoutingDecision(a.cfg.StateDir, decision)
+		if !decision.HasSelection() {
+			// No permitted route: self-healing blockers (open circuits, budget
+			// exhaustion) pause in the RECOVERABLE waiting state — the
+			// remote-outage classification waits with bounded backoff and
+			// never burns the retry counter. Operator-action blockers
+			// (unauthorized, missing tariff) fail visibly instead.
+			msg := fmt.Sprintf("no permitted inference candidate for role %q: %s", role, decision.Reason)
+			if decision.AllRejectionsTransient() {
+				return PiResult{Err: errors.New(msg)}, &stageError{err: errors.New(msg),
+					preflight: &RemoteCheckResult{ProviderKey: "candidates", Status: StatusUnreachable, Message: decision.Reason}}
+			}
+			return PiResult{Err: errors.New(msg)}, errors.New(msg)
+		}
+		// PIN the session to the selected provider/model: a fresh session
+		// resumes from the validated checkpoint/handoff; no irreversible
+		// action is ever replayed by the router.
+		profile = candidateProfile(profile, *decision.Selected)
+	}
 	// Session jsonl path is computed up front so both the pre-flight-unreachable
 	// fallback and the post-run fallback write into the same per-issue file.
 	session := time.Now().UTC().Format("20060102T150405.000000000")
