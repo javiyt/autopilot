@@ -29,6 +29,22 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: go build ./...
+  macos:
+    # Supported darwin/arm64 target (issue #67, AC-1): the full unit suite,
+    # vet and build on a macOS runner. The research E2E fixtures stay
+    # hermetic (loopback stubs only), so they run here too; the standard
+    # gates must never reach the external network on either platform.
+    name: macOS (darwin/arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build ./...
+      - run: go test -race ./test/endtoend/ -count=1
   integration:
     # End-to-end fixtures (issue #25, AC-2): deterministic in-process
     # multi-project pipelines against stub pi/gh binaries and loopback remote

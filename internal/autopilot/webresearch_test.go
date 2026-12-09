@@ -235,6 +235,14 @@ func TestWebResearchRolePolicy(t *testing.T) {
 		{"reject-timeout-low", valid("plan") + "  timeout_seconds: 4\n", true, ""},
 		{"reject-timeout-high", valid("plan") + "  timeout_seconds: 601\n", true, ""},
 		{"reject-bad-http-exception", valid("plan") + "  http_exceptions: [\"http://evil.example/x\"]\n", true, ""},
+		// Issue #67: host:port entries load (the allowlist matches the URL's
+		// Host, which carries the port) — but only a numeric 1..65535 port;
+		// scheme/path/userinfo fragments stay rejected.
+		{"valid-http-exception-host-port", valid("plan") + "  http_exceptions: [\"127.0.0.1:8080\"]\n", false, ""},
+		{"reject-http-exception-bad-port", valid("plan") + "  http_exceptions: [\"host:abc\"]\n", true, ""},
+		{"reject-http-exception-empty-port", valid("plan") + "  http_exceptions: [\"host:\"]\n", true, ""},
+		{"reject-http-exception-port-range", valid("plan") + "  http_exceptions: [\"host:0\"]\n", true, ""},
+		{"reject-http-exception-userinfo", valid("plan") + "  http_exceptions: [\"user@host\"]\n", true, ""},
 		// Issue #54: explicit fallback policy is a validated enum — only the
 		// two transient classes load; terminal classes are refused by name
 		// and unknown values reject the whole config.

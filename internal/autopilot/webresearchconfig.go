@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -456,8 +457,20 @@ func validateWebResearch(cfg WebResearch) error {
 		return fmt.Errorf("web_research.timeout_seconds: must be between 0 (default) and %d", webResearchTimeoutMax)
 	}
 	for _, exc := range cfg.HTTPExceptions {
-		if strings.TrimSpace(exc) == "" || strings.ContainsAny(exc, "/:?#@") {
+		exc = strings.TrimSpace(exc)
+		// A bare host or host:port only: no scheme, path, query, userinfo
+		// or fragment. The optional port must be numeric 1..65535 (issue
+		// #67: the allowlist matches the URL's Host, which carries the
+		// port -- a host:port entry is the only way to exception a
+		// non-default-port endpoint).
+		if exc == "" || strings.ContainsAny(exc, "/?#@") {
 			return fmt.Errorf("web_research.http_exceptions: %q must be a bare host or host:port without scheme or path", exc)
+		}
+		if host, port, hasPort := strings.Cut(exc, ":"); hasPort {
+			pn, err := strconv.Atoi(port)
+			if host == "" || err != nil || pn < 1 || pn > 65535 {
+				return fmt.Errorf("web_research.http_exceptions: %q must be a bare host or host:port without scheme or path", exc)
+			}
 		}
 	}
 	// Reliability bounds (issue #60): rejected at load like every other
