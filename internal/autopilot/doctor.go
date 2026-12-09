@@ -238,5 +238,22 @@ func ManagedDoctor(parent context.Context, cfg Config) (string, error) {
 			return "", fmt.Errorf("%s endpoint: %s", roles, res.Message)
 		}
 	}
+	// Cloud provider checks (issue #107): catalog cloud providers referenced
+	// by authorized routes are probed with typed, actionable errors. Every
+	// class but a model-catalog miss is a hard doctor failure (fail closed,
+	// same severity as unreachable remote endpoints); a routed model missing
+	// from an otherwise healthy catalog degrades to a WARNING.
+	for _, res := range CheckCloudProviders(ctx, nil, cfg) {
+		roles := strings.Join(res.Roles, "/")
+		if res.Err == nil {
+			lines = append(lines, "cloud provider "+res.Provider+" endpoint: reachable ("+roles+")")
+			continue
+		}
+		if res.Err.Kind == CloudErrModel {
+			lines = append(lines, "WARNING: cloud provider "+res.Provider+" ("+roles+"): "+res.Err.Error())
+			continue
+		}
+		return "", fmt.Errorf("cloud provider %s (%s): %s", res.Provider, roles, res.Err.Error())
+	}
 	return strings.Join(lines, "\n"), nil
 }
