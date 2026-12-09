@@ -74,23 +74,23 @@ type mainHealthWatch struct {
 // diagnosis failed or the bounded repair budget is exhausted: ordinary work
 // stays paused and the operator is alerted.
 type mainHealthIncident struct {
-	Key      string `json:"key"`
-	Repo     string `json:"repo"`
-	SHA      string `json:"sha"`
-	PR       int    `json:"pr,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Workflow string `json:"workflow,omitempty"`
-	RunID    int64  `json:"runId,omitempty"`
-	RunURL   string `json:"runUrl,omitempty"`
-	Cause    string `json:"cause,omitempty"`
+	Key      string    `json:"key"`
+	Repo     string    `json:"repo"`
+	SHA      string    `json:"sha"`
+	PR       int       `json:"pr,omitempty"`
+	Branch   string    `json:"branch,omitempty"`
+	Workflow string    `json:"workflow,omitempty"`
+	RunID    int64     `json:"runId,omitempty"`
+	RunURL   string    `json:"runUrl,omitempty"`
+	Cause    string    `json:"cause,omitempty"`
 	OpenedAt time.Time `json:"openedAt"`
-	Phase    string `json:"phase"`
+	Phase    string    `json:"phase"`
 	// RepairAttempts counts consumed repair attempts (each failed attempt
 	// opens the next bounded attempt with a fresh marker); RerunsUsed counts
 	// deterministic transient reruns.
-	RepairAttempts int   `json:"repairAttempts"`
-	RerunsUsed     int   `json:"rerunsUsed"`
-	RepairIssue    int   `json:"repairIssue,omitempty"`
+	RepairAttempts int    `json:"repairAttempts"`
+	RerunsUsed     int    `json:"rerunsUsed"`
+	RepairIssue    int    `json:"repairIssue,omitempty"`
 	Diagnosis      string `json:"diagnosis,omitempty"`
 	BlockedReason  string `json:"blockedReason,omitempty"`
 	// Suspended records the ordinary issue that was safely suspended when the
@@ -115,9 +115,9 @@ type mainHealthHistoryEntry struct {
 }
 
 type mainHealthFile struct {
-	Watches  []mainHealthWatch         `json:"watches"`
-	Incident *mainHealthIncident       `json:"incident,omitempty"`
-	History  []mainHealthHistoryEntry  `json:"history,omitempty"`
+	Watches  []mainHealthWatch        `json:"watches"`
+	Incident *mainHealthIncident      `json:"incident,omitempty"`
+	History  []mainHealthHistoryEntry `json:"history,omitempty"`
 }
 
 // mainHealthNow is the fake-clock seam (issue #75 AC: tests use a fake
@@ -133,7 +133,9 @@ func (a *App) mainHealthEnabled() bool { return a.cfg.MainHealth.Enabled }
 
 func (a *App) mainHealthPath() string { return filepath.Join(a.cfg.StateDir, mainHealthStateFile) }
 
-func (a *App) mainHealthSuspendedPath() string { return filepath.Join(a.cfg.StateDir, mainHealthSuspendedFile) }
+func (a *App) mainHealthSuspendedPath() string {
+	return filepath.Join(a.cfg.StateDir, mainHealthSuspendedFile)
+}
 
 // loadMainHealth reads the durable watchdog state. A missing file is the
 // empty state (feature just enabled); a corrupt file fails loudly rather than
@@ -547,7 +549,7 @@ func (a *App) openMainHealthIncident(w mainHealthWatch) {
 	}
 	s := a.snapshot()
 	inc := &mainHealthIncident{
-		Key: fmt.Sprintf("%s@%s:%s", w.Repo, w.SHA, w.Workflow),
+		Key:  fmt.Sprintf("%s@%s:%s", w.Repo, w.SHA, w.Workflow),
 		Repo: w.Repo, SHA: w.SHA, PR: w.PR, Branch: w.Branch,
 		Workflow: w.Workflow, RunID: w.RunID, RunURL: w.RunURL,
 		Cause: w.Cause, OpenedAt: a.mainHealthNow().UTC(), Phase: "diagnosing",
@@ -1338,6 +1340,7 @@ func (a *App) mainHealthOperatorResume() error {
 	a.notify("Main-health incident resolved by explicit operator intervention (recorded as operator_override in the incident history). Suspended work was resumed if applicable.")
 	return nil
 }
+
 // prioritizeMainHealthRepairs floats supervisor-generated main-health repair
 // issues (marker in the body) to the front of the planned queue, BEFORE the
 // ordinary agent-ready issues: prioritization does not rely solely on GitHub

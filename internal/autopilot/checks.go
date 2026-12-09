@@ -83,7 +83,7 @@ func shouldBlockArch(want string) bool {
 // still run (and still fail visibly) when go itself is absent.
 var (
 	raceDetectorAvailableOnce sync.Once
-	raceDetectorAvailableVal   bool
+	raceDetectorAvailableVal  bool
 )
 
 // raceDetectorAvailable returns the cached host probe described above.

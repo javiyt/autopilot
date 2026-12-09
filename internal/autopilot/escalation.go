@@ -161,6 +161,23 @@ func EscalationExhausted(rec EscalationRecord, cfgMax int) bool {
 	return rec.Attempts >= cfgMax && !rec.ExhaustedNotified
 }
 
+// validateReports checks the reporting configuration (issue #114): the
+// daily summary must have a parseable time and a valid IANA zone when
+// enabled (DST handled by the zone database).
+func validateReports(cfg Config) error {
+	ds := cfg.Reports.DailySummary
+	if !ds.Enabled {
+		return nil
+	}
+	if _, err := time.Parse("15:04", ds.Time); err != nil {
+		return fmt.Errorf("reports.daily_summary.time %q is not HH:MM", ds.Time)
+	}
+	if _, err := time.LoadLocation(ds.Timezone); err != nil {
+		return fmt.Errorf("reports.daily_summary.timezone %q is not a valid IANA zone", ds.Timezone)
+	}
+	return nil
+}
+
 // validateEscalation checks the escalation configuration of one profile:
 // bounds and (for legacy roles) the allowed_models gate — escalation never
 // promotes to a model the operator did not allow.

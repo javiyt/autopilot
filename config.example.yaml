@@ -832,6 +832,11 @@ telegram_chat_id: 0
 # inference:
 #   cloud:
 #     enabled: false                  # keep false for local-only operation
+# # reports:                          # opt-in reporting (issue #114)
+# #   daily_summary:
+# #     enabled: false                # disabled = local-only stays silent
+# #     time: "08:00"                 # 24h local time in the timezone below
+# #     timezone: Europe/Madrid       # IANA zone (DST handled by tzdata)
 #   providers:
 #     - name: mac-studio
 #       kind: local

@@ -319,3 +319,22 @@ func SaturationFailoverDecides(saturatedSince time.Time, policySeconds int, now 
 	}
 	return now.Sub(saturatedSince) >= time.Duration(policySeconds)*time.Second
 }
+
+// BreakerDetail is the report view of one circuit (issue #114).
+type BreakerDetail struct {
+	Key         string
+	State       BreakerState
+	LastClass   ProbeFailureClass
+	Consecutive int
+}
+
+// SnapshotDetail reports every tracked circuit with its health evidence.
+func (b *CircuitBreakers) SnapshotDetail() []BreakerDetail {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]BreakerDetail, 0, len(b.circuits))
+	for k, c := range b.circuits {
+		out = append(out, BreakerDetail{Key: k, State: c.state, LastClass: c.lastClass, Consecutive: c.consecutive})
+	}
+	return out
+}

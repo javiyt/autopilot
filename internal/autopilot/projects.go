@@ -295,6 +295,9 @@ func validateProjects(cfg Config) error {
 		}
 	}
 
+	if err := validateReports(cfg); err != nil {
+		return err
+	}
 	return validateInferenceAndWorkers(cfg)
 }
 

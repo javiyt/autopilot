@@ -362,8 +362,8 @@ func TestTelegramPollExcludesSecondInstance(t *testing.T) {
 	cancel()
 	<-doneA // join both pollers BEFORE the test ends: the holder's tight
 	<-doneB // pollLeaseOK -> PollLease loop writes the store dir, and an
-	        // unjoined write racing t.TempDir cleanup fails the run with
-	        // "directory not empty".
+	// unjoined write racing t.TempDir cleanup fails the run with
+	// "directory not empty".
 	calls := getUpdatesCalls.Load()
 	if calls == 0 {
 		t.Fatal("the lease holder must poll getUpdates")
