@@ -112,6 +112,16 @@ type WebResearch struct {
 	AllowedRoles []string `yaml:"allowed_roles"`
 	// Search is the provider configuration.
 	Search WebResearchSearch `yaml:"search"`
+	// Adapters are the explicit, operator-declared trusted JSON API
+	// adapters (issue #66): declarative request/response mappings against
+	// fixed endpoints (e.g. an internal scraping service). Empty/absent
+	// (default) keeps pre-#66 behavior byte-identical. Adapters are GLOBAL
+	// config: per-project overrides (#65) inherit them unchanged and can
+	// never declare, remove or alter them. Validated fail-closed at load
+	// (validateWebResearchAdapters); search-capable adapters join the
+	// provider chain after the primary backend, fetch-capable adapters are
+	// consulted before the secure fetcher.
+	Adapters []WebResearchAdapter `yaml:"adapters"`
 	// MaxResults caps search results per request (0 -> default 8; 1..50).
 	MaxResults int `yaml:"max_results"`
 	// FetchMaxBytes caps fetched page bodies (0 -> default 1 MiB; 1 KiB..10 MiB).
@@ -499,6 +509,11 @@ func validateWebResearch(cfg WebResearch) error {
 		(cc.MaxBytes > 0 && cc.MaxBytes < webResearchCacheBytesMin) ||
 		cc.MaxBytes > webResearchCacheBytesLimit {
 		return fmt.Errorf("web_research.cache.max_bytes: must be between 0 (disabled/default) and %d", webResearchCacheBytesLimit)
+	}
+	// JSON API adapters (issue #66): validated fail-closed at load — a bad
+	// adapter rejects the whole config, never a silently skipped provider.
+	if err := validateWebResearchAdapters(cfg); err != nil {
+		return err
 	}
 	// Explicit fallback policy (issue #54): validated enum. Only transient,
 	// provider-specific classes may trigger the next provider; terminal

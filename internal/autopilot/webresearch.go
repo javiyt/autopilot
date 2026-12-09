@@ -93,6 +93,11 @@ type FetchedDocument struct {
 	Truncated     bool   `json:"truncated,omitempty"`
 	ExtractedText string `json:"extracted_text,omitempty"` // issue #52: readable text for text/html only
 	MIMEType      string `json:"mime_type,omitempty"`      // issue #52: normalized media type
+
+	// Title is the optional document title mapped by a JSON API adapter's
+	// fetch mapping (issue #66, title_path). Empty for every other
+	// producer — additive omitempty keeps the pre-#66 wire contract.
+	Title string `json:"title,omitempty"`
 }
 
 // ResearchFailure is one bounded, classified failure entry.

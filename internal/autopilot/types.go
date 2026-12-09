@@ -247,6 +247,12 @@ func ReadConfig(path string) (Config, error) {
 	// Credential for the native web research backend (issue #49): same
 	// ${VAR} raw-capture pattern as web_search.api_key.
 	cfg.WebResearch.Search.rawAPIKey = cfg.WebResearch.Search.APIKey
+	// Credentials for the JSON API adapters (issue #66): same ${VAR}
+	// raw-capture pattern as the research backend key (source reported,
+	// value never logged).
+	for i := range cfg.WebResearch.Adapters {
+		cfg.WebResearch.Adapters[i].rawAPIKey = cfg.WebResearch.Adapters[i].APIKey
+	}
 	// Capture raw api_key for project model profiles and inference backends
 	for i, p := range cfg.Projects {
 		for role, profile := range p.Models {
@@ -537,6 +543,10 @@ func (c Config) ExpandEnvironmentVariables() Config {
 	wb.Search.Backend = expandEnv(wb.Search.Backend)
 	wb.Search.BackendURL = expandEnv(wb.Search.BackendURL)
 	wb.Search.APIKey = expandEnv(wb.Search.APIKey)
+	for i := range wb.Adapters {
+		wb.Adapters[i].BaseURL = expandEnv(wb.Adapters[i].BaseURL)
+		wb.Adapters[i].APIKey = expandEnv(wb.Adapters[i].APIKey)
+	}
 	for i := range wb.HTTPExceptions {
 		wb.HTTPExceptions[i] = expandEnv(wb.HTTPExceptions[i])
 	}
