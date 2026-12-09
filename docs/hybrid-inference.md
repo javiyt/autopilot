@@ -432,3 +432,64 @@ inference:
 The ledger stores accounting metadata only — never prompts, code,
 authorization headers or secrets (the usage capture upstream already
 excludes them).
+
+## Hard budget caps at the request boundary (issue #110)
+
+Runaway paid inference is prevented by admitting every billable cloud
+request through one **atomic** ledger transaction (`CostLedger.Admit`):
+the caps are evaluated against settled totals + outstanding reservations
+(conservative) and the reservation is placed in the SAME locked step —
+parallel requests can never over-reserve the same budget, and a denied
+request is **never transmitted**.
+
+```yaml
+inference:
+  cloud:
+    enabled: true          # stays disabled until the budget below exists
+    budget:
+      monthly_usd: 16.25   # REQUIRED (> 0) when cloud is enabled
+      daily_usd: 0.55      # optional hard daily cap (all providers)
+      per_project_usd: 5   # optional per-project monthly cap
+      per_issue_usd: 1     # optional per-issue monthly cap
+      per_request_usd: 0.25 # optional single-request worst-case cap
+```
+
+Load-time contract: `inference.cloud.enabled` is rejected unless an
+explicit finite `budget.monthly_usd` (> 0) AND non-empty `inference.tariffs`
+are configured. All caps must be >= 0. Per-provider
+`budget.max_usd_per_month` (#106) composes with the global caps — the
+strictest applicable cap wins. USD caps apply to USD amounts; other
+currencies are aggregated but not capped (no conversion is invented).
+
+### Reservation semantics
+
+- Pre-request reservation uses a **conservative upper bound**: full context
+  at input price (worst-case cache miss — no cached-read discount), max
+  output tokens at output price, and max reasoning tokens when reasoning
+  is billed independently. Output tokens are capped via `models.json`.
+- Settlement happens on every session exit path from reliable usage;
+  failed sessions with unknown usage settle their hold as an **uncertain**
+  charge (conservative, visible, reconcilable via `Outstanding()`).
+- Ambiguous billable requests are never retried blindly: the ledger keeps
+  the hold outstanding until reconciliation, and settlement deduplication
+  prevents double charges on retry.
+- Rollover is automatic: period totals are keyed by the billing period in
+  the explicit `inference.ledger.timezone`; a new day/month re-admits.
+
+### On exhaustion
+
+Paid requests are denied with a typed error naming the exhausted cap; the
+work in flight is preserved (stage fails, state persists), deterministic
+stages and **local inference keep running** (they never touch the ledger),
+and admission resumes when spend drops (reconciliation, pruning of
+stale holds) or the period rolls over. Operator caps cannot be overridden
+by the LLM — the gate lives in the controller, not the prompt.
+
+### Known limits (client-side guarantees)
+
+These caps bound what the CONTROLLER transmits; they cannot see usage
+outside it: keys extracted by a compromised host, usage through other
+tools with the same API key, provider-side billing anomalies (retries
+billed server-side) and taxes are out of scope. Use a **dedicated API
+key/account** for autopilot and provider-side spend controls where
+available — documented as the required operational practice.

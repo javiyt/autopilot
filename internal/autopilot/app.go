@@ -1387,7 +1387,11 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		return PiResult{Err: err}, err
 	}
 	defer a.pool.Release(lease) // idempotent: safe even if released manually below
-	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, alerts, readOnly)
+	// Per-session config copy carrying the issue label for cost accounting
+	// (issue #110) — never mutate the shared App config.
+	sessionCfg := a.cfg
+	sessionCfg.IssueNumber = s.Issue.Number
+	res := RunPi(ctx, sessionCfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, alerts, readOnly)
 	if res.Err == nil {
 		return res, nil
 	}
@@ -1426,7 +1430,9 @@ func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt stri
 		return PiResult{}, false
 	}
 	defer a.pool.Release(fbLease)
-	fbRes := RunPi(ctx, a.cfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, evidencePath, alerts, readOnly)
+	sessionCfg := a.cfg
+	sessionCfg.IssueNumber = s.Issue.Number
+	fbRes := RunPi(ctx, sessionCfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, evidencePath, alerts, readOnly)
 	if fbRes.Err != nil {
 		// Fallback also failed: the stage fails normally (primary error).
 		log.Printf("issue %d: %s fallback %s/%s also failed: %s", s.Issue.Number, role, fb.Provider, fb.ID, fbRes.Err.Error())

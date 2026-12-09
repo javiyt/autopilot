@@ -59,7 +59,19 @@ func writeCloudConfig(t *testing.T, baseURL string, cloudGate bool) string {
 	path := filepath.Join(dir, "config.yaml")
 	catalog := strings.Replace(cloudCatalogYAML, "%s", baseURL, 1)
 	if cloudGate {
-		catalog = strings.Replace(catalog, "inference:\n  providers:", "inference:\n  cloud:\n    enabled: true\n  providers:", 1)
+		catalog = strings.Replace(catalog, "inference:\n  providers:", "inference:\n  cloud:\n    enabled: true\n    budget:\n      monthly_usd: 5\n"+
+			"  tariffs:\n"+
+			"    - provider: qwencloud\n"+
+			"      currency: USD\n"+
+			"      version: test-1\n"+
+			"      models:\n"+
+			"        - id: qwen3.8-flash\n"+
+			"          input_per_mtok: 2000000\n"+
+			"          output_per_mtok: 12000000\n"+
+			"        - id: qwen4-max\n"+
+			"          input_per_mtok: 3000000\n"+
+			"          output_per_mtok: 15000000\n"+
+			"  providers:", 1)
 	}
 	models := strings.Replace(helperConfigBase("./state"),
 		"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium",
@@ -167,6 +179,16 @@ func TestManagedRegistryCatalogKeyCollision(t *testing.T) {
 	content := "repo: owner/repo\n" + strings.Replace(cloudCatalogYAML, "%s", "https://example.invalid/v1", 1) + `
   cloud:
     enabled: true
+    budget:
+      monthly_usd: 5
+  tariffs:
+    - provider: ollama
+      currency: USD
+      version: test-1
+      models:
+        - id: qwen3.8-flash
+          input_per_mtok: 2000000
+          output_per_mtok: 12000000
 ` + strings.Replace(strings.Replace(helperConfigBase("./state"),
 		"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium",
 		"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium\n"+cloudCandidatesYAML, 1),

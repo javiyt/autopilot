@@ -70,9 +70,23 @@ func allowCloudModel(base string) string {
 // hybridCatalogWithCloud opens the global cloud gate inside the catalog's
 // inference block (a single inference: mapping keeps the YAML unambiguous).
 func hybridCatalogWithCloud() string {
+	// Issue #110: enabling cloud requires an explicit finite monthly budget
+	// and configured tariffs — the helpers inject both.
 	return strings.Replace(hybridCatalogYAML,
 		"inference:\n  providers:",
-		"inference:\n  cloud:\n    enabled: true\n  providers:", 1)
+		"inference:\n  cloud:\n    enabled: true\n    budget:\n      monthly_usd: 5\n"+
+			"  tariffs:\n"+
+			"    - provider: qwencloud\n"+
+			"      currency: USD\n"+
+			"      version: test-1\n"+
+			"      models:\n"+
+			"        - id: qwen3-coder\n"+
+			"          input_per_mtok: 100000\n"+
+			"          output_per_mtok: 400000\n"+
+			"        - id: qwen3-max\n"+
+			"          input_per_mtok: 200000\n"+
+			"          output_per_mtok: 800000\n"+
+			"  providers:", 1)
 }
 
 // writeHybridConfig writes a config with the catalog, a base model set and

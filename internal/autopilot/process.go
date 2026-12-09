@@ -226,25 +226,20 @@ type PiResult struct {
 // disables alerts (pre-#64 behavior).
 func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath, evidencePath string, alerts *researchFailureAlerts, readOnly bool) PiResult {
 	result := PiResult{LogPath: logPath}
-	// Paid-request gate (issues #108/#109): known tariff AND healthy ledger
-	// AND budget headroom. A ledger failure blocks new paid work; local-only
-	// inference never reaches this gate.
-	if err := cloudPaidGate(cfg, provider, model); err != nil {
-		result.Err = err
+	// Budget admission (issues #108-#110): known tariff AND healthy ledger
+	// AND every applicable cap, atomically — a denied admission is NEVER
+	// transmitted. A ledger failure blocks new paid work; local-only
+	// inference never reaches this path.
+	cloudReservation, admitErr := cloudAdmit(cfg, provider, model, role, cfg.IssueNumber)
+	if admitErr != nil {
+		result.Err = admitErr
 		result.FailureKind = "execution"
 		return result
 	}
-	// Ledger reservation (issue #109): a conservative pre-request hold for
-	// catalog cloud providers, settled on every exit path below.
 	var cloudLedger *CostLedger
-	var cloudReservation Reservation
-	if prov, ok := providerByName(cfg.Inference.Providers, provider); ok && prov.Kind == "cloud" {
+	if cloudReservation.ID != "" {
 		if l, err := OpenCostLedger(cfg); err == nil {
-			if r, err := reserveForCloud(l, cfg, provider, model, role); err == nil {
-				cloudLedger, cloudReservation = l, r
-			} else {
-				log.Printf("ledger: reservation failed: %v", err)
-			}
+			cloudLedger = l
 		} else {
 			log.Printf("ledger: cannot open (%v); paid accounting degraded", err)
 		}
