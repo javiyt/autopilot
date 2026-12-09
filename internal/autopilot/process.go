@@ -215,7 +215,10 @@ type PiResult struct {
 // web_research, the per-session sidecar persists bounded research evidence
 // to this attempt artifact (the supervisor computes it under
 // attempts/<phase>/); "" disables persistence (pre-#63 behavior).
-func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath, evidencePath string, readOnly bool) PiResult {
+// alerts (issue #64): the per-session provider-failure alert notifier wired
+// into the research sidecar (episode-deduplicated Telegram alerts); nil
+// disables alerts (pre-#64 behavior).
+func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, thinking, prompt, logPath, evidencePath string, alerts *researchFailureAlerts, readOnly bool) PiResult {
 	result := PiResult{LogPath: logPath}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
 		result.Err = err
@@ -282,7 +285,7 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 			secrets := collectCheckSecrets(cfg, os.Getenv("TELEGRAM_BOT_TOKEN"))
 			evidence = newResearchEvidenceRecorder(role, evidencePath, secrets, nil)
 		}
-		sc, err := startWebResearchSidecar(cfg, evidence)
+		sc, err := startWebResearchSidecar(cfg, evidence, alerts)
 		if err != nil {
 			result.Err = fmt.Errorf("web research sidecar unavailable for role %s: %w", role, err)
 			result.FailureKind = "execution"

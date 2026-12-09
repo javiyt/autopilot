@@ -37,6 +37,14 @@ type Handoff struct {
 	// receipt carries a superseded generation. omitempty: legacy receipts
 	// (standalone mode) stay byte-identical.
 	FenceGen uint64 `json:"fence_gen,omitempty"`
+	// Research is the explicit research status of the completed phase
+	// (issue #64): "required-verified" (research-required and evidence
+	// exists — green), "required-missing" (research-required and NO
+	// evidence — never green; the publish gate blocks) or "degraded"
+	// (optional research hit a provider failure). Empty when web research
+	// is disabled or the run is neither research-required nor degraded
+	// (legacy receipts stay byte-identical).
+	Research string `json:"research,omitempty"`
 }
 
 func (a *App) latestHandoff(issueNumber int) (Handoff, error) {
@@ -103,6 +111,18 @@ func (a *App) recordHandoff(ctx context.Context, s State, from, next, report str
 		}
 		handoff.FenceGen = a.leaser.HoldGen(IssueResourceKey(repo, s.Issue.Number))
 	}
+	// Research status (issue #64): research-required handoffs are stamped
+	// with the evidence verdict — a required handoff WITHOUT evidence is
+	// never green — and an active optional-research failure episode is
+	// recorded as an explicit degradation. Empty when web research is off
+	// or the run is neither research-required nor degraded (the field is
+	// omitted, keeping legacy receipts byte-identical).
+	if a.cfg.WebResearch.Enabled {
+		cur := a.snapshot()
+		if status, _ := decideResearchHandoff(cur.ResearchRequired, a.runHasResearchEvidence(s.Issue.Number), cur.ResearchDegraded); status != "" {
+			handoff.Research = status
+		}
+	}
 	// Historical handoffs help diagnose past corrections; the latest handoff
 	// is read by the next session. The state transition happens only after it.
 	if err := atomicJSON(a.artifact(s.Issue.Number, filepath.Join("attempts", from, timestamp+".handoff.json")), handoff); err != nil {
@@ -133,6 +153,9 @@ func (a *App) handoffContext(s State) string {
 	if h.Provider != "" {
 		header += "; provider: " + h.Provider
 	}
+	if h.Research != "" {
+		header += "; research: " + h.Research
+	}
 	if h.Endpoint != "" {
 		header += "; endpoint: " + h.Endpoint
 	}
@@ -160,6 +183,13 @@ func (a *App) handoffContext(s State) string {
 	// section (fail-safe); the paths are supervisor-derived (traversal-safe).
 	if ev := a.researchEvidenceContext(s.Issue.Number, h.FromPhase); ev != "" {
 		context += ev + "\n"
+	}
+	// Research-required warning (issue #64): when the completed phase's
+	// handoff is research-required WITHOUT evidence, the next session is
+	// told explicitly that the external contract is unverified and that
+	// publication stays blocked until research evidence exists.
+	if h.Research == researchHandoffMissing {
+		context += "WARNING: this handoff is RESEARCH-REQUIRED but carries no verified web research evidence: the external contract is unverified and publication is blocked until a research-capable session records evidence.\n"
 	}
 	context += "Raw GitHub issue: " + a.artifact(s.Issue.Number, "issue.json") + "\n"
 	return context + "END HANDOFF\n\n"

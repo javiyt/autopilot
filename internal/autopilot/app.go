@@ -1139,6 +1139,13 @@ func (a *App) beginIssue(issue Issue, queue []int) error {
 		s.RemoteNotified = false
 		s.RemoteReminderAt = time.Time{}
 		s.OOMCount = 0
+		// Per-issue research gate and alert episode reset with every issue
+		// (issue #64): a new task starts without a research-required flag,
+		// a degradation or a failure-alert episode.
+		s.ResearchRequired = false
+		s.ResearchDegraded = false
+		s.ResearchAlertNotified = false
+		s.ResearchAlertSince = time.Time{}
 		s.MergePolicy = "manual"
 		if a.cfg.AutoMerge {
 			s.MergePolicy = "auto"
@@ -1276,6 +1283,13 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	if s.Issue.Number > 0 && a.cfg.WebResearchRoleAllowed(role) && safeEvidencePhaseName(s.Phase) {
 		evidencePath = a.artifact(s.Issue.Number, filepath.Join("attempts", s.Phase, session+".research.json"))
 	}
+	// Provider-failure alerts (issue #64): the episode-deduplicated notifier
+	// wired into the research sidecar for research-capable sessions with an
+	// issue. Nil for every other role (alerts disabled, pre-#64 behavior).
+	var alerts *researchFailureAlerts
+	if s.Issue.Number > 0 && a.cfg.WebResearchRoleAllowed(role) {
+		alerts = newResearchFailureAlerts(a, s.Phase, collectCheckSecrets(a.cfg, telegramTokenOf(a)), nil)
+	}
 	// Remote no-fallback pre-flight (issue #5): when the role's profile points
 	// at a user-declared remote endpoint, verify it is reachable and accepts
 	// the credential *before* launching Pi. A down remote endpoint must fail
@@ -1289,7 +1303,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	if err, preflight := a.remotePreflight(ctx, role, profile); err != nil {
 		unreachable := preflight != nil && preflight.Status == StatusUnreachable
 		if unreachable && profile.HasFallback() {
-			if res, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path, evidencePath,
+			if res, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path, evidencePath, alerts,
 				"primary pre-flight unreachable"); done {
 				return res, nil
 			}
@@ -1341,7 +1355,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		return PiResult{Err: err}, err
 	}
 	defer a.pool.Release(lease) // idempotent: safe even if released manually below
-	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, readOnly)
+	res := RunPi(ctx, a.cfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, alerts, readOnly)
 	if res.Err == nil {
 		return res, nil
 	}
@@ -1350,7 +1364,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	// At most one fallback session per stage attempt; if the fallback also
 	// fails the stage fails normally (retry → block on the primary).
 	if profile.HasFallback() && ClassifyFailure(res.Err.Error()) == "connection/transient" {
-		if fbRes, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path, evidencePath,
+		if fbRes, done := a.runFallbackSession(ctx, s, role, prompt, readOnly, dir, profile, path, evidencePath, alerts,
 			res.Err.Error()); done {
 			return fbRes, nil
 		}
@@ -1367,7 +1381,7 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 // It returns the fallback PiResult and done=true when the fallback completed
 // (success or failure); done=false means no fallback lease could be acquired,
 // in which case the caller surfaces the primary error.
-func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt string, readOnly bool, dir string, profile ModelProfile, path, evidencePath string, reason string) (PiResult, bool) {
+func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt string, readOnly bool, dir string, profile ModelProfile, path, evidencePath string, alerts *researchFailureAlerts, reason string) (PiResult, bool) {
 	fb := *profile.Fallback
 	fbKey := PiProviderKey(fb)
 	// Announce the fallback activation (AC-3: log + Telegram).
@@ -1380,7 +1394,7 @@ func (a *App) runFallbackSession(ctx context.Context, s State, role, prompt stri
 		return PiResult{}, false
 	}
 	defer a.pool.Release(fbLease)
-	fbRes := RunPi(ctx, a.cfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, evidencePath, readOnly)
+	fbRes := RunPi(ctx, a.cfg, dir, role, fbKey, fb.ID, fb.Thinking, prompt, path, evidencePath, alerts, readOnly)
 	if fbRes.Err != nil {
 		// Fallback also failed: the stage fails normally (primary error).
 		log.Printf("issue %d: %s fallback %s/%s also failed: %s", s.Issue.Number, role, fb.Provider, fb.ID, fbRes.Err.Error())
