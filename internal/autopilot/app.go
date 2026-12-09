@@ -65,6 +65,13 @@ type App struct {
 	pollLeaseLogged time.Time
 	stageCancelMu   sync.Mutex
 	stageCancel     context.CancelFunc
+
+	// Main-health watchdog (issue #75). mhMu serializes every read/write of
+	// the durable watchdog state file (monitor goroutine, merge steps and
+	// Telegram commands all touch it). mhNow is the fake-clock seam for
+	// tests (nil means time.Now).
+	mhMu  sync.Mutex
+	mhNow func() time.Time
 }
 
 func NewApp(cfg Config, botToken string) (*App, error) {
@@ -414,6 +421,11 @@ func (a *App) Status() string {
 	if s.OOMCount > 0 {
 		status += fmt.Sprintf("\nProvider OOM/context failures: %d/%d (separate from code-fix retries)", s.OOMCount, maxOOMRetries)
 	}
+	// Main-health section (issue #75): empty when the watchdog is disabled,
+	// so legacy /status stays byte-identical.
+	if mh := a.mainHealthStatusLine(); mh != "" {
+		status += "\n" + mh
+	}
 	return status
 }
 
@@ -507,6 +519,12 @@ func (a *App) Work(ctx context.Context, once bool) error {
 	if a.leaser != nil {
 		go a.leaseMonitor(workCtx)
 	}
+	// Main-health watchdog (issue #75): background monitoring is pure Go +
+	// gh and independent of Pi sessions; it survives stages, preemption and
+	// restarts (state reloads from <state_dir>/mainhealth.json).
+	if a.mainHealthEnabled() {
+		go a.mainHealthMonitor(ctx)
+	}
 	var initialIssue int
 	for ctx.Err() == nil {
 		s := a.snapshot()
@@ -521,6 +539,20 @@ func (a *App) Work(ctx context.Context, once bool) error {
 			if err := wait(ctx, 2*time.Second); err != nil {
 				return err
 			}
+			continue
+		}
+		// Main-health gate (issue #75): with an open incident, ordinary work
+		// is suspended and the repair issue (when diagnosed) is activated
+		// through the normal pipeline. Explicit operator pause is respected.
+		if handled, err := a.mainHealthWorkGate(ctx, s); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("main-health: work gate action failed, waiting: %v", err)
+			_ = wait(ctx, 5*time.Second)
+			continue
+		} else if handled {
+			_ = wait(ctx, 2*time.Second)
 			continue
 		}
 		if s.Issue.Number == 0 {

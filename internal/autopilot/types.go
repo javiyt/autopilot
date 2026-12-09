@@ -145,6 +145,88 @@ type Config struct {
 	// coordination. mode: distributed opts into lease coordination over a
 	// shared filesystem store.
 	Coordination CoordinationConfig `yaml:"coordination"`
+	// MainHealth is the optional post-merge CI watchdog (issue #75).
+	// Default off (enabled: false; zero value = feature absent, behavior
+	// byte-identical to pre-#75): a green PR is not proof that main is
+	// healthy, so confirmed merges register their merge commit SHA for
+	// asynchronous background monitoring of push-triggered workflows.
+	MainHealth MainHealth `yaml:"main_health"`
+}
+
+// MainHealth configures the durable, asynchronous post-merge CI watchdog
+// (issue #75). All fields have documented defaults applied at load time when
+// the feature is enabled; a disabled block is always valid.
+type MainHealth struct {
+	Enabled bool `yaml:"enabled"`
+	// PollSeconds bounds the background monitoring interval (default 30).
+	PollSeconds int `yaml:"poll_seconds"`
+	// DiscoveryGraceSeconds is how long a monitored merge SHA may have zero
+	// relevant runs before the run is classified missing (never healthy)
+	// (default 180). Delayed workflow creation lands inside the grace.
+	DiscoveryGraceSeconds int `yaml:"discovery_grace_seconds"`
+	// TimeoutSeconds bounds the total monitoring window per merge SHA
+	// (default 3600): a watch that is not demonstrably healthy by then is
+	// classified failed (cause=timeout or missing).
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// MaxRepairAttempts bounds repair issues per incident (default 3).
+	MaxRepairAttempts int `yaml:"max_repair_attempts"`
+	// Workflows selects the relevant push-triggered workflows by workflow
+	// name or file name (e.g. "CI" or "ci.yml"). Empty means every
+	// push-triggered run on the merge SHA is relevant. Skipped/cancelled
+	// runs of a selected workflow never count as healthy: only success does.
+	Workflows []string `yaml:"workflows"`
+}
+
+// mainHealthDefaults are the documented defaults applied when the feature is
+// enabled and a value is unset (issue #75).
+const (
+	defaultMainHealthPollSeconds      = 30
+	defaultMainHealthGraceSeconds     = 180
+	defaultMainHealthTimeoutSeconds   = 3600
+	defaultMainHealthMaxRepairAttempt = 3
+)
+
+// validateMainHealth enforces the issue #75 configuration contract: a disabled
+// block is always valid (zero value = feature off); an enabled one gets
+// documented defaults for unset values and strict validation of explicit ones.
+// Workflow selectors are conservative file/workflow names (letter/digit/._-/),
+// so a bad value rejects the whole config instead of silently skipping.
+func (c *Config) validateMainHealth() error {
+	mh := c.MainHealth
+	if !mh.Enabled {
+		return nil
+	}
+	selector := regexp.MustCompile(`^[A-Za-z0-9._-]+(\.[A-Za-z0-9._-]+)?$`)
+	for _, wf := range mh.Workflows {
+		if wf == "" || !selector.MatchString(wf) {
+			return fmt.Errorf("main_health.workflows entries must be non-empty workflow names or file names (got %q)", wf)
+		}
+	}
+	if mh.PollSeconds == 0 {
+		mh.PollSeconds = defaultMainHealthPollSeconds
+	} else if mh.PollSeconds <= 0 {
+		return errors.New("main_health.poll_seconds must be positive")
+	}
+	if mh.DiscoveryGraceSeconds == 0 {
+		mh.DiscoveryGraceSeconds = defaultMainHealthGraceSeconds
+	} else if mh.DiscoveryGraceSeconds <= 0 {
+		return errors.New("main_health.discovery_grace_seconds must be positive")
+	}
+	if mh.TimeoutSeconds == 0 {
+		mh.TimeoutSeconds = defaultMainHealthTimeoutSeconds
+	} else if mh.TimeoutSeconds <= 0 {
+		return errors.New("main_health.timeout_seconds must be positive")
+	}
+	if mh.TimeoutSeconds < mh.DiscoveryGraceSeconds {
+		return errors.New("main_health.timeout_seconds must be >= discovery_grace_seconds")
+	}
+	if mh.MaxRepairAttempts == 0 {
+		mh.MaxRepairAttempts = defaultMainHealthMaxRepairAttempt
+	} else if mh.MaxRepairAttempts <= 0 {
+		return errors.New("main_health.max_repair_attempts must be positive")
+	}
+	c.MainHealth = mh
+	return nil
 }
 
 // requiredCheckAutoFixEnabled reports whether issue #42 remediation (dispatch
@@ -384,6 +466,34 @@ func ReadConfig(path string) (Config, error) {
 		}
 		cfg.Models[role] = profile
 	}
+	// recover is optional (issue #75): the dedicated main-health recovery
+	// model. An absent entry inherits the plan profile so existing
+	// configurations keep loading unchanged; an explicit one is validated
+	// with the same thinking/provider rules as triage.
+	if profile, ok := cfg.Models["recover"]; !ok || strings.TrimSpace(profile.ID) == "" {
+		cfg.Models["recover"] = cfg.Models["plan"]
+	} else {
+		if profile.Provider == "" {
+			profile.Provider, _, _ = cfg.DetectProvider("recover")
+		}
+		if profile.Thinking == "" {
+			profile.Thinking = "off"
+		}
+		switch profile.Thinking {
+		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			return cfg, fmt.Errorf("models.recover.thinking is invalid: %q", profile.Thinking)
+		}
+		if profile.MaxTokens < 0 {
+			return cfg, fmt.Errorf("models.recover.max_tokens must not be negative")
+		}
+		if profile.Fallback != nil {
+			if err := finalizeFallbackProfile(&profile, "recover", &cfg); err != nil {
+				return cfg, err
+			}
+		}
+		cfg.Models["recover"] = profile
+	}
 	// triage is optional: an absent entry inherits the plan profile so that
 	// existing configurations keep loading unchanged.
 	if profile, ok := cfg.Models["triage"]; !ok || strings.TrimSpace(profile.ID) == "" {
@@ -464,6 +574,15 @@ func ReadConfig(path string) (Config, error) {
 	// per-project state dirs. An absent section is standalone (no error).
 	if err := validateCoordination(&cfg, filepath.Dir(path)); err != nil {
 		return cfg, err
+	}
+	// Main-health watchdog (issue #75): default-off block; an enabled one
+	// gets documented defaults and strict selector validation. The explicit
+	// recover model must also be in allowed_models.
+	if err := cfg.validateMainHealth(); err != nil {
+		return cfg, err
+	}
+	if cfg.MainHealth.Enabled && !cfg.ModelAllowed(cfg.Models["recover"].ID) {
+		return cfg, fmt.Errorf("model %q (models.recover) is not in allowed_models", cfg.Models["recover"].ID)
 	}
 	// Multi-project validation (issue #18): schema version, duplicate ids,
 	// duplicate repos, state dir safety, backend references, workers policy.
