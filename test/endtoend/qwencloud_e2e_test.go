@@ -147,6 +147,10 @@ state_dir: ` + filepath.Join(dir, "state") + `
 inference:
   cloud:
     enabled: true
+    budget:
+      monthly_usd: 5
+      daily_usd: 1
+      per_request_usd: 0.25
   providers:
     - name: local-ollama
       kind: local

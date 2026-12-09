@@ -103,6 +103,10 @@ type Config struct {
 	// SelectedProjectID is set by SelectProject to the id of the selected
 	// project in multi mode. Empty in legacy mode. Not a YAML field.
 	SelectedProjectID string
+	// IssueNumber labels the in-flight ticket for per-issue cost accounting
+	// (issues #110). Runtime-only: callers pass a per-session copy so it is
+	// never mutated on the shared config. 0 = no issue label.
+	IssueNumber int
 	// PiAgentDir locates the managed Pi agent directory (models.json); when
 	// set relative it resolves under StateDir. Default: <state_dir>/pi/agent.
 	PiAgentDir string `yaml:"pi_agent_dir"`

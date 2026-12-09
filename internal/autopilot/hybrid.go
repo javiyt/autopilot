@@ -132,6 +132,23 @@ type ProviderBudget struct {
 // in on its own.
 type CloudGate struct {
 	Enabled bool `yaml:"enabled"`
+	// Budget holds the shared cloud caps (issue #110). The global monthly
+	// cap is REQUIRED when the gate is enabled (cloud stays disabled until
+	// an explicit finite budget is configured); the remaining caps are
+	// optional hard limits, all in USD.
+	Budget CloudBudget `yaml:"budget"`
+}
+
+// CloudBudget are the optional/required hard caps (USD) enforced at the
+// billable-request admission boundary before the request is transmitted.
+// Zero values disable the individual cap (except monthly_usd, required
+// when the cloud gate is enabled).
+type CloudBudget struct {
+	MonthlyUSD    float64 `yaml:"monthly_usd"`
+	DailyUSD      float64 `yaml:"daily_usd"`
+	PerProjectUSD float64 `yaml:"per_project_usd"`
+	PerIssueUSD   float64 `yaml:"per_issue_usd"`
+	PerRequestUSD float64 `yaml:"per_request_usd"`
 }
 
 // ProjectCloud is the per-project cloud authorization (projects[].cloud).
@@ -204,6 +221,27 @@ func validateHybridInference(cfg Config) error {
 	}
 	if cfg.Inference.Ledger.RetentionDays < 0 {
 		return fmt.Errorf("inference.ledger.retention_days must be >= 0 (0 keeps detail forever)")
+	}
+	// Budget contract (issue #110): enabling cloud requires an explicit
+	// finite monthly budget AND configured tariffs — the runaway-spend
+	// guard is never opt-out once cloud is allowed. Caps must be >= 0.
+	if cfg.Inference.Cloud.Enabled {
+		b := cfg.Inference.Cloud.Budget
+		if b.MonthlyUSD <= 0 {
+			return fmt.Errorf("inference.cloud.enabled requires an explicit finite inference.cloud.budget.monthly_usd (> 0): cloud stays disabled until a budget is configured")
+		}
+		if len(cfg.Inference.Tariffs) == 0 {
+			return fmt.Errorf("inference.cloud.enabled requires configured inference.tariffs: paid models without explicit pricing are never allowed")
+		}
+		for name, v := range map[string]float64{
+			"monthly_usd": b.MonthlyUSD, "daily_usd": b.DailyUSD,
+			"per_project_usd": b.PerProjectUSD, "per_issue_usd": b.PerIssueUSD,
+			"per_request_usd": b.PerRequestUSD,
+		} {
+			if v < 0 {
+				return fmt.Errorf("inference.cloud.budget.%s must be >= 0", name)
+			}
+		}
 	}
 	// Global role candidates (already finalized: ids required, triage/recover
 	// inherited, providers auto-detected). Global candidates need only the
@@ -468,9 +506,9 @@ func ResolveRoleCandidates(cfg Config, role string) []ResolvedCandidate {
 		// as an unauthorized, unresolved route rather than panicking.
 		prov, known := providerByName(cfg.Inference.Providers, c.Provider)
 		rc := ResolvedCandidate{
-			Provider: c.Provider,
-			Model:    c.Model,
-			Thinking: c.Thinking,
+			Provider:  c.Provider,
+			Model:     c.Model,
+			Thinking:  c.Thinking,
 			MaxTokens: c.MaxTokens,
 		}
 		if known {

@@ -45,6 +45,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -111,13 +112,26 @@ type ledgerDoc struct {
 	// (periodKey -> micro). PRUNING DETAIL NEVER TOUCHES THESE — budget
 	// period totals survive retention pruning and restarts.
 	PeriodTotals map[string]map[string]int64 `json:"period_totals"`
-	Reservations []Reservation               `json:"reservations"`
-	Settlements  []Settlement                `json:"settlements"`
-	UpdatedAt    time.Time                   `json:"updated_at"`
+	// DailyTotals / ProjectTotals / IssueTotals extend the running totals
+	// for the multi-cap admission (issue #110): dayKey, monthKey and
+	// monthKey respectively. Legacy (v1) documents default the new maps.
+	DailyTotals   map[string]map[string]int64 `json:"daily_totals,omitempty"`
+	ProjectTotals map[string]map[string]int64 `json:"project_totals,omitempty"`
+	IssueTotals   map[string]map[string]int64 `json:"issue_totals,omitempty"`
+	Reservations  []Reservation               `json:"reservations"`
+	Settlements   []Settlement                `json:"settlements"`
+	UpdatedAt     time.Time                   `json:"updated_at"`
 }
 
 func newLedgerDoc() *ledgerDoc {
-	return &ledgerDoc{Version: 1, PeriodTotals: map[string]map[string]int64{}, UpdatedAt: time.Now().UTC()}
+	return &ledgerDoc{
+		Version:       2,
+		PeriodTotals:  map[string]map[string]int64{},
+		DailyTotals:   map[string]map[string]int64{},
+		ProjectTotals: map[string]map[string]int64{},
+		IssueTotals:   map[string]map[string]int64{},
+		UpdatedAt:     time.Now().UTC(),
+	}
 }
 
 // CostLedger is the process-shared cost ledger handle. Every operation
@@ -175,6 +189,19 @@ func (l *CostLedger) withLock(fn func(doc *ledgerDoc) error) error {
 	if doc.PeriodTotals == nil {
 		doc.PeriodTotals = map[string]map[string]int64{}
 	}
+	// Migration (v1 -> v2): legacy documents lack the multi-cap totals.
+	if doc.DailyTotals == nil {
+		doc.DailyTotals = map[string]map[string]int64{}
+	}
+	if doc.ProjectTotals == nil {
+		doc.ProjectTotals = map[string]map[string]int64{}
+	}
+	if doc.IssueTotals == nil {
+		doc.IssueTotals = map[string]map[string]int64{}
+	}
+	if doc.Version < 2 {
+		doc.Version = 2
+	}
 	doc.UpdatedAt = time.Now().UTC()
 	if err := fn(doc); err != nil {
 		return err
@@ -206,6 +233,18 @@ func (l *CostLedger) read() (*ledgerDoc, error) {
 	}
 	if err := json.Unmarshal(data, doc); err != nil {
 		return nil, fmt.Errorf("cost ledger corrupt (%s): %w", docPath, err)
+	}
+	if doc.PeriodTotals == nil {
+		doc.PeriodTotals = map[string]map[string]int64{}
+	}
+	if doc.DailyTotals == nil {
+		doc.DailyTotals = map[string]map[string]int64{}
+	}
+	if doc.ProjectTotals == nil {
+		doc.ProjectTotals = map[string]map[string]int64{}
+	}
+	if doc.IssueTotals == nil {
+		doc.IssueTotals = map[string]map[string]int64{}
 	}
 	return doc, nil
 }
@@ -263,10 +302,21 @@ func (l *CostLedger) Settle(s Settlement, loc *time.Location) (newSettled bool, 
 		}
 		doc.Settlements = append(doc.Settlements, s)
 		pk := periodKey(loc, s.SettledAt)
-		if doc.PeriodTotals[s.Provider] == nil {
-			doc.PeriodTotals[s.Provider] = map[string]int64{}
+		dk := dayKey(loc, s.SettledAt)
+		addTotal := func(m map[string]map[string]int64, key1, key2 string, micro int64) {
+			if m[key1] == nil {
+				m[key1] = map[string]int64{}
+			}
+			m[key1][key2] += micro
 		}
-		doc.PeriodTotals[s.Provider][pk] += s.EstimatedMicro
+		addTotal(doc.PeriodTotals, s.Provider, pk, s.EstimatedMicro)
+		addTotal(doc.DailyTotals, s.Provider, dk, s.EstimatedMicro)
+		if s.Project != "" {
+			addTotal(doc.ProjectTotals, s.Project, pk, s.EstimatedMicro)
+		}
+		if s.Issue != "" {
+			addTotal(doc.IssueTotals, s.Issue, pk, s.EstimatedMicro)
+		}
 		newSettled = true
 		return nil
 	})
@@ -414,46 +464,180 @@ func (l *CostLedger) Prune(retentionDays int, now time.Time) (removedSettlements
 	return
 }
 
-// cloudPaidGate is the full gate in front of a PAID cloud request:
-// tariff known (#108) AND ledger healthy AND provider budget headroom
-// remaining. A ledger that cannot be read BLOCKS new paid work; local-only
-// inference never reaches this gate and stays available.
-func cloudPaidGate(cfg Config, provider, model string) error {
+// AdmitRequest is one billable-request admission attempt.
+type AdmitRequest struct {
+	Project       string
+	Issue         string
+	Provider      string
+	Model         string
+	Role          string
+	EstimateMicro int64  // conservative worst-case upper bound for this request
+	Currency      string // USD caps apply to USD amounts only
+}
+
+// budgetCapExhausted reports which cap rejected an admission (typed so
+// operators/alerts can react without string matching).
+type budgetCapExhausted struct {
+	Cap   string
+	Used  int64
+	Limit int64
+}
+
+func (e *budgetCapExhausted) Error() string {
+	return fmt.Sprintf("cloud budget cap %q exhausted: %.2f of %.2f USD committed — the request was NOT transmitted; deterministic stages and local inference keep running until reset or reconciliation", e.Cap, float64(e.Used)/1e6, float64(e.Limit)/1e6)
+}
+
+// Admit is the admission boundary in front of every billable cloud request
+// (issue #110). It runs ONE locked transaction: evaluate every applicable
+// cap against settled totals + outstanding reservations (conservative),
+// then place the reservation atomically. Parallel admits can never
+// over-reserve the same budget — the over-budget request is never
+// transmitted. Zero-value caps are disabled; providerMaxUSD <= 0 disables
+// the per-provider monthly cap.
+func (l *CostLedger) Admit(req AdmitRequest, global CloudBudget, providerMaxUSD float64, loc *time.Location) (Reservation, error) {
+	var res Reservation
+	err := l.withLock(func(doc *ledgerDoc) error {
+		now := time.Now()
+		pk := periodKey(loc, now)
+		dk := dayKey(loc, now)
+		sum := func(m map[string]map[string]int64, key1, key2 string) int64 {
+			if row, ok := m[key1]; ok {
+				return row[key2]
+			}
+			return 0
+		}
+		// Outstanding (unsettled) reservations count conservatively toward
+		// every cap class their labels touch.
+		outProvider, outDaily, outProject, outIssue := int64(0), int64(0), int64(0), int64(0)
+		outGlobalMonth, outGlobalDay := int64(0), int64(0)
+		for _, r := range doc.Reservations {
+			if r.Settled {
+				continue
+			}
+			outProvider += r.EstimateMicro
+			outDaily += r.EstimateMicro
+			outGlobalMonth += r.EstimateMicro
+			outGlobalDay += r.EstimateMicro
+			if r.Project != "" {
+				outProject += r.EstimateMicro
+			}
+			if r.Issue != "" {
+				outIssue += r.EstimateMicro
+			}
+		}
+		check := func(cap string, used, limitMicro int64) error {
+			if limitMicro <= 0 || (req.Currency != "" && req.Currency != "USD") {
+				return nil // cap disabled or currency outside USD caps
+			}
+			if used+req.EstimateMicro > limitMicro {
+				return &budgetCapExhausted{Cap: cap, Used: used, Limit: limitMicro}
+			}
+			return nil
+		}
+		_ = dk
+		if err := check("per_request", 0, int64(global.PerRequestUSD*1_000_000)); err != nil {
+			return err
+		}
+		provMonth := sum(doc.PeriodTotals, req.Provider, pk) + outProvider
+		if err := check("provider_monthly", provMonth, int64(providerMaxUSD*1_000_000)); err != nil {
+			return err
+		}
+		provDay := sum(doc.DailyTotals, req.Provider, dk) + outDaily
+		if err := check("provider_daily", provDay, int64(global.DailyUSD*1_000_000)); err != nil {
+			return err
+		}
+		globalMonth, globalDay := int64(0), int64(0)
+		for _, row := range doc.PeriodTotals {
+			globalMonth += row[pk]
+		}
+		for _, row := range doc.DailyTotals {
+			globalDay += row[dk]
+		}
+		if err := check("cloud_monthly", globalMonth+outGlobalMonth, int64(global.MonthlyUSD*1_000_000)); err != nil {
+			return err
+		}
+		if err := check("cloud_daily", globalDay+outGlobalDay, int64(global.DailyUSD*1_000_000)); err != nil {
+			return err
+		}
+		if req.Project != "" {
+			if err := check("project_monthly", sum(doc.ProjectTotals, req.Project, pk)+outProject, int64(global.PerProjectUSD*1_000_000)); err != nil {
+				return err
+			}
+		}
+		if req.Issue != "" {
+			if err := check("issue_monthly", sum(doc.IssueTotals, req.Issue, pk)+outIssue, int64(global.PerIssueUSD*1_000_000)); err != nil {
+				return err
+			}
+		}
+		r, err := l.reserveLocked(doc, Reservation{
+			Project: req.Project, Issue: req.Issue, Provider: req.Provider,
+			Model: req.Model, Role: req.Role, Currency: req.Currency, EstimateMicro: req.EstimateMicro,
+		})
+		if err != nil {
+			return err
+		}
+		res = r
+		return nil
+	})
+	return res, err
+}
+
+// reserveLocked appends a reservation inside an already-held transaction.
+func (l *CostLedger) reserveLocked(doc *ledgerDoc, r Reservation) (Reservation, error) {
+	if r.ID == "" {
+		r.ID = newReservationID(r)
+	}
+	r.ReservedAt = time.Now().UTC()
+	r.Settled = false
+	doc.Reservations = append(doc.Reservations, r)
+	return r, nil
+}
+
+// cloudAdmit is the full admission in front of a PAID cloud request
+// (issue #110): known tariff (#108) AND healthy ledger (#109) AND every
+// applicable budget cap. A denied admission means the request is NEVER
+// transmitted. A ledger failure BLOCKS new paid work; local-only inference
+// never reaches this path and remains available.
+func cloudAdmit(cfg Config, provider, model, role string, issueNumber int) (Reservation, error) {
 	if err := cloudTariffGate(cfg, provider, model); err != nil {
-		return err
+		return Reservation{}, err
 	}
 	prov, ok := providerByName(cfg.Inference.Providers, provider)
 	if !ok || prov.Kind != "cloud" {
-		return nil
+		return Reservation{}, nil
 	}
-	budgetUSD := prov.Budget.MaxUSDPerMonth
 	l, err := OpenCostLedger(cfg)
 	if err != nil {
-		return fmt.Errorf("cost ledger unavailable — paid requests are blocked while local-only inference remains available: %w", err)
+		return Reservation{}, fmt.Errorf("cost ledger unavailable — paid requests are blocked while local-only inference remains available: %w", err)
 	}
 	loc, err := cfg.Inference.Ledger.ledgerLocation()
 	if err != nil {
-		return fmt.Errorf("inference.ledger.timezone %q is not a valid IANA zone: %w", cfg.Inference.Ledger.Timezone, err)
+		return Reservation{}, fmt.Errorf("inference.ledger.timezone %q is not a valid IANA zone: %w", cfg.Inference.Ledger.Timezone, err)
 	}
-	settledMicro, outstanding, _, _, err := l.Spend(provider, loc)
-	if err != nil {
-		return fmt.Errorf("cost ledger unreadable — paid requests are blocked while local-only inference remains available: %w", err)
+	project := cfg.SelectedProjectID
+	if project == "" {
+		project = cfg.Repo
 	}
-	if budgetUSD > 0 {
-		budgetMicro := int64(budgetUSD * 1_000_000)
-		if settledMicro+outstanding >= budgetMicro {
-			return fmt.Errorf("cloud provider %q reached its monthly budget (%.2f USD spent/reserved of %.2f): paid requests are blocked until the next billing period or a budget raise", provider, float64(settledMicro+outstanding)/1e6, budgetUSD)
-		}
+	issue := ""
+	if issueNumber > 0 {
+		issue = "#" + strconv.Itoa(issueNumber)
 	}
-	return nil
+	currency := "USD"
+	if t, _, found := FindTariff(cfg.Inference.Tariffs, provider, model); found {
+		currency = t.Currency
+	}
+	return l.Admit(AdmitRequest{
+		Project: project, Issue: issue, Provider: provider, Model: model, Role: role,
+		EstimateMicro: worstCaseEstimate(cfg, provider, model), Currency: currency,
+	}, cfg.Inference.Cloud.Budget, prov.Budget.MaxUSDPerMonth, loc)
 }
 
-// reserveForCloud books a conservative pre-request reservation for a paid
-// cloud request: the tariff-bounded worst case for one request (context
-// window input + max output tokens output). Tariff/model metadata gaps
-// yield a 0-estimate reservation that still records the attempt; the
-// settlement carries the real number.
-func reserveForCloud(l *CostLedger, cfg Config, provider, model, role string) (Reservation, error) {
+// worstCaseEstimate is the conservative upper bound for one request: full
+// context at input price (worst-case CACHE MISS — no cached-read discount),
+// maximum output at output price, and — when reasoning is billed
+// independently — maximum reasoning at reasoning price. Metadata/tariff
+// gaps yield a 0 estimate; the settlement then carries the real number.
+func worstCaseEstimate(cfg Config, provider, model string) int64 {
 	est := int64(0)
 	if prov, ok := providerByName(cfg.Inference.Providers, provider); ok {
 		for _, m := range prov.Models {
@@ -461,25 +645,20 @@ func reserveForCloud(l *CostLedger, cfg Config, provider, model, role string) (R
 				continue
 			}
 			if _, tm, found := FindTariff(cfg.Inference.Tariffs, provider, model); found {
-				in, _, _, out, _ := tm.pricing(int64(m.ContextWindow))
+				in, _, _, out, reasoning := tm.pricing(int64(m.ContextWindow))
 				if m.ContextWindow > 0 && in > 0 {
 					est += (int64(m.ContextWindow)*in + 999_999) / 1_000_000
 				}
 				if m.MaxOutputTokens > 0 && out > 0 {
 					est += (int64(m.MaxOutputTokens)*out + 999_999) / 1_000_000
 				}
+				if m.MaxOutputTokens > 0 && reasoning > 0 {
+					est += (int64(m.MaxOutputTokens)*reasoning + 999_999) / 1_000_000
+				}
 			}
 		}
 	}
-	project := cfg.SelectedProjectID
-	if project == "" {
-		project = cfg.Repo
-	}
-	currency := "USD"
-	if t, _, found := FindTariff(cfg.Inference.Tariffs, provider, model); found {
-		currency = t.Currency
-	}
-	return l.Reserve(Reservation{Project: project, Provider: provider, Model: model, Role: role, Currency: currency, EstimateMicro: est})
+	return est
 }
 
 // settleSession books the session's accounted spend and resolves the

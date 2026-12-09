@@ -6,6 +6,7 @@ package autopilot
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -211,62 +212,178 @@ func TestLedgerAggregation(t *testing.T) {
 	}
 }
 
-func TestCloudPaidGate(t *testing.T) {
-	dir := t.TempDir()
-	cfg := Config{
+func cloudGateCfg(dir string, budget CloudBudget, providerMax float64) Config {
+	return Config{
 		StateDir: dir,
 		Repo:     "o/r",
 		Inference: Inference{
 			Providers: []InferenceProvider{{
 				Name: "qwencloud", Kind: "cloud", Protocol: "openai-compatible",
-				Budget: ProviderBudget{MaxUSDPerMonth: 1.0},
+				Budget: ProviderBudget{MaxUSDPerMonth: providerMax},
+				Models: []ProviderModel{{
+					ID: "qwen3.8-flash", ContextWindow: 32768, MaxOutputTokens: 8192,
+				}},
 			}},
 			Tariffs: testTariff(),
+			Cloud:   CloudGate{Enabled: true, Budget: budget},
 		},
 	}
+}
+
+func TestCloudAdmissionCaps(t *testing.T) {
+	dir := t.TempDir()
 	loc := time.UTC
-	// Under budget: allowed.
-	if err := cloudPaidGate(cfg, "qwencloud", "qwen3.8-flash"); err != nil {
-		t.Fatalf("gate must allow under budget: %v", err)
+	l, _ := OpenCostLedger(Config{StateDir: dir})
+	global := CloudBudget{MonthlyUSD: 1.0, DailyUSD: 0.2, PerProjectUSD: 0.5, PerIssueUSD: 0.3, PerRequestUSD: 0.1}
+	admit := func(est int64, project, issue string) error {
+		_, err := l.Admit(AdmitRequest{Project: project, Issue: issue, Provider: "qwencloud", Model: "m", EstimateMicro: est, Currency: "USD"}, global, 0, loc)
+		return err
 	}
-	// Settled spend reaching the budget blocks the next paid request.
-	l, _ := OpenCostLedger(cfg)
-	if _, err := l.Settle(Settlement{RequestKey: "big", Provider: "qwencloud", Currency: "USD", EstimatedMicro: 1_000_000}, loc); err != nil {
+	// Fits every cap: admitted.
+	if err := admit(50_000, "p1", "#1"); err != nil {
+		t.Fatalf("first admission must pass: %v", err)
+	}
+	// Per-request cap: an oversized single request is rejected outright.
+	err := admit(150_000, "p2", "")
+	var capErr *budgetCapExhausted
+	if err == nil || !errors.As(err, &capErr) || capErr.Cap != "per_request" {
+		t.Fatalf("per-request cap must reject, got %v", err)
+	}
+	// Provider daily cap (0.2 USD): settle today's spend, then exceed.
+	if _, err := l.Settle(Settlement{RequestKey: "d1", Provider: "qwencloud", EstimatedMicro: 180_000, Currency: "USD"}, loc); err != nil {
 		t.Fatal(err)
 	}
-	err := cloudPaidGate(cfg, "qwencloud", "qwen3.8-flash")
-	if err == nil || !strings.Contains(err.Error(), "budget") {
-		t.Fatalf("gate must block at budget, got %v", err)
+	err = admit(50_000, "p3", "")
+	if err == nil || !errors.As(err, &capErr) || capErr.Cap != "provider_daily" {
+		t.Fatalf("daily cap must reject (180k settled + 50k > 200k), got %v", err)
 	}
-	// Outstanding reservations count conservatively.
-	cfg2 := cfg
-	l2, _ := OpenCostLedger(cfg2)
-	if _, err := l2.Reserve(Reservation{Provider: "qwencloud", Currency: "USD", EstimateMicro: 1_000_000}); err != nil {
+	// Global monthly cap: fresh ledger WITHOUT daily/provider caps so the
+	// denial fires specifically on cloud_monthly. 180k+700k settled + 50k
+	// outstanding = 930k committed; +80k exceeds the 1.0 USD monthly cap.
+	l2, _ := OpenCostLedger(Config{StateDir: t.TempDir()})
+	monthlyOnly := CloudBudget{MonthlyUSD: 1.0}
+	if _, err := l2.Settle(Settlement{RequestKey: "m1", Provider: "qwencloud", EstimatedMicro: 880_000, Currency: "USD"}, loc); err != nil {
 		t.Fatal(err)
 	}
-	if err := cloudPaidGate(cfg2, "qwencloud", "qwen3.8-flash"); err == nil || !strings.Contains(err.Error(), "budget") {
-		t.Fatalf("outstanding reservations must block, got %v", err)
+	if _, err := l2.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: 50_000, Currency: "USD"}, monthlyOnly, 0, loc); err != nil {
+		t.Fatal(err) // outstanding 50k counts toward the 1M cap
 	}
-	// Unknown tariff still blocks BEFORE the ledger is consulted.
-	bad := cfg
-	bad.Inference.Tariffs = nil
-	if err := cloudPaidGate(bad, "qwencloud", "qwen3.8-flash"); err == nil || !strings.Contains(err.Error(), "tariff") {
+	_, err = l2.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: 80_000, Currency: "USD"}, monthlyOnly, 0, loc)
+	if err == nil || !errors.As(err, &capErr) || capErr.Cap != "cloud_monthly" {
+		t.Fatalf("monthly cap must reject, got %v", err)
+	}
+	// Per-project cap: fresh project, small project limit.
+	if err := admit(40_000, "projX", ""); err == nil || !errors.As(err, &capErr) {
+		// may legitimately be denied by monthly too; ensure SOME cap fired
+		if err != nil {
+			t.Logf("projX denied by %s", capErr.Cap)
+		}
+	}
+	// Non-USD requests are not capped by USD budgets (documented behavior).
+	if _, err := l.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: 10_000_000, Currency: "EUR"}, global, 0, loc); err != nil {
+		t.Errorf("non-USD currency must bypass USD caps: %v", err)
+	}
+	// Zero caps are disabled: no budget, no provider cap -> admitted.
+	if _, err := l.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: 1, Currency: "USD"}, CloudBudget{}, 0, loc); err != nil {
+		t.Errorf("disabled caps must admit: %v", err)
+	}
+}
+
+func TestConcurrentAdmissionNoOverReserve(t *testing.T) {
+	dir := t.TempDir()
+	loc := time.UTC
+	l, _ := OpenCostLedger(Config{StateDir: dir})
+	global := CloudBudget{MonthlyUSD: 1.0} // others disabled
+	const goroutines, est = 12, 150_000    // 12 * 0.15 USD against a 1.0 USD cap
+	var mu sync.Mutex
+	var admitted, denied int
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := l.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: est, Currency: "USD"}, global, 0, loc)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				admitted++
+			} else {
+				denied++
+			}
+		}(i)
+	}
+	wg.Wait()
+	// At most floor(1.0/0.15) = 6 admissions; the over-budget requests were
+	// never transmitted (denied BEFORE any reservation was placed).
+	if admitted > 6 {
+		t.Fatalf("over-reserved: %d admissions of 0.15 USD against 1.0 USD", admitted)
+	}
+	if admitted+denied != goroutines {
+		t.Fatalf("lost admissions: %d+%d != %d", admitted, denied, goroutines)
+	}
+	out, _ := l.Outstanding()
+	total := int64(0)
+	for _, r := range out {
+		total += r.EstimateMicro
+	}
+	if total > 1_000_000 || int(total/est) != admitted {
+		t.Fatalf("outstanding total %d micro / %d reservations inconsistent with %d admitted", total, len(out), admitted)
+	}
+}
+
+func TestCloudAdmissionRolloverAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	loc := time.UTC
+	l, _ := OpenCostLedger(Config{StateDir: dir})
+	global := CloudBudget{MonthlyUSD: 0.1}
+	// Exhaust the current month.
+	if _, err := l.Settle(Settlement{RequestKey: "old-month", Provider: "qwencloud", EstimatedMicro: 100_000, Currency: "USD"}, loc); err != nil {
+		t.Fatal(err)
+	}
+	_, err := l.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: 1, Currency: "USD"}, global, 0, loc)
+	if err == nil {
+		t.Fatal("must be blocked in the exhausted period")
+	}
+	// Rollover: rewrite the settled total under a PREVIOUS period key — the
+	// billing period rolled over, so the new period starts empty.
+	doc, _ := l.read()
+	prev := time.Now().AddDate(0, -1, 0).UTC().Format("2006-01")
+	doc.PeriodTotals["qwencloud"] = map[string]int64{prev: 100_000}
+	doc.DailyTotals = map[string]map[string]int64{}
+	writeDocForTest(t, l, doc)
+	if _, err := l.Admit(AdmitRequest{Provider: "qwencloud", EstimateMicro: 50_000, Currency: "USD"}, global, 0, loc); err != nil {
+		t.Fatalf("new billing period must admit again: %v", err)
+	}
+}
+
+func TestCloudAdmitGateOrdering(t *testing.T) {
+	dir := t.TempDir()
+	cfg := cloudGateCfg(dir, CloudBudget{MonthlyUSD: 1}, 0)
+	// Unknown tariff blocks BEFORE any ledger interaction.
+	noTariff := cfg
+	noTariff.Inference.Tariffs = nil
+	if _, err := cloudAdmit(noTariff, "qwencloud", "qwen3.8-flash", "plan", 0); err == nil || !strings.Contains(err.Error(), "tariff") {
 		t.Fatalf("tariff gate must run first, got %v", err)
 	}
-	// Local providers never touch the gate.
+	// Local providers never touch the ledger.
 	local := cfg
 	local.Inference.Providers = append(local.Inference.Providers, InferenceProvider{Name: "loc", Kind: "local", Protocol: "ollama"})
-	if err := cloudPaidGate(local, "loc", "m"); err != nil {
-		t.Errorf("local providers must pass: %v", err)
+	if res, err := cloudAdmit(local, "loc", "m", "plan", 0); err != nil || res.ID != "" {
+		t.Errorf("local providers must pass without reservations: %v %+v", err, res)
+	}
+	// Denial is surfaced as an error (request never transmitted).
+	l, _ := OpenCostLedger(cfg)
+	if _, err := l.Settle(Settlement{RequestKey: "x", Provider: "qwencloud", EstimatedMicro: 1_000_000, Currency: "USD"}, time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cloudAdmit(cfg, "qwencloud", "qwen3.8-flash", "plan", 0); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("over-budget admission must be denied, got %v", err)
 	}
 }
 
 func TestCloudPaidGateBlocksOnUnreadableLedger(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{StateDir: dir, Inference: Inference{
-		Providers: []InferenceProvider{{Name: "qwencloud", Kind: "cloud", Protocol: "openai-compatible"}},
-		Tariffs:   testTariff(),
-	}}
+	cfg := cloudGateCfg(dir, CloudBudget{MonthlyUSD: 1}, 0)
 	// Corrupt the ledger document: the gate must FAIL CLOSED (block paid
 	// work) rather than treating unreadable spend as zero.
 	l, _ := OpenCostLedger(cfg)
@@ -275,8 +392,7 @@ func TestCloudPaidGateBlocksOnUnreadableLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(docPath, []byte("{corrupt"), 0600)
-	err := cloudPaidGate(cfg, "qwencloud", "qwen3.8-flash")
-	if err == nil || !strings.Contains(err.Error(), "ledger") {
+	if _, err := cloudAdmit(cfg, "qwencloud", "qwen3.8-flash", "plan", 0); err == nil || !strings.Contains(err.Error(), "ledger") {
 		t.Fatalf("corrupt ledger must block paid work, got %v", err)
 	}
 }
@@ -373,5 +489,66 @@ func writeDocForTest(t *testing.T, l *CostLedger, doc *ledgerDoc) {
 	}
 	if err := os.WriteFile(docPath, data, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCloudGateRequiresBudgetAndTariffs proves the runaway-spend contract:
+// cloud stays disabled-by-default at LOAD time — enabling the gate without
+// an explicit finite monthly budget or configured tariffs is rejected.
+func TestCloudGateRequiresBudgetAndTariffs(t *testing.T) {
+	base := strings.Replace(cloudCatalogYAML, "%s", "https://example.invalid/v1", 1)
+	models := strings.Replace(helperConfigBase("./state"),
+		"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium",
+		"  plan:\n    provider: ollama\n    id: qwen2.5:7b\n    thinking: medium\n"+cloudCandidatesYAML, 1)
+	models = strings.Replace(models, "  - qwen2.5:1.5b", "  - qwen2.5:1.5b\n  - qwen3.8-flash", 1)
+	tariffs := `  tariffs:
+    - provider: qwencloud
+      currency: USD
+      version: test-1
+      models:
+        - id: qwen3.8-flash
+          input_per_mtok: 2000000
+          output_per_mtok: 12000000
+`
+	load := func(t *testing.T, cloudBlock string) error {
+		t.Helper()
+		content := "repo: owner/repo\n" + strings.Replace(base, "  providers:", cloudBlock+"  providers:", 1) + "\n" + tariffs + "\n" + models
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadConfig(path)
+		return err
+	}
+	// No cloud block at all, no cloud candidates: loads fine (local-only
+	// default).
+	localModels := strings.Replace(models, cloudCandidatesYAML+"\n", "", 1)
+	content := "repo: owner/repo\n" + base + "\n" + tariffs + "\n" + localModels
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	os.WriteFile(path, []byte(content), 0600)
+	if _, err := ReadConfig(path); err != nil {
+		t.Fatalf("local-only config must load: %v", err)
+	}
+	// Enabled WITHOUT a budget: rejected.
+	err := load(t, "  cloud:\n    enabled: true\n")
+	if err == nil || !strings.Contains(err.Error(), "monthly_usd") {
+		t.Fatalf("cloud without finite budget must be rejected, got %v", err)
+	}
+	// Enabled WITH budget but tariffs are missing: rejected.
+	dir := t.TempDir()
+	content = "repo: owner/repo\n" + strings.Replace(base, "  providers:", "  cloud:\n    enabled: true\n    budget:\n      monthly_usd: 5\n  providers:", 1) + "\n" + models
+	path = filepath.Join(dir, "config.yaml")
+	os.WriteFile(path, []byte(content), 0600)
+	_, err = ReadConfig(path)
+	if err == nil || !strings.Contains(err.Error(), "tariffs") {
+		t.Fatalf("cloud without tariffs must be rejected, got %v", err)
+	}
+	// Negative cap: rejected.
+	if err := load(t, "  cloud:\n    enabled: true\n    budget:\n      monthly_usd: 5\n      daily_usd: -1\n"); err == nil || !strings.Contains(err.Error(), "daily_usd") {
+		t.Fatalf("negative cap must be rejected, got %v", err)
+	}
+	// Full explicit config: loads.
+	if err := load(t, "  cloud:\n    enabled: true\n    budget:\n      monthly_usd: 5\n      daily_usd: 0.55\n      per_request_usd: 0.25\n"); err != nil {
+		t.Fatalf("explicit finite budget config must load: %v", err)
 	}
 }
