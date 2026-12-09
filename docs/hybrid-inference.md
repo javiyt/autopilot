@@ -621,3 +621,63 @@ transient pause; unreadable ledger fails closed; missing tariff is
 operator-actionable; unauthorized cloud never selected (and the decision
 audit trail is durable and secret-free); capacity gate; legacy routing
 unchanged; concurrent projects; decision durability.
+
+## Bounded model escalation (issue #113)
+
+Routine work stays on inexpensive models. An EXPLICITLY configured
+escalation chain may promote a stronger model when validated failure
+evidence warrants it:
+
+```yaml
+models:
+  implement:
+    provider: ollama
+    id: qwen2.5:7b
+    escalation:
+      chain: [qwen2.5:1.5b, qwen3-coder]   # attempt N -> entry N (clamped)
+      max_attempts: 2                      # escalated sessions per issue per role
+      max_incremental_usd: 1.0             # recorded incremental spend cap
+      min_failures: 2                      # repeated-failure trigger threshold
+```
+
+### Deterministic triggers (quality failures only)
+
+- repeated validated failures in the phase (code-fix `Attempts` >=
+  `min_failures`);
+- structured review rejection (`ReviewRounds` >= `min_failures`);
+- exhausted context (one OOM episode).
+
+**Infrastructure/provider failures never escalate** — they belong to the
+outage wait path (#6/#111). The escalation engine distinguishes the two by
+the failure class; only `execution` and `oom` evidence qualifies.
+
+### Bounds and gates
+
+- `max_attempts` caps escalated sessions per issue per role (durable
+  `escalations` state; reset per issue). Exhaustion notifies the operator
+  ONCE and recovery stays resumable on the configured model.
+- `max_incremental_usd` caps the recorded incremental spend: the
+  escalated session's usage-log cost (#108) accrues to the escalation
+  record before the next escalation is allowed.
+- Allowlists: legacy roles may only escalate to `allowed_models`; roles
+  with a candidate list may only escalate to models IN the candidate
+  list. A promoted cloud candidate still requires project consent (#112)
+  and passes the same request-boundary budget admission (#110) — the
+  router and the gate are never bypassed.
+- Escalation NEVER bypasses checks or weakens tests: it only changes
+  WHICH model executes the same work behind the same gates. Recovery-agent
+  and post-merge sessions run through the same routing and admission
+  policy (they all go through the stage runner).
+
+### Recording
+
+Every escalation decision is logged and recorded durably per role
+(`state.escalations`): attempts, current model, last reason, incremental
+USD. The reason names the deterministic trigger.
+
+### Tests
+
+Offline: routine work never escalates; deterministic triggers; at most
+`max_attempts`; infrastructure never escalates; cost cap; allowlist,
+candidate and consent gates; validation; usage-log cost accounting;
+notifier dedup.

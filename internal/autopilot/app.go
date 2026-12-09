@@ -1179,6 +1179,9 @@ func (a *App) beginIssue(issue Issue, queue []int) error {
 		s.RemoteNotified = false
 		s.RemoteReminderAt = time.Time{}
 		s.OOMCount = 0
+		// Per-issue escalation records reset with every issue (issue
+		// #113): the attempt/cost bound is per issue per role.
+		s.Escalations = nil
 		// Per-issue research gate and alert episode reset with every issue
 		// (issue #64): a new task starts without a research-required flag,
 		// a degradation or a failure-alert episode.
@@ -1337,6 +1340,65 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		// action is ever replayed by the router.
 		profile = candidateProfile(profile, *decision.Selected)
 	}
+	// Model escalation (issue #113): after validated QUALITY failures
+	// (repeated phase failures, structured review rejection, exhausted
+	// context) the configured chain may promote a stronger model for THIS
+	// session only — never for infrastructure failures, never beyond
+	// max_attempts / max_incremental_usd, never to a model the operator did
+	// not allow. The decision (reason, model) is recorded durably; the
+	// request-boundary budget admission (#110) and project consent (#112)
+	// still apply to any promoted cloud model. Exhaustion notifies the
+	// operator once.
+	escRec := EscalationRecord{}
+	escalated := false
+	escStart := time.Time{}
+	if profile.Escalation != nil {
+		class := FailureExecution
+		if s.OOMCount >= 1 {
+			class = FailureOOM
+		}
+		model, rec, reason, ok := PlanEscalation(a.cfg, s, role, class)
+		escRec = rec
+		if ok {
+			escStart = time.Now().UTC()
+			log.Printf("escalation [%s]: %s -> %s", role, reason, model)
+			if len(profile.Candidates) > 0 {
+				// Candidate mode: pin the session to the matching
+				// candidate (its consent gate was verified by the engine).
+				for _, c := range profile.Candidates {
+					if c.Model == model {
+						profile = candidateProfile(profile, resolveOneCandidate(a.cfg, c))
+						escalated = true
+					}
+				}
+			} else {
+				profile.ID = model
+				escalated = true
+			}
+			a.update(func(st *State) {
+				if st.Escalations == nil {
+					st.Escalations = map[string]*EscalationRecord{}
+				}
+				cp := escRec
+				st.Escalations[role] = &cp
+			})
+		} else if strings.HasPrefix(reason, "escalation attempts exhausted") {
+			// Notify once per exhaustion episode; recovery stays resumable
+			// (no retries are bypassed, the work simply waits on the
+			// existing retry/block path).
+			if prev, has := s.Escalations[role]; (has && prev != nil && !prev.ExhaustedNotified) || !has {
+				a.notify(fmt.Sprintf("Escalation exhausted for role %q on issue #%d: %s. Recovery continues on the configured model.", role, s.Issue.Number, reason))
+				a.update(func(st *State) {
+					if st.Escalations == nil {
+						st.Escalations = map[string]*EscalationRecord{}
+					}
+					cp := recOf(s, role)
+					cp.ExhaustedNotified = true
+					st.Escalations[role] = &cp
+				})
+			}
+		}
+	}
 	// Session jsonl path is computed up front so both the pre-flight-unreachable
 	// fallback and the post-run fallback write into the same per-issue file.
 	session := time.Now().UTC().Format("20060102T150405.000000000")
@@ -1432,6 +1494,17 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	sessionCfg := a.cfg
 	sessionCfg.IssueNumber = s.Issue.Number
 	res := RunPi(ctx, sessionCfg, dir, role, PiProviderKey(profile), profile.ID, profile.Thinking, prompt, path, evidencePath, alerts, readOnly)
+	if escalated && !escStart.IsZero() {
+		// Incremental cost bound (issue #113): the escalated session's
+		// recorded usage spend accrues to the durable escalation record so
+		// the next escalation respects max_incremental_usd.
+		cost := usageCostSinceUSD(a.cfg, role, escStart)
+		a.update(func(st *State) {
+			if r := st.Escalations[role]; r != nil {
+				r.IncrementalUSD += cost
+			}
+		})
+	}
 	a.recordSessionHealth(profile, res.Err, ctx)
 	if res.Err == nil {
 		return res, nil
