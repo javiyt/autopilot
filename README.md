@@ -468,6 +468,14 @@ as the source of truth for behavior:
   exclusion), worktree containment, symlink safety, secret exclusion and
   revision/worktree staleness guards. No embeddings, no extra LLM calls.
   Offline CLI: `pi-autopilot repo-search <dir> <query...>`. Default off.
+- **[Knowledge caching](docs/knowledge-cache.md)** — opt-in
+  `knowledge_cache` (issue #144): bounded per-project metadata store with
+  provenance and revision/content hashes (digests and references only, no
+  raw source), session-scoped compact references for repeated unchanged
+  reads, strict invalidation on revision/content/config changes, and
+  diff-bound verification that is never reused as proof for a new diff.
+  Benchmark offline with `pi-autopilot knowledge-cache-benchmark`.
+  Default off.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

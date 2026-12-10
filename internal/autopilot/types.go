@@ -214,6 +214,12 @@ type Config struct {
 	// search with explicit ranged expansion. No embeddings, no LLM calls.
 	// Default off: existing tools keep the full search surface.
 	RepoIndex RepoIndexConfig `yaml:"repo_index,omitempty"`
+	// KnowledgeCache opts IN to bounded per-project repository knowledge
+	// caching (issue #144): digests and references only (never raw source),
+	// session-scoped compact references for repeated unchanged reads, and
+	// strict invalidation on revision/content/config changes. Verification
+	// entries stay diff-bound. Default off: no cross-phase read reuse.
+	KnowledgeCache KnowledgeCacheConfig `yaml:"knowledge_cache,omitempty"`
 	// ContextArtifacts opts IN to structured context artifacts (issue
 	// #140): versioned, schema-validated, deterministic handoff context for
 	// fresh Pi sessions — bounded summaries plus retrievable evidence
@@ -548,6 +554,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidateRepoIndex(cfg.RepoIndex); err != nil {
+		return cfg, err
+	}
+	if err := ValidateKnowledgeCache(cfg.KnowledgeCache); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {
