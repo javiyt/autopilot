@@ -209,6 +209,11 @@ type Config struct {
 	// warm-up requests are ever sent. Default off: legacy handoff-first
 	// prompt order, byte-identical.
 	PrefixCache PrefixCacheConfig `yaml:"prefix_cache,omitempty"`
+	// RepoIndex opts IN to the deterministic repository index (issue
+	// #143): git-tracked paths, Go AST symbols/imports and bounded ranked
+	// search with explicit ranged expansion. No embeddings, no LLM calls.
+	// Default off: existing tools keep the full search surface.
+	RepoIndex RepoIndexConfig `yaml:"repo_index,omitempty"`
 	// ContextArtifacts opts IN to structured context artifacts (issue
 	// #140): versioned, schema-validated, deterministic handoff context for
 	// fresh Pi sessions — bounded summaries plus retrievable evidence
@@ -540,6 +545,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidatePrefixCache(cfg.PrefixCache); err != nil {
+		return cfg, err
+	}
+	if err := ValidateRepoIndex(cfg.RepoIndex); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {

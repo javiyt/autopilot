@@ -461,6 +461,13 @@ as the source of truth for behavior:
   for absolute uncached-token/cost measurement. No warm-up requests; never
   fabricated cache hits. Benchmark offline with
   `pi-autopilot prefix-cache-benchmark`. Default off — legacy order kept.
+- **[Repository index](docs/repository-index.md)** — opt-in
+  `repo_index` (issue #143): deterministic project-scoped index over
+  git-tracked paths with Go AST symbols/imports, bounded ranked search
+  with line references, explicit ranged expansion (ranking is never a hard
+  exclusion), worktree containment, symlink safety, secret exclusion and
+  revision/worktree staleness guards. No embeddings, no extra LLM calls.
+  Offline CLI: `pi-autopilot repo-search <dir> <query...>`. Default off.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

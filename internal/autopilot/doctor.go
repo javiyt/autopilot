@@ -47,6 +47,12 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	lines = append(lines, ContextProfilesDiagnostics(cfg)...)
 	lines = append(lines, CompactionPolicyDiagnostics(cfg)...)
 	lines = append(lines, PrefixCacheDiagnostics(cfg)...)
+	if cfg.RepoIndex.Enabled {
+		lines = append(lines, fmt.Sprintf("repo-index: enabled (schema v%d, max-files %d, skip-dirs %v)",
+			cfg.RepoIndex.Version, cfg.RepoIndex.MaxFiles, cfg.RepoIndex.SkipDirs))
+	} else {
+		lines = append(lines, "repo-index: disabled (default: unbounded search surface)")
+	}
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err

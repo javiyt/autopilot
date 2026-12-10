@@ -689,6 +689,18 @@ telegram_chat_id: 0
 #   enabled: false
 #   version: 1                        # only 1 is supported
 
+# Deterministic repository index (issue #143, default off): project-scoped
+# index over git-tracked paths with Go AST symbols/imports and bounded
+# ranked search with line-referenced, explicitly expandable ranges.
+# Worktree containment, symlink safety, secret exclusion and staleness
+# guards. No embeddings, no LLM calls. CLI: repo-search <dir> <query...>
+# repo_index:
+#   enabled: false
+#   version: 1                        # only 1 is supported
+#   max_files: 20000                  # indexed file bound (0 = default)
+#   max_file_bytes: 1048576           # per-file indexing bound (0 = default)
+#   skip_dirs: [vendor, node_modules, .git, dist, build]   # optional override
+
 # Opt IN to structured context artifacts (issue #140). Default off:
 # the legacy concatenated handoff context stays byte-identical. When
 # enabled, each phase handoff persists a versioned context.json artifact
