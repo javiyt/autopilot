@@ -1731,13 +1731,15 @@ func (s *Supervisor) registryNextProject() {
 	if next == "" {
 		next = s.drainPlanner.Candidate()
 	}
+	if holder != "" {
+		s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), From: holder, To: next, Reason: "operator nextproject"}
+	}
 	s.mu.Unlock()
 	s.launchMu.Unlock()
 	if holder == "" {
 		s.notify("No active project to yield — the next candidate will start on its own: " + next)
 		return
 	}
-	s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), From: holder, To: next, Reason: "operator nextproject"}
 	s.notify(fmt.Sprintf("Safe yield requested for %s: the worker stops at its next checkpoint (durable state kept, lease released on return). Next candidate: %s.", holder, next))
 }
 
