@@ -105,6 +105,28 @@ check_commands:
 # config load (any/amd64/arm64), so a typo blocks config load.
 # check_arch: [any, arm64]
 
+# Optional per-project local_verify setup (issue #153): a GLOBAL default
+# block (or the same schema per project under projects[].local_verify).
+# Setup commands provision an isolated toolchain under the project's state
+# dir before local checks run — no controller-image change, no act.
+# Setup is repository code: a non-empty setup list requires the explicit
+# untrusted_setup_allowed opt-in. Any setup failure BLOCKS local_verify with
+# diagnostics (never a silent skip). Absent = legacy behavior.
+# local_verify:
+#   executor: native            # only "native" is supported
+#   environment_dir: ./toolchains   # relative to the project state dir
+#   untrusted_setup_allowed: true
+#   setup:
+#     - run: ./tools/install-jdk.sh "$VERIFY_ENV_DIR"
+#       once_per_cache_key: true
+#   env:
+#     JAVA_HOME: "${VERIFY_ENV_DIR}/jdk"
+#   checks:
+#     - ./gradlew --no-daemon test
+#   cache_key_files:
+#     - gradle/libs.versions.toml
+#   force_refresh: false         # opt out of the setup cache for a run
+
 # Optional remote-check runner (issue #9, AC-6). Dispatches a same-repo GitHub
 # Actions workflow on the exact head commit to satisfy checks the host recorded
 # BLOCKED (arch-mismatch). It is an operator-named, same-repo, SHA-pinned

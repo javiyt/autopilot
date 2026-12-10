@@ -43,6 +43,9 @@ type Project struct {
 	// entries (registry.json) carry no overrides and always inherit the
 	// global block, so no credential can reach the durable registry file.
 	WebResearch *WebResearchOverride `yaml:"web_research"`
+	// LocalVerify is the per-project local_verify block (issue #153).
+	// nil => inherit the global local_verify block verbatim.
+	LocalVerify *LocalVerifyBlock `yaml:"local_verify,omitempty"`
 }
 
 // InferenceBackend is a named inference endpoint that project model profiles
@@ -108,6 +111,12 @@ func validateProjects(cfg Config) error {
 		return fmt.Errorf("unsupported schema version %d: only 1 is supported", cfg.SchemaVersion)
 	}
 
+	// Global local_verify block (issue #153): validated in BOTH modes so a
+	// legacy config with an invalid block still fails loudly.
+	if err := ValidateLocalVerify("", cfg.LocalVerify, cfg.StateDir); err != nil {
+		return err
+	}
+
 	// No projects: legacy mode, nothing to validate here.
 	if len(cfg.Projects) == 0 {
 		// Still validate inference backends and workers if present.
@@ -171,6 +180,20 @@ func validateProjects(cfg Config) error {
 		// Priority must be >= 0
 		if p.Priority < 0 {
 			return fmt.Errorf("project %q: priority must be >= 0", id)
+		}
+
+		// local_verify block (issue #153): resolved against the project's own
+		// state dir so EnvironmentDir safety is checked where it lands.
+		lvStateDir := filepath.Join(cfg.StateDir, id)
+		if p.StateDir != "" {
+			if filepath.IsAbs(p.StateDir) {
+				lvStateDir = filepath.Clean(p.StateDir)
+			} else {
+				lvStateDir = filepath.Join(filepath.Dir(cfg.Path), p.StateDir)
+			}
+		}
+		if err := ValidateLocalVerify(id, p.LocalVerify, lvStateDir); err != nil {
+			return fmt.Errorf("projects[%d]: %w", i, err)
 		}
 
 		// StateDir validation
@@ -422,6 +445,16 @@ func (c Config) SelectProject(id string) (Config, error) {
 	}
 	if selected.AutoMerge != nil {
 		eff.AutoMerge = *selected.AutoMerge
+	}
+
+	// local_verify (issue #153): the project block overrides the global
+	// default wholesale; its checks list, when set, becomes the effective
+	// check commands for this project.
+	if selected.LocalVerify != nil {
+		eff.LocalVerify = selected.LocalVerify
+		if len(selected.LocalVerify.Checks) > 0 {
+			eff.CheckCommands = selected.LocalVerify.Checks
+		}
 	}
 
 	// StateDir: per-project or default <global state_dir>/<id>
