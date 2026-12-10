@@ -660,6 +660,20 @@ telegram_chat_id: 0
 #   enabled: false
 #   version: 1   # only 1 is supported; other versions are rejected
 
+# Opt IN to structured context artifacts (issue #140). Default off:
+# the legacy concatenated handoff context stays byte-identical. When
+# enabled, each phase handoff persists a versioned context.json artifact
+# (freshness anchors: run ID, base/head SHA, plan digest; bounded
+# acceptance criteria, assessment, decisions, changed files, blockers,
+# uncertainties, test counts + failing names, evidence references with
+# digests) and fresh Pi sessions receive that bounded block INSTEAD of
+# concatenated transcripts. Stale or missing artifacts are never silently
+# used — the session gets an explicit re-derive instruction. Benchmark:
+#     pi-autopilot context-benchmark
+# context_artifacts:
+#   enabled: false
+#   version: 1   # only 1 is supported; other versions are rejected
+
 # Opt IN to bounded tool output with on-demand artifact retrieval
 # (issue #139). Default off: prompt-embedded command outputs stay exactly
 # as today. When enabled, the supervisor's OWN command outputs embedded in
