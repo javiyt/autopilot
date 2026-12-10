@@ -417,7 +417,8 @@ as the source of truth for behavior:
 - **[Complexity & risk assessments](docs/complexity-assessment.md)** — the
   versioned, bounded-enum contract for task complexity and risk (issue #123):
   anchored dimensions, deterministic unknown-high-risk floors, distinct
-  triage/planner artifacts and the worked examples.
+  triage/planner artifacts, the worked examples and the opt-in adaptive
+  tier routing that consumes them (issue #126, default off).
 
 ## Linux Installation
 
