@@ -54,6 +54,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  run: optional -once to process one issue then exit")
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
+	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
 	fmt.Fprintln(os.Stderr, "  doctor: check local binaries and registered Pi models; with web_research.enabled also probes web provider connectivity/auth/schema and Pi registration (unavailable = failure, degraded = WARNING) (--brief: PATH-only, no auth/endpoints/model, fully offline)")
 	fmt.Fprintln(os.Stderr, "  setup: sync the managed (isolated) Pi installation from config.yaml and validate it")
 	fmt.Fprintln(os.Stderr, "  discover-chat: show Telegram chat IDs after sending /start to your bot")
@@ -668,6 +669,41 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Println(strings.TrimSpace(out))
+	case "metrics":
+		// Complexity outcome metrics (issue #127): read-only JSON export —
+		// ratings, routing, accounting and outcome; no source code, no
+		// prompts, no secrets. No argument exports every issue with durable
+		// records; one argument exports that issue.
+		state, err := autopilot.LoadState(filepath.Join(cfg.StateDir, "state.json"), cfg)
+		if err != nil {
+			log.Fatal(err)
+		}
+		issues := autopilot.ListMetricIssues(cfg)
+		if flags.NArg() > 0 {
+			n, cerr := strconv.Atoi(flags.Arg(0))
+			if cerr != nil || n <= 0 {
+				usage()
+				os.Exit(2)
+			}
+			issues = []int{n}
+		}
+		if len(issues) == 0 {
+			fmt.Println("[]")
+			return
+		}
+		reports := make([]autopilot.IssueMetrics, 0, len(issues))
+		for _, n := range issues {
+			m, mErr := autopilot.BuildIssueMetrics(cfg, state, n)
+			if mErr != nil {
+				log.Fatal(mErr)
+			}
+			reports = append(reports, m)
+		}
+		data, mErr := json.MarshalIndent(reports, "", "  ")
+		if mErr != nil {
+			log.Fatal(mErr)
+		}
+		fmt.Println(string(data))
 	case "setup":
 		// Idempotent: regenerating identical config.yaml bytes leaves the
 		// managed registry untouched; a previous registry is backed up to

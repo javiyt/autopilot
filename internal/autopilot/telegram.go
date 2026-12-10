@@ -352,7 +352,7 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Starting manual work on repo=%s, milestone=%s. The next issue(s) with label=%q will be processed.", repo, milestone, a.cfg.Label))
 	case "/help":
-		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/mainhealth: post-merge CI watchdog status (issue #75); /mainhealth resume overrides an incident (recorded)\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue\n/usage, /budget, /providers: usage, cloud budget and inference health reports (issue #114)\n/cloud on|off: allow/deny cloud inference for this project (privacy override; never widens configured scope)"
+		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/mainhealth: post-merge CI watchdog status (issue #75); /mainhealth resume overrides an incident (recorded)\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue\n/usage, /budget, /providers: usage, cloud budget and inference health reports (issue #114)\n/metrics [issue number|all]: read-only complexity/risk outcome metrics per issue (issue #127)\n/cloud on|off: allow/deny cloud inference for this project (privacy override; never widens configured scope)"
 		if a.multiMode {
 			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all, /add <alias> <owner/repo>, /stop <id>, /start <id>, /remove <id> [purge], /inspect <id>."
 		}
@@ -523,6 +523,46 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		// Usage/budget/health reports (issue #114): identities, tokens and
 		// money only — payloads never contain credentials or source code.
 		reply(a.USAGEReport())
+	case "/metrics":
+		// Complexity outcome metrics (issue #127): read-only inspection
+		// under the same Telegram authorization as every other command.
+		// /metrics = current issue, /metrics <n> = one issue, /metrics all =
+		// every issue with durable records. Ratings/models/counts only.
+		issue := a.snapshot().Issue.Number
+		switch strings.TrimSpace(rest) {
+		case "":
+			if issue == 0 {
+				reply("No issue is in flight. Use /metrics <issue number> or /metrics all.")
+				return
+			}
+		case "all":
+		default:
+			n, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err != nil || n <= 0 {
+				reply("Usage: /metrics [issue number | all]")
+				return
+			}
+			issue = n
+		}
+		st := a.snapshot()
+		issues := []int{issue}
+		if strings.TrimSpace(rest) == "all" {
+			issues = ListMetricIssues(a.cfg)
+			if len(issues) == 0 {
+				reply("No issue records found yet.")
+				return
+			}
+		}
+		var out strings.Builder
+		for _, n := range issues {
+			m, err := BuildIssueMetrics(a.cfg, st, n)
+			if err != nil {
+				reply(fmt.Sprintf("metrics unavailable for #%d: %v", n, err))
+				return
+			}
+			out.WriteString(FormatIssueMetrics(m) + "\n\n")
+		}
+		reply(strings.TrimRight(out.String(), "\n"))
 	case "/budget":
 		reply(FormatBudgetReport(BuildBudgetReport(a.cfg)))
 	case "/providers":
