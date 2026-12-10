@@ -176,6 +176,26 @@ func (a *App) handoffContext(s State) string {
 			context += "Earlier factual artifact: " + file + "\n"
 		}
 	}
+	// Preliminary complexity assessment (issue #124): the triage ratings
+	// travel with the run. They inform model tiers only — they never gate a
+	// stage, skip or close an issue — and the planner records the FINAL
+	// assessment separately (issue #125).
+	if ca, ok := a.LatestComplexityAssessment(s.Issue.Number, ComplexitySourceTriage); ok {
+		context += fmt.Sprintf("Preliminary complexity assessment (triage, schema v%d): complexity=%s risk=%s\n", ca.SchemaVersion, ca.Complexity, ca.Risk)
+		if len(ca.Evidence) > 0 {
+			context += "  evidence: " + strings.Join(ca.Evidence, "; ") + "\n"
+		}
+		if ca.Uncertainty != "" {
+			context += "  uncertainty: " + ca.Uncertainty + "\n"
+		}
+		context += "  Ratings are preliminary and informational — the investigation/planning stages produce the authoritative assessment.\n"
+	}
+	if ca, ok := a.LatestComplexityAssessment(s.Issue.Number, ComplexitySourcePlan); ok {
+		context += fmt.Sprintf("Final implementation assessment (planner, schema v%d): complexity=%s risk=%s\n", ca.SchemaVersion, ca.Complexity, ca.Risk)
+		if len(ca.Evidence) > 0 {
+			context += "  evidence: " + strings.Join(ca.Evidence, "; ") + "\n"
+		}
+	}
 	// Web research evidence (issue #63): the completed phase's bounded
 	// source records (query/URL, provider, retrieval timestamp, digest,
 	// short extracts) become citable in this fresh session WITHOUT injecting

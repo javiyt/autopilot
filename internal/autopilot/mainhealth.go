@@ -683,7 +683,7 @@ func (a *App) activateMainHealthRepair(ctx context.Context, s State, inc *mainHe
 		// classifies the attempt outcome on its next pass.
 		return nil
 	}
-	if err := a.beginIssue(Issue{Number: issue.Number, Title: issue.Title, Body: issue.Body, URL: issue.URL}, s.Queue); err != nil {
+	if err := a.beginIssue(ctx, Issue{Number: issue.Number, Title: issue.Title, Body: issue.Body, URL: issue.URL}, s.Queue); err != nil {
 		return err
 	}
 	a.notify(fmt.Sprintf("🔧 Main-health repair issue #%d activated: %s\nIncident: %s. Ordinary work stays suspended until the repair merge passes main's workflows.",

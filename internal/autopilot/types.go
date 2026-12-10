@@ -1047,16 +1047,23 @@ type State struct {
 	// TriagedSeen holds the open issue numbers the last full triage planned,
 	// and TriagedOrder the order that covered them. The work loop re-runs the
 	// LLM ordering only when the open set grows or the baseline is missing.
-	TriagedSeen          []int          `json:"triaged_seen,omitempty"`
-	TriagedOrder         []int          `json:"triaged_order,omitempty"`
-	BaseBranch           string         `json:"base_branch,omitempty"`
-	ReviewedFingerprint  string         `json:"reviewed_fingerprint,omitempty"`
-	PublishedFingerprint string         `json:"published_fingerprint,omitempty"`
-	PublishedSHA         string         `json:"published_sha,omitempty"`
-	CIStartedAt          time.Time      `json:"ci_started_at,omitempty"`
-	StageRuns            map[string]int `json:"stage_runs,omitempty"`
-	CIReruns             map[string]int `json:"ci_reruns,omitempty"`
-	CIRerunAt            time.Time      `json:"ci_rerun_at,omitempty"`
+	TriagedSeen  []int `json:"triaged_seen,omitempty"`
+	TriagedOrder []int `json:"triaged_order,omitempty"`
+	// TriagedComplexity holds the validated PRELIMINARY per-issue
+	// complexity/risk assessments from the latest triage (issue #124),
+	// emitted by the same triage LLM call. Informational only: it never
+	// gates ordering, skipping or closing, and the final implementation
+	// assessment is recorded separately at planning (issue #125). Additive:
+	// old state files load without the field.
+	TriagedComplexity    map[int]ComplexityAssessment `json:"triaged_complexity,omitempty"`
+	BaseBranch           string                       `json:"base_branch,omitempty"`
+	ReviewedFingerprint  string                       `json:"reviewed_fingerprint,omitempty"`
+	PublishedFingerprint string                       `json:"published_fingerprint,omitempty"`
+	PublishedSHA         string                       `json:"published_sha,omitempty"`
+	CIStartedAt          time.Time                    `json:"ci_started_at,omitempty"`
+	StageRuns            map[string]int               `json:"stage_runs,omitempty"`
+	CIReruns             map[string]int               `json:"ci_reruns,omitempty"`
+	CIRerunAt            time.Time                    `json:"ci_rerun_at,omitempty"`
 	// CIRunResetSHA is the published head for which the stuck-run replay
 	// (cancel + rerun of a check IN_PROGRESS beyond the wait window) already
 	// happened: one replay per head, then the wait window blocks again.

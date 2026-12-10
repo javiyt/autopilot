@@ -105,6 +105,36 @@ the issue worktree), schema version, source phase, evidence and revision
 reason. Re-assessments append a new attempt copy and move the canonical
 latest view; earlier attempts stay immutable.
 
+## Triage-produced preliminary assessments (#124)
+
+The regular triage LLM call — the same one that orders the queue — also
+returns a preliminary assessment per issue in the `assessments` array of
+its answer. **No extra model round trip is spent on classification:**
+
+- Go validates every entry against the schema above. Invalid entries
+  degrade to unknown/unknown with the reason recorded as evidence; they
+  are never silently treated as routine.
+- Missing evidence or any unknown dimension floors to unknown (the
+  deterministic policy floors of #123 apply). A vague issue therefore
+  rates unknown/uncertain, and a narrow auth-touching change rates low
+  complexity / high risk — it is never routed as routine.
+- Assessments never change the triage order, never justify skipping or
+  closing an issue, and stay separate from readiness, severity and the
+  scheduling priority labels.
+- Persistence: assessments ship in the stamped `triage/order-*.json`
+  artifact (per-issue `complexity`, `risk`, `assessment_evidence`,
+  `assessment_uncertainty` fields) and in `state.json` as
+  `triaged_complexity`. When the issue starts, `beginIssue` materializes
+  the preliminary record as `complexity-triage.json` (immutable attempt
+  copy included), and the handoff context offered to fresh sessions cites
+  it. An issue without a stored assessment gets no artifact — unknown
+  stays unknown.
+- The planner's FINAL assessment (#125) is recorded separately as
+  `complexity-plan.json`; the preliminary triage view never overwrites it.
+- Consumers: preliminary ratings may only inform investigation/planning
+  model tiers once adaptive routing (#126) is explicitly enabled. With
+  fixed-model configuration nothing changes.
+
 ## Worked examples (fixtures in `internal/autopilot/testdata/complexity/`)
 
 | Fixture | Outcome | Lesson |

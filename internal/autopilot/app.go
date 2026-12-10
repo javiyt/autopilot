@@ -618,7 +618,7 @@ func (a *App) Work(ctx context.Context, once bool) error {
 			if initialIssue == 0 {
 				initialIssue = head.Number
 			}
-			if err := a.beginIssue(head, queue); err != nil {
+			if err := a.beginIssue(ctx, head, queue); err != nil {
 				return err
 			}
 			continue
@@ -1186,7 +1186,7 @@ func (a *App) projectCtx() ProjectCtx {
 // beginIssue resets every per-issue counter and moves the supervisor to the
 // first delivery stage. The triage queue is persisted so a restarted service
 // knows what follows the current task.
-func (a *App) beginIssue(issue Issue, queue []int) error {
+func (a *App) beginIssue(ctx context.Context, issue Issue, queue []int) error {
 	var runID string
 	err := a.update(func(s *State) {
 		s.Issue = issue
@@ -1250,6 +1250,16 @@ func (a *App) beginIssue(issue Issue, queue []int) error {
 			pending = nil
 		}
 		a.execLeaseMark(issue.Number, runID, "repository_setup", pending)
+	}
+	// Materialize the preliminary triage assessment as this issue's durable
+	// complexity artifact (issue #124), so fresh sessions and later phases
+	// can cite it. Best effort: a failure never blocks the run — an
+	// unreadable assessment is unknown, never an implicit rating.
+	if prelim := a.snapshot().TriagedComplexity[issue.Number]; prelim.SchemaVersion != 0 {
+		if err := a.RecordComplexityAssessment(ctx, a.snapshot(), ComplexitySourceTriage,
+			"preliminary triage assessment carried into the run", prelim); err != nil {
+			log.Printf("complexity: triage assessment for #%d not recorded: %v", issue.Number, err)
+		}
 	}
 	a.notify(fmt.Sprintf("Started issue #%d: %s\n%s\nQueue: %s", issue.Number, issue.Title, issue.URL, queueSummary(queue)))
 	return nil
