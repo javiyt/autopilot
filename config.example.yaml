@@ -602,6 +602,52 @@ telegram_chat_id: 0
 # `pi-autopilot context-audit -attribution`). Default off; sizes and counts
 # only — prompts, tool contents and credentials are never stored.
 # token_attribution: false
+
+# Opt IN to provider-aware context optimization profiles (issue #137).
+# Versioned and validated at load — unsupported versions or budgets that
+# can never fit are rejected, never silently accepted. Default off:
+# legacy behavior is byte-identical (no budget, no validation).
+#
+# IMPORTANT: these are OPTIMIZATION TARGETS and policy limits, NOT model
+# capability limits. `hard_context_limit` is the admission boundary: a
+# request whose estimated input plus output/reasoning reserves cannot fit
+# is refused BEFORE transmission (never sent oversized). `target_input_tokens`
+# is a goal: exceeding it logs a warning, never fails the stage.
+#
+# context_profiles:
+#   enabled: true
+#   version: 1                      # only 1 is supported
+#   default:                        # local-class base budget (illustrative 32K target)
+#     target_input_tokens: 32768
+#     hard_context_limit: 65536
+#     output_reserve_tokens: 4096
+#     reasoning_reserve_tokens: 2048
+#     tool_output_budget_bytes: 24000
+#     handoff_budget_bytes: 8000
+#     compaction_threshold_tokens: 49152
+#   cloud:                          # INDEPENDENT cloud budget (auditable, never inferred)
+#     target_input_tokens: 65536
+#     hard_context_limit: 131072
+#     output_reserve_tokens: 8192
+#   profiles:                       # named overlays: field-level, zero = inherit
+#     small:
+#       target_input_tokens: 16384
+#     large:
+#       target_input_tokens: 65536
+#       hard_context_limit: 131072
+#     evidence:                     # larger authorized profile for evidence-heavy/high-risk work
+#       target_input_tokens: 65536
+#   overrides:                      # most specific match wins; ties → config order
+#     - {name: small, phase: triage}
+#     - {name: large, tier: high}
+#     - {name: evidence, tier: high, provider: cloud}
+#
+# models.<role>.context_window is optional declared model metadata
+# (cross-check only — the effective hard limit must fit inside it when
+# declared; undeclared windows are flagged by doctor, never guessed):
+# models:
+#   implement:
+#     context_window: 131072
 # telegram_commands_language: ""      # optional BCP 47 language code
 
 # Service secret file (issue #10): `pi-autopilot service install` writes the
