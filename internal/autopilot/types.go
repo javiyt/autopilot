@@ -104,6 +104,9 @@ type Config struct {
 	// Workers holds worker/resource policies. Validated and stored, but NOT
 	// enforced (no scheduling yet).
 	Workers Workers `yaml:"workers"`
+	// Scheduler is the opt-in repository scheduling policy (issue #117):
+	// absent = legacy parallel scheduling, byte-identical behavior.
+	Scheduler SchedulerConfig `yaml:"scheduler"`
 	// SelectedProjectID is set by SelectProject to the id of the selected
 	// project in multi mode. Empty in legacy mode. Not a YAML field.
 	SelectedProjectID string

@@ -768,6 +768,29 @@ telegram_chat_id: 0
 #   max_inference: 0 # >= 0, default 0 = unlimited; GLOBAL cap on concurrent Pi sessions across ALL backends (issue #20)
 #   max_local_jobs: 0 # >= 0, default 0 = unlimited; registry-wide cap on concurrent local check processes (issue #20)
 #
+# Repository scheduling policy (issue #117) — ABSENT = legacy parallel
+# scheduling, byte-identical behavior. priority_drain is the single-host
+# (e.g. Raspberry Pi) mode: ONE project at a time, drained in priority
+# order (LOWER integer = higher priority; absent = 0; ties follow stable
+# registry order). Opt-in; the cap covers ALL automated issue work.
+#
+# scheduler:
+#   strategy: priority_drain   # "" (default) | parallel | priority_drain
+#   max_active_projects: 1     # only valid with priority_drain; must be 1 or absent
+#   preemption:
+#     enabled: false           # opt-in; a strictly higher-priority project may
+#                              # take the slot at the next checkpoint (default off)
+#   poll:
+#     interval_seconds: 30            # bounded watcher check interval (1..86400)
+#     idle_interval_seconds: 300      # idle grace before the slot rotates;
+#                                     # also the idle polling period (1..86400)
+#     failure_backoff_seconds: 60     # pacing after an abnormal holder exit
+#   skip_blocked: true          # paused/blocked projects yield the slot (default true)
+#
+# Notes: workers.max_parallel > 1 contradicts priority_drain (rejected at
+# load); preemption and max_active_projects are rejected outside it. Docs:
+# docs/multi-project.md ("Priority-drain scheduling").
+#
 # ======================= MULTI-INSTANCE COORDINATION (issue #24) =======================
 #
 # ABSENT (below) = standalone mode, the explicit safe default: one host, one

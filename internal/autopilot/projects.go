@@ -304,6 +304,11 @@ func validateProjects(cfg Config) error {
 // validateInferenceAndWorkers validates the inference backends and workers
 // sections regardless of whether projects are present.
 func validateInferenceAndWorkers(cfg Config) error {
+	// Scheduler policy (issue #117): validated in BOTH modes so a legacy
+	// config with an invalid scheduler section still fails loudly.
+	if err := validateScheduler(cfg); err != nil {
+		return err
+	}
 	// Validate inference backends
 	seenBackends := map[string]int{}
 	for i, b := range cfg.Inference.Backends {
