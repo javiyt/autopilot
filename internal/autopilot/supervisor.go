@@ -107,6 +107,19 @@ type Supervisor struct {
 	// slot is granted (issue #118). ok=false means "no result" and never
 	// blocks the slot (the claim gate fails closed on its own).
 	queueProbe func(ctx context.Context, projectID string) (ProbeResult, bool)
+	// Exclusive execution lease (issue #119): nil unless
+	// scheduler.strategy == "priority_drain". The durable record names the
+	// slot holder (project, issue/run, stage, checkpoint, pending work,
+	// switch reason); execEpoch is the in-memory fencing token of the
+	// CURRENT acquisition (0 = free), read lock-free by runner fence hooks.
+	// pendingExecRelease (under mu) carries the documented checkpoint of a
+	// cancel-in-flight handoff: the release runs only once the holder's
+	// Work goroutine has returned (mutating subprocesses stopped, state
+	// persisted) — never mid-commit, push or merge.
+	execLease    *ExecLease
+	execEpoch    atomic.Uint64
+	execHolderID string // under mu: project currently holding the live epoch
+	pendingExec  *execRelease
 	// launchWork is the runner-Work seam (tests inject a stub so drain
 	// scheduling needs no git/gh/pi). Nil = (*App).Work.
 	launchWork func(ctx context.Context, once bool, a *App) error
@@ -257,6 +270,15 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		s.queueProbe = func(ctx context.Context, id string) (ProbeResult, bool) {
 			return probeSupervisorProject(ctx, cfg, snap, id)
 		}
+		// Issue #119: the durable exclusive execution lease. Drain is
+		// single-host by construction (validateScheduler refuses
+		// coordination.mode: distributed with priority_drain), so the owner
+		// identity is the host name — metadata only, never a secret.
+		host, herr := os.Hostname()
+		if herr != nil || host == "" {
+			host = "unknown-host"
+		}
+		s.execLease = NewExecLease(cfg.StateDir, host)
 	}
 	for _, id := range active {
 		if err := s.launchProject(id); err != nil {
@@ -329,12 +351,25 @@ func (s *Supervisor) Work(ctx context.Context, _ bool) error {
 	s.workWG = new(sync.WaitGroup)
 	s.sem = make(chan struct{}, s.maxParallel)
 	s.runnerErrs = make(chan error, 16)
+	// Issue #119: a crashed process may have left the exclusive execution
+	// lease held. Reconcile it BEFORE any slot claim: a fresh process has no
+	// mutating workers, and the abandoned record tells the restart which
+	// external GitHub effects to reconcile first.
+	if s.execLease != nil {
+		rctx, cancel := context.WithTimeout(ctx, execOpTimeout)
+		s.reconcileExecLease(rctx)
+		cancel()
+	}
 	s.mu.Lock()
 	if s.drainPlanner != nil {
 		// Drain mode (issue #117): only the highest-priority eligible project
 		// starts; the watcher advances the slot as projects idle/exit.
 		if next := s.drainPlanner.Candidate(); next != "" {
-			if h, ok := s.runnerHandles[next]; ok {
+			// Issue #119: claim the exclusive execution lease before the
+			// runner starts (no mutating worker exists in a fresh process).
+			if err := s.acquireDrainSlotLocked(ctx, next, "drain start"); err != nil {
+				log.Printf("exec-lease: slot %s not started: %v", next, err)
+			} else if h, ok := s.runnerHandles[next]; ok {
 				s.startRunnerLocked(next, h)
 			}
 		}
@@ -372,11 +407,13 @@ func (s *Supervisor) Work(ctx context.Context, _ bool) error {
 		// contexts, bounded), wait for them to drain, then report.
 		s.cancelAllRunners()
 		s.waitRunners()
+		s.releaseExecLeaseShutdown()
 		s.releaseWorkState()
 		return fatal
 	}
 	s.cancelAllRunners()
 	s.waitRunners()
+	s.releaseExecLeaseShutdown()
 	s.releaseWorkState()
 	return ctx.Err()
 }
@@ -462,6 +499,10 @@ func (s *Supervisor) launchProject(id string) error {
 	app.multiMode = true      // registry-level commands are fail-close
 	app.pool = s.pool         // shared registry-wide backend pool (issue #20)
 	app.breakers = s.breakers // shared registry-wide health breakers (issue #111)
+	if s.execLease != nil {
+		// Issue #119: fence + mark the durable execution lease from the runner.
+		s.installExecLeaseHooks(app, id)
+	}
 
 	s.launchMu.Lock()
 	s.mu.Lock()
@@ -612,9 +653,21 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 				h.started = false
 				if h.preempted {
 					h.preempted = false
+					// Issue #119: the holder's mutating workers stopped and its
+					// state is durable — release the execution lease from the
+					// documented checkpoint recorded at handoff time.
+					if s.pendingExec != nil && s.pendingExec.id == id {
+						s.releaseExecLeaseLocked(id, s.pendingExec.reason, s.pendingExec.checkpoint)
+						s.pendingExec = nil
+					} else {
+						s.releaseExecLeaseLocked(id, "slot handoff", ExecCheckpointIssueBoundary)
+					}
 				} else {
 					exited = id
 					lastExit = time.Now()
+					// Issue #119: abnormal exit — the worker is gone, so free the
+					// lease from the crash checkpoint; the next holder reconciles.
+					s.releaseExecLeaseLocked(id, "abnormal exit", ExecCheckpointCrash)
 				}
 				h.cancel = nil
 				continue
@@ -635,11 +688,19 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 			}
 			if release && holder.cancel != nil {
 				lastReleased = holderID
+				// Issue #119: record the documented checkpoint of this handoff;
+				// the lease release itself is deferred until the holder's worker
+				// returns (done closed) — never mid-commit, push or merge.
+				checkpoint, reason := ExecCheckpointIssueBoundary, "drain handoff"
 				if s.drainSkipBlk && st == DrainBlocked {
 					// A paused/blocked project yields for the remainder of
 					// the pass (a fresh pass retries it).
+					checkpoint, reason = ExecCheckpointBlocked, "blocked project yield"
 					s.drainPlanner.MarkFailed(holderID)
+				} else if st == DrainIdle {
+					checkpoint, reason = ExecCheckpointDrained, "idle release"
 				}
+				s.pendingExec = &execRelease{id: holderID, checkpoint: checkpoint, reason: reason}
 				holder.preempted = true
 				holder.cancel()
 			}
@@ -684,11 +745,134 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 				// fresh pass so a transiently failing project is retried.
 				s.drainPlanner.ResetSkipsIfExhausted()
 			} else if h, ok := s.runnerHandles[next]; ok && !h.started {
-				s.startRunnerLocked(next, h)
+				// Issue #119: claim the exclusive execution lease BEFORE the
+				// runner starts. holder==nil here means every mutating worker has
+				// returned, so a foreign hold could only be stale — a busy
+				// refusal is logged and retried on the next tick.
+				reason := "drain switch"
+				if s.execEpoch.Load() == 0 {
+					reason = "drain start"
+				}
+				if err := s.acquireDrainSlotLocked(ctx, next, reason); err != nil {
+					log.Printf("exec-lease: slot %s not started: %v", next, err)
+				} else {
+					s.startRunnerLocked(next, h)
+				}
 			}
 		}
 		s.mu.Unlock()
 		s.launchMu.Unlock()
+	}
+}
+
+// execOpTimeout bounds every exec-lease file operation driven from a runner
+// or shutdown path (a healthy local disk answers in milliseconds).
+const execOpTimeout = 5 * time.Second
+
+// execRelease carries the documented checkpoint of a cancel-in-flight drain
+// handoff: the execution lease is released only once the holder's Work
+// goroutine has returned (mutating subprocesses stopped, state persisted).
+// Guarded by the Supervisor's mu.
+type execRelease struct {
+	id         string
+	checkpoint string
+	reason     string
+}
+
+// installExecLeaseHooks wires a runner to the supervisor's exclusive
+// execution lease (issue #119): fenceGate re-verifies the slot fence before
+// every irreversible GitHub mutation, and issue/stage transitions mark the
+// durable record best-effort. No-op semantics outside priority-drain
+// (execLease nil: the hooks are never installed).
+func (s *Supervisor) installExecLeaseHooks(a *App, id string) {
+	a.execLeaseFence = func(ctx context.Context) error {
+		return s.execLease.Verify(ctx, id, s.execEpoch.Load())
+	}
+	a.execLeaseMark = func(issue int, runID, stage string, pending []string) {
+		ep := s.execEpoch.Load()
+		if ep == 0 {
+			return // slot free: nothing to mark (transitions between holds)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), execOpTimeout)
+		defer cancel()
+		if err := s.execLease.Update(ctx, id, ep, issue, runID, stage, pending); err != nil {
+			log.Printf("exec-lease: %s: mark update failed: %v", id, err)
+		}
+	}
+}
+
+// reconcileExecLease frees a stale execution-lease hold left by a crashed
+// process at Work startup (issue #119). A fresh process cannot have mutating
+// workers, so the hold is unsafe to keep; the abandoned record (project,
+// issue, stage, pending work) is logged so the restart reconciles external
+// GitHub effects before resuming. Worktrees, untracked files, artifacts and
+// retry counters are never touched.
+func (s *Supervisor) reconcileExecLease(ctx context.Context) {
+	if s.execLease == nil {
+		return
+	}
+	prev, held, err := s.execLease.Reconcile(ctx, ExecCheckpointRestartReconcile)
+	if err != nil {
+		log.Printf("exec-lease: restart reconcile failed: %v", err)
+		return
+	}
+	if held {
+		log.Printf("exec-lease: reconciled stale hold by %s (issue=%d stage=%s pending=%v): reconcile external GitHub effects before resuming", prev.Project, prev.Issue, prev.Stage, prev.Pending)
+		s.notify(fmt.Sprintf("♻️ Execution lease reconciled after restart: %s held it (issue #%d, stage %s). Reconciling external effects before resuming.", prev.Project, prev.Issue, prev.Stage))
+	}
+}
+
+// acquireDrainSlotLocked claims the exclusive execution lease for id BEFORE
+// its runner starts (issue #119). Callers hold launchMu+mu and must have
+// established that no mutating worker is live (holder==nil), so a foreign
+// hold can only be a stale/crashed one — refused here as
+// *ExecLeaseBusyError and retried on the next watcher tick. On success the
+// epoch becomes the live fence (execHolderID under mu).
+func (s *Supervisor) acquireDrainSlotLocked(ctx context.Context, id, reason string) error {
+	if s.execLease == nil {
+		return nil
+	}
+	epoch, err := s.execLease.Acquire(ctx, id, reason)
+	if err != nil {
+		return err
+	}
+	s.execEpoch.Store(epoch)
+	s.execHolderID = id
+	return nil
+}
+
+// releaseExecLeaseLocked frees the execution lease for project (the live
+// epoch must match). Uses a bounded background context: the release is part
+// of the handoff/shutdown path, which must not fail on an already-dead
+// watcher context. Caller holds s.mu.
+func (s *Supervisor) releaseExecLeaseLocked(project, reason, checkpoint string) {
+	if s.execLease == nil || s.execEpoch.Load() == 0 || s.execHolderID != project {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), execOpTimeout)
+	defer cancel()
+	if err := s.execLease.Release(ctx, project, s.execEpoch.Load(), reason, checkpoint, ""); err != nil {
+		log.Printf("exec-lease: release for %s failed: %v", project, err)
+	}
+	s.execEpoch.Store(0)
+	s.execHolderID = ""
+}
+
+// releaseExecLeaseShutdown releases the lease at supervisor shutdown, AFTER
+// every runner's Work goroutine returned (waitRunners): mutating
+// subprocesses are stopped and recoverable state is durable, so the
+// "shutdown" checkpoint is a documented safe release.
+func (s *Supervisor) releaseExecLeaseShutdown() {
+	if s.execLease == nil {
+		return
+	}
+	s.mu.Lock()
+	id := s.execHolderID
+	s.mu.Unlock()
+	if id != "" {
+		s.mu.Lock()
+		s.releaseExecLeaseLocked(id, "supervisor shutdown", ExecCheckpointShutdown)
+		s.mu.Unlock()
 	}
 }
 
@@ -741,6 +925,12 @@ func (s *Supervisor) drainProject(id string) error {
 	s.mu.Lock()
 	if cur := s.runnerHandles[id]; cur == h {
 		s.dropRunnerLocked(id)
+	}
+	if s.execLease != nil && s.execHolderID == id {
+		// Issue #119: operator stop — the runner's worker returned and its
+		// state is durable; release the lease from the issue-boundary
+		// checkpoint so the next project may claim the slot.
+		s.releaseExecLeaseLocked(id, "operator stop", ExecCheckpointIssueBoundary)
 	}
 	s.mu.Unlock()
 	s.launchMu.Unlock()

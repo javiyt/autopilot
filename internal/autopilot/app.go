@@ -71,6 +71,15 @@ type App struct {
 	stageCancelMu   sync.Mutex
 	stageCancel     context.CancelFunc
 
+	// Exclusive execution lease (issue #119). The Supervisor installs both
+	// hooks in priority-drain mode; standalone/parallel runners keep nil
+	// (byte-identical legacy behavior). execLeaseFence is re-checked inside
+	// fenceGate before every irreversible GitHub mutation; execLeaseMark is
+	// a best-effort durable update of the lease record (issue/run/stage +
+	// pending queue) at issue boundaries and stage transitions.
+	execLeaseFence func(ctx context.Context) error
+	execLeaseMark  func(issue int, runID, stage string, pending []string)
+
 	// Main-health watchdog (issue #75). mhMu serializes every read/write of
 	// the durable watchdog state file (monitor goroutine, merge steps and
 	// Telegram commands all touch it). mhNow is the fake-clock seam for
@@ -773,6 +782,15 @@ func (a *App) fenceGate(ctx context.Context) error {
 		}
 		return fmt.Errorf("fenced: issue #%d lease unverifiable (coordination store error); no GitHub mutations: %v", s.Issue.Number, err)
 	}
+	// Exclusive execution lease (issue #119): in priority-drain mode the
+	// supervisor's slot lease is re-verified too — a takeover, reconcile or
+	// stale epoch fences the runner BEFORE any GitHub mutation, so two
+	// projects can never mutate concurrently even across a slot handoff.
+	if a.execLeaseFence != nil {
+		if err := a.execLeaseFence(ctx); err != nil {
+			return fmt.Errorf("fenced: exclusive execution lease: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -1127,7 +1145,7 @@ func (a *App) outageHost(phase string) string {
 }
 
 func (a *App) transition(phase string) error {
-	return a.update(func(s *State) {
+	err := a.update(func(s *State) {
 		s.Attempts[s.Phase] = 0
 		s.Phase, s.LastError, s.RecoveryPrompt = phase, "", ""
 		// Leaving a stage ends the already-done decision (PendingClose): a new
@@ -1144,6 +1162,19 @@ func (a *App) transition(phase string) error {
 		s.RemoteNotified = false
 		s.RemoteReminderAt = time.Time{}
 	})
+	if err != nil {
+		return err
+	}
+	// Execution-lease stage mark (issue #119, best effort, nil outside
+	// priority-drain): the durable record tracks the current stage so a
+	// restart or an operator can see exactly where the slot holder was.
+	if a.execLeaseMark != nil {
+		s := a.snapshot()
+		if s.Issue.Number != 0 {
+			a.execLeaseMark(s.Issue.Number, s.RunID, phase, nil)
+		}
+	}
+	return nil
 }
 
 // projectCtx returns the immutable per-project context by value (AC-7):
@@ -1156,11 +1187,13 @@ func (a *App) projectCtx() ProjectCtx {
 // first delivery stage. The triage queue is persisted so a restarted service
 // knows what follows the current task.
 func (a *App) beginIssue(issue Issue, queue []int) error {
+	var runID string
 	err := a.update(func(s *State) {
 		s.Issue = issue
 		// A new issue run gets a fresh durable run id so repeated attempts on
 		// the same issue number are distinguishable in state and handoffs.
 		s.RunID = newRunID()
+		runID = s.RunID
 		s.Phase = "repository_setup"
 		s.Repo = a.cfg.Repo
 		s.Milestone = a.cfg.Milestone
@@ -1203,6 +1236,21 @@ func (a *App) beginIssue(issue Issue, queue []int) error {
 		return err
 	}
 	a.checkout = filepath.Join(a.cfg.StateDir, "worktrees", fmt.Sprintf("issue-%d", issue.Number))
+	// Execution-lease claim mark (issue #119): the durable record names the
+	// active issue/run, the entry stage and the remaining queue as pending
+	// work (best effort, nil hook outside priority-drain).
+	if a.execLeaseMark != nil {
+		pending := make([]string, 0, len(queue))
+		for _, n := range queue {
+			if n != issue.Number {
+				pending = append(pending, strconv.Itoa(n))
+			}
+		}
+		if len(pending) == 0 {
+			pending = nil
+		}
+		a.execLeaseMark(issue.Number, runID, "repository_setup", pending)
+	}
 	a.notify(fmt.Sprintf("Started issue #%d: %s\n%s\nQueue: %s", issue.Number, issue.Title, issue.URL, queueSummary(queue)))
 	return nil
 }

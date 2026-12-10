@@ -475,3 +475,69 @@ repository.
   candidate scan is bounded by a visited set and an exhausted pass resets,
   so nothing is permanently skipped; retry deadlines and state are
   preserved (blocked issues are never marked completed).
+
+## Exclusive execution lease (issue #119)
+
+Priority drain enforces one active project **in process memory**. The
+exclusive execution lease (`internal/autopilot/execlease.go`) makes that
+exclusivity **durable and fenced** across the whole delivery pipeline —
+deterministic steps, issue stages and repair agents included — so a crash,
+a slot handoff or an operator stop can never produce overlapping mutating
+work between two repositories. Read-only monitoring (queue probes, CI
+watchdogs, reports) is not covered and may run concurrently.
+
+### The durable record
+
+`<global state dir>/exec_lease.json` (published atomically under a sibling
+flock; a corrupt record fails loudly, never silently frees the lease) holds:
+
+| Field | Meaning |
+| --- | --- |
+| `project` / `owner` | holder project id / supervisor identity (host, metadata only) |
+| `epoch` | fencing token — strictly increases on every acquisition, never resets |
+| `active` | `false` = free (the record keeps the last holder for observability) |
+| `issue` / `run_id` | the active issue number and its durable run id |
+| `stage` | the current stage/phase of the holder |
+| `checkpoint` | the documented checkpoint of the last release/handoff |
+| `pending` | pending work (remaining queue issue numbers) |
+| `reason` / `wait` | last switch/release reason and durable external wait |
+
+### Lifecycle rules
+
+- **Claim before start**: the Supervisor acquires the lease for a project
+  BEFORE its runner starts, and a foreign hold is refused
+  (`ExecLeaseBusyError`) — a new project is never claimed while the previous
+  one still has a mutating worker or recovery agent running.
+- **Fenced mutations**: every runner fence gate (git push, PR create/merge,
+  workflow dispatch, ruleset/project writes) re-verifies `project@epoch`
+  immediately before the GitHub call. A takeover, reconcile or stale epoch
+  aborts BEFORE any mutation — the lease is verified, never assumed.
+- **Safe release checkpoints only**: a release is accepted solely from a
+  documented checkpoint — `issue_boundary` (handoff/operator stop at an
+  issue boundary), `drained` (idle release), `blocked` (paused/blocked
+  yield), `shutdown` (supervisor stop after all workers returned),
+  `crash` (abnormal holder exit; the worker is already gone) or
+  `restart_reconcile` — or with a documented durable external wait
+  (`ci`, `manual`, `review`, `budget`). An arbitrary release is a
+  programming error and is rejected. The release always runs AFTER the
+  holder's mutating subprocesses stopped and its state was persisted —
+  never mid-commit, push or merge.
+- **Restart reconciliation**: a crashed process may leave the lease held.
+  The next `Work()` reconciles the stale hold first (a fresh process has no
+  mutating workers), logs/announces the abandoned project, issue, stage and
+  pending work, and the runner reconciles external GitHub effects (handoff
+  receipts, PR/merge state) through the existing resume machinery before
+  continuing. Worktrees, untracked files, artifacts, session receipts and
+  retry counters are never reset, cleaned or force-pushed by a switch.
+- **Shutdown/pause/cancellation**: bounded cancellation drains every worker
+  before the `shutdown` release; manual pause yields through the blocked
+  checkpoint; the operator `/stop` releases from `issue_boundary`.
+
+### Topology
+
+The lease is single-host by construction (one supervisor per registry
+root, guarded by `supervisor.lock`). `scheduler.strategy: priority_drain`
+combined with `coordination.mode: distributed` is **refused at config
+load**: a multi-host topology is rejected instead of being guarded by
+local locks across machines. Multi-instance deployments use
+`coordination.mode: distributed` (#24) without drain scheduling.
