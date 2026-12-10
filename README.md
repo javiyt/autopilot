@@ -432,6 +432,14 @@ as the source of truth for behavior:
   attribution (prompt/tool-output/conversation sizes reconciled against
   provider-reported usage, explicit unclassified residual, unique vs
   retransmitted split) exported via `pi-autopilot context-audit -attribution`.
+- **[Prompt & tool overhead](docs/prompt-tool-overhead.md)** — opt-in
+  fixed-overhead reduction (issue #138): versioned phase-specific prompt
+  templates with canonical serialization and a required-instruction guard,
+  declarative phase tool sets that can never widen permissions, and the
+  offline `pi-autopilot prompt-benchmark` (deterministic per-phase
+  overhead report; the v1 triage template measures ~-240 estimated tokens
+  per request). Default off — legacy prompts and tool allowlists stay
+  byte-identical for rollback.
 - **[Context optimization profiles](docs/context-profiles.md)** — opt-in
   provider-aware budgets (issue #137): versioned, validated targets and
   limits per provider class/phase/tier (`context_profiles.enabled: true`,

@@ -55,6 +55,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
 	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
+	fmt.Fprintln(os.Stderr, "  prompt-benchmark: print the offline prompt/tool fixed-overhead benchmark (issue #138); no config, no network, no inference")
 	fmt.Fprintln(os.Stderr, "  context-audit: print an offline context-growth and token-hotspot report (issue #135) from usage.jsonl + session logs; read-only, counts only (no prompts/arguments), no inference (-attribution also prints the issue #136 token attribution report)")
 	fmt.Fprintln(os.Stderr, "  doctor: check local binaries and registered Pi models; with web_research.enabled also probes web provider connectivity/auth/schema and Pi registration (unavailable = failure, degraded = WARNING) (--brief: PATH-only, no auth/endpoints/model, fully offline)")
 	fmt.Fprintln(os.Stderr, "  setup: sync the managed (isolated) Pi installation from config.yaml and validate it")
@@ -571,6 +572,14 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Println(out)
+		return
+	}
+
+	if action == "prompt-benchmark" {
+		// Prompt & tool overhead benchmark (issue #138): offline,
+		// deterministic per-phase fixed-overhead report. No network, no
+		// model calls, no repo content — runs without any config.
+		fmt.Print(autopilot.FormatPromptBenchmark())
 		return
 	}
 

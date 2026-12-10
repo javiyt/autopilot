@@ -193,8 +193,13 @@ type Config struct {
 	// oversized requests instead of transmitting them. Default off:
 	// legacy behavior is byte-identical (no budget, no validation).
 	ContextProfiles ContextProfilesConfig `yaml:"context_profiles,omitempty"`
-	ManualRepo      string                `yaml:"manual_repo,omitempty"`
-	ManualMilestone string                `yaml:"manual_milestone,omitempty"`
+	// PromptOptimization opts IN to the versioned phase-specific prompt
+	// templates and declarative phase tool sets (issue #138). Default
+	// off: today's prompts and tool allowlists are byte-identical, and the
+	// legacy templates stay available for rollback.
+	PromptOptimization PromptOptimizationConfig `yaml:"prompt_optimization,omitempty"`
+	ManualRepo         string                   `yaml:"manual_repo,omitempty"`
+	ManualMilestone    string                   `yaml:"manual_milestone,omitempty"`
 	// RequiredCheckGraceMinutes bounds how long unreported required checks
 	// (issue #42) may be tolerated after CI start before remediation acts.
 	RequiredCheckGraceMinutes int `yaml:"required_check_grace_minutes"`
@@ -496,6 +501,9 @@ func ReadConfig(path string) (Config, error) {
 	// Remote-check runner (issue #9, AC-6): workflow name and ref are
 	// validated; empty means the feature is off.
 	if err := ValidateContextProfiles(cfg); err != nil {
+		return cfg, err
+	}
+	if err := ValidatePromptOptimization(cfg); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {

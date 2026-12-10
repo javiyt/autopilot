@@ -648,6 +648,17 @@ telegram_chat_id: 0
 # models:
 #   implement:
 #     context_window: 131072
+
+# Opt IN to the versioned phase-specific prompt templates and declarative
+# phase tool sets (issue #138). Default off: today's prompts and tool
+# allowlists stay byte-identical (legacy templates remain the rollback).
+# When enabled, each Pi session's tool allowlist is intersected with the
+# phase declaration — never widened, never a new tool, capabilities pinned
+# by tests. Measure first with the offline benchmark:
+#     pi-autopilot prompt-benchmark
+# prompt_optimization:
+#   enabled: false
+#   version: 1   # only 1 is supported; other versions are rejected
 # telegram_commands_language: ""      # optional BCP 47 language code
 
 # Service secret file (issue #10): `pi-autopilot service install` writes the
