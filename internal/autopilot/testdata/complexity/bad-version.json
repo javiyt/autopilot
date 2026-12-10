@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "complexity": "low",
+  "risk": "low",
+  "complexity_dimensions": {
+    "scope_coupling": "low", "architectural_novelty": "low", "external_unknowns": "low",
+    "testability": "low", "migration_compat": "low"
+  },
+  "risk_dimensions": {
+    "auth_security": "low", "data_loss": "low", "public_contracts": "low",
+    "concurrency": "low", "production_deployment": "low", "financial_controls": "low"
+  },
+  "evidence": ["future schema version"]
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "complexity": "low",
+  "risk": "low",
+  "complexity_dimensions": {
+    "scope_coupling": "low",
+    "architectural_novelty": "low",
+    "external_unknowns": "low",
+    "testability": "low",
+    "migration_compat": "low"
+  },
+  "risk_dimensions": {
+    "auth_security": "low",
+    "data_loss": "low",
+    "public_contracts": "low",
+    "concurrency": "low",
+    "production_deployment": "low",
+    "financial_controls": "low"
+  },
+  "evidence": ["Issue asks to fix a typo in README.md", "Single markdown file, no code paths touched"],
+  "uncertainty": "None: the target file is named in the issue.",
+  "required_capabilities": ["local verification"],
+  "estimated_scope": "1 file, ~3 lines"
+}

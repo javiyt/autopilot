@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "complexity": "low",
+  "risk": "high",
+  "complexity_dimensions": {
+    "scope_coupling": "low",
+    "architectural_novelty": "low",
+    "external_unknowns": "low",
+    "testability": "low",
+    "migration_compat": "low"
+  },
+  "risk_dimensions": {
+    "auth_security": "high",
+    "data_loss": "low",
+    "public_contracts": "low",
+    "concurrency": "low",
+    "production_deployment": "low",
+    "financial_controls": "low"
+  },
+  "evidence": [
+    "Issue asks to change the admin-token comparison to a constant-time check",
+    "One line in the authentication path; a wrong change locks out operators"
+  ],
+  "uncertainty": "Whether the comparison covers the legacy single-bot token path is unstated.",
+  "required_capabilities": ["security review"],
+  "estimated_scope": "1 line, authentication path"
+}
