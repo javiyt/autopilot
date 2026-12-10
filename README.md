@@ -418,7 +418,15 @@ as the source of truth for behavior:
   versioned, bounded-enum contract for task complexity and risk (issue #123):
   anchored dimensions, deterministic unknown-high-risk floors, distinct
   triage/planner artifacts, the worked examples and the opt-in adaptive
-  tier routing that consumes them (issue #126, default off).
+  tier routing that consumes them (issue #126, default off) — plus the
+  read-only complexity outcome metrics (`/metrics`, `pi-autopilot metrics`)
+  that tie assessments to observed delivery (issue #127).
+- **[Telegram command registration](docs/telegram-commands.md)** — every
+  supported command is registered automatically with Telegram's native
+  command menu (`setMyCommands`, issue #128): one authoritative registry
+  drives `/help`, the menu and the dispatch-coverage guard tests; the sync is
+  idempotent, lease-holder-only, bounded and never blocks development; opt
+  out with `telegram_commands_disabled: true`.
 
 ## Linux Installation
 

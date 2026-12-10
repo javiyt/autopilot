@@ -168,8 +168,15 @@ type Config struct {
 	AllowedModels    []string    `yaml:"allowed_models"`
 	TelegramChatID   int64       `yaml:"telegram_chat_id"`
 	AuthorizedUserID int64       `yaml:"authorized_user_id,omitempty"`
-	ManualRepo       string      `yaml:"manual_repo,omitempty"`
-	ManualMilestone  string      `yaml:"manual_milestone,omitempty"`
+	// TelegramCommandsDisabled opts OUT of native command-menu
+	// synchronization (issue #128): with setMyCommands disabled the bot
+	// works exactly as before — textual commands only, no menu registration.
+	TelegramCommandsDisabled bool `yaml:"telegram_commands_disabled,omitempty"`
+	// TelegramCommandsLanguage sets the optional BCP 47 language code for
+	// command registration (empty = Telegram default).
+	TelegramCommandsLanguage string `yaml:"telegram_commands_language,omitempty"`
+	ManualRepo               string `yaml:"manual_repo,omitempty"`
+	ManualMilestone          string `yaml:"manual_milestone,omitempty"`
 	// RequiredCheckGraceMinutes bounds how long unreported required checks
 	// (issue #42) may be tolerated after CI start before remediation acts.
 	RequiredCheckGraceMinutes int `yaml:"required_check_grace_minutes"`

@@ -584,6 +584,18 @@ allowed_models:
 # Get this by running: ./pi-autopilot discover-chat
 telegram_chat_id: 0
 
+# Native command menu (issue #128): every supported command is registered
+# automatically with Telegram (setMyCommands) when the bot starts, so
+# operators discover commands from Telegram's native menu — no BotFather
+# configuration needed. Synchronization is idempotent (getMyCommands drift
+# check first), bounded and never blocks development. The owning controller
+# (the Supervisor in multi-project mode) is the only instance that
+# registers; unauthorized chats still cannot execute anything. Disabled or
+# feature-flagged-off commands (e.g. /use without allowed_models) are never
+# advertised.
+# telegram_commands_disabled: false   # opt out of menu registration
+# telegram_commands_language: ""      # optional BCP 47 language code
+
 # Service secret file (issue #10): `pi-autopilot service install` writes the
 # bot token to <state_dir>/service-secrets.env (mode 0600), referenced by the
 # service unit — never inlined in the unit. Re-install rewrites only the token

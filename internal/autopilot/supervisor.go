@@ -1808,6 +1808,10 @@ func (s *Supervisor) poll(ctx context.Context) {
 				continue
 			}
 		}
+		// Native command menu (issue #128): the supervisor owns the bot and
+		// is the ONLY controller that registers the registry-wide menu. The
+		// call sits behind the poll-lease gate, is bounded and non-fatal.
+		s.telegram.SyncCommandMenuOnce(ctx, &App{cfg: s.cfg}, true)
 		pollCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var updates []telegramUpdate
 		err := s.telegram.request(pollCtx, "getUpdates", map[string]any{
