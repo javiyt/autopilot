@@ -45,6 +45,7 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	// Effective context profiles (issue #137): offline diagnostics of the
 	// resolved budgets per role; a one-line notice when the feature is off.
 	lines = append(lines, ContextProfilesDiagnostics(cfg)...)
+	lines = append(lines, CompactionPolicyDiagnostics(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err

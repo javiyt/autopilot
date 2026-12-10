@@ -198,6 +198,11 @@ type Config struct {
 	// off: today's prompts and tool allowlists are byte-identical, and the
 	// legacy templates stay available for rollback.
 	PromptOptimization PromptOptimizationConfig `yaml:"prompt_optimization,omitempty"`
+	// CompactionPolicy opts IN to adaptive Pi context compaction policies
+	// (issue #141): deterministic evaluate-then-act decisions around Pi's
+	// built-in overflow recovery, with storm guards, economic tradeoff and
+	// a full compaction ledger. Default off: byte-identical behavior.
+	CompactionPolicy CompactionPolicyConfig `yaml:"compaction_policy,omitempty"`
 	// ContextArtifacts opts IN to structured context artifacts (issue
 	// #140): versioned, schema-validated, deterministic handoff context for
 	// fresh Pi sessions — bounded summaries plus retrievable evidence
@@ -523,6 +528,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidateContextArtifacts(cfg); err != nil {
+		return cfg, err
+	}
+	if err := ValidateCompactionPolicy(cfg); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {

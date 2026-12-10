@@ -660,6 +660,25 @@ telegram_chat_id: 0
 #   enabled: false
 #   version: 1   # only 1 is supported; other versions are rejected
 
+# Opt IN to adaptive Pi context compaction policies (issue #141).
+# Default off: byte-identical behavior. When enabled, each request
+# boundary evaluates a deterministic policy (admission safety, storm
+# guards, economic tradeoff, reserve band) over the #137 budget and
+# records EVERY decision — failures included — in <state>/compactions
+# .jsonl under the #108/#110 accounting discipline. Pi runs with
+# --no-extensions --no-session, so the supervisor-side managed adapter
+# is the documented safe alternative to Pi's own settings/hooks (none
+# of which apply to ephemeral runs); unsupported Pi config keys are
+# never written. Benchmark: pi-autopilot compaction-benchmark
+# compaction_policy:
+#   enabled: false
+#   version: 1                        # only 1 is supported
+#   max_compactions_per_session: 2    # storm guard (0 = 1)
+#   compaction_cooldown_seconds: 60   # minimum gap between attempts
+#   economic_tradeoff: true           # defer while repeated-input cost < charge
+#   estimated_compaction_input_tokens: 8000   # 0 = derive from context estimate
+#   cache_invalidation_percent: 100   # next-request cache-miss re-billing estimate
+
 # Opt IN to structured context artifacts (issue #140). Default off:
 # the legacy concatenated handoff context stays byte-identical. When
 # enabled, each phase handoff persists a versioned context.json artifact
