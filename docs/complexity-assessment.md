@@ -180,10 +180,58 @@ authoritative classification for implementation and review routing:
 | `underspecified.json` | unknown / unknown | one-sentence issue: honest unknown |
 | `bad-enum.json`, `bad-version.json`, `mismatch-overall.json`, `missing-dims.json`, `secret-evidence.json`, `not-json.txt`, `empty.json` | rejected → unknown | malformed output is unknown, never low |
 
+## Routing by assessed complexity and risk (#126)
+
+Opt-in per-role **tier routing** consumes the assessments above. A role
+profile gains a `tiers` block (`internal/autopilot/tiers.go`):
+
+```yaml
+models:
+  implement:
+    tiers:
+      enabled: true
+      unknown_policy: wait   # or: strongest
+      tiers:                 # weakest -> strongest
+        - name: economy
+          profile: {provider: mac-studio, id: Qwen3.8-4B-4bit}
+        - name: strong
+          profile: {provider: mac-studio, id: Qwen3.5-122B-4bit}
+```
+
+Deterministic rules (no LLM involvement, no inference spend to decide):
+
+| Assessment | Tier |
+|---|---|
+| low complexity AND low risk | weakest tier |
+| medium complexity or medium risk | middle tier (strongest when only two are configured) |
+| high complexity OR high risk | strongest tier — risk floors are never traded down |
+| unknown / invalid / stale | `unknown_policy`: **wait** (default, resumable pause) or **strongest** — never a cheap default |
+
+- **Sources per role**: investigate/plan/triage use the triage stream
+  (#124); implement/review use the planner's assessment (#125) and only
+  while it is fresh and bound to the current base SHA — a stale plan
+  assessment is treated as unknown, never reused blindly.
+- **Independent review floor**: the review role is bumped one tier above
+  its assessed strength whenever a stronger tier exists; review never runs
+  on the assessed tier itself.
+- **Precedence**: an explicit per-session `/use` override wins over tiers;
+  tiers win over the legacy role profile. Configurations without a `tiers`
+  block route exactly as before.
+- **No new egress**: the selected tier's profile flows through the
+  unchanged candidate router (#112) — consent, tariffs, budget,
+  circuit breakers, privacy gates and capacity all still apply, and the
+  effective tier, assessed ratings and rejection reasons are persisted per
+  attempt in `routing-decisions.jsonl` alongside the actual model.
+- **Escalation stays #113**: tier selection is not a second escalation
+  loop. Failure-driven promotion still runs through the role/tier profile's
+  bounded escalation chain, and infrastructure failures never count as
+  task-complexity evidence.
+
 ## Compatibility
 
 - Old artifacts (handoffs, reports, state files) are untouched — the
   contract only ADDS new files.
 - Fixed-model configuration behaves exactly as before; assessments have no
-  effect on routing until adaptive routing (#126) is explicitly enabled.
+  effect on routing until adaptive routing (#126) is explicitly enabled
+  (`models.<role>.tiers.enabled`).
 - No new configuration keys are introduced by #123.

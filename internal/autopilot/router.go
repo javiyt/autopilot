@@ -81,6 +81,13 @@ type RoutingDecision struct {
 	Selected     *ResolvedCandidate   `json:"selected,omitempty"`
 	Rejections   []CandidateRejection `json:"rejections,omitempty"`
 	DecidedAt    time.Time            `json:"decided_at"`
+	// Adaptive tier routing (issue #126): the effective tier, the assessed
+	// ratings and the assessment stream driving the candidate selection.
+	// Additive omitempty fields: legacy decision lines stay parseable.
+	Tier             string `json:"tier,omitempty"`
+	Complexity       string `json:"complexity,omitempty"`
+	Risk             string `json:"risk,omitempty"`
+	AssessmentSource string `json:"assessment_source,omitempty"`
 }
 
 // HasSelection reports whether a route was chosen.
@@ -109,6 +116,12 @@ type RouteOptions struct {
 	// outstanding reservations) micro-USD for a provider; the bool is false
 	// when the ledger is unavailable (fail closed: treat as exhausted).
 	CommittedMicro func(provider string) (micro int64, ok bool)
+	// Adaptive tier routing (issue #126): the effective tier and the
+	// assessment reference recorded per attempt. All optional.
+	Tier             string
+	Complexity       string
+	Risk             string
+	AssessmentSource string
 }
 
 // RouteStage evaluates the role's ordered candidates deterministically and
@@ -126,6 +139,11 @@ func RouteStage(cfg Config, role string, opts RouteOptions) RoutingDecision {
 		}
 	}
 	decision := RoutingDecision{Role: role, DecidedAt: time.Now().UTC()}
+	// Adaptive tier context (issue #126): recorded verbatim per attempt.
+	decision.Tier = opts.Tier
+	decision.Complexity = opts.Complexity
+	decision.Risk = opts.Risk
+	decision.AssessmentSource = opts.AssessmentSource
 	for i := range profile.Candidates {
 		c := profile.Candidates[i]
 		rc := resolveOneCandidate(cfg, c)

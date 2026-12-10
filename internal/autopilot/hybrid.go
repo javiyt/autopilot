@@ -256,12 +256,19 @@ func validateHybridInference(cfg Config) error {
 		if err := validateRoleCandidates(cfg, providers, "models."+role, profile.ID, profile.Candidates, nil, false); err != nil {
 			return err
 		}
+		// Adaptive tier contract (issue #126).
+		if err := validateModelTiers(cfg, providers, "models."+role, profile.Tiers); err != nil {
+			return err
+		}
 	}
 	// Per-project role overrides: cloud candidates additionally require the
 	// project's own cloud.enabled opt-in.
 	for i, p := range cfg.Projects {
 		for role, profile := range p.Models {
 			if err := validateRoleCandidates(cfg, providers, fmt.Sprintf("projects[%d] (%s) models.%s", i, p.ID, role), profile.ID, profile.Candidates, p.Cloud, true); err != nil {
+				return err
+			}
+			if err := validateModelTiers(cfg, providers, fmt.Sprintf("projects[%d] (%s) models.%s", i, p.ID, role), profile.Tiers); err != nil {
 				return err
 			}
 		}

@@ -1370,6 +1370,29 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		}()
 	}
 	profile := a.modelFor(s, role)
+	// Adaptive tier routing (issue #126): when the role carries an enabled
+	// tiers block, the validated assessment picks the cheapest suitable
+	// authorized tier BEFORE the session starts — triage ratings for
+	// investigation/planning, the fresh planner assessment for
+	// implementation/review. Unknown classification waits (or routes the
+	// strongest tier per policy); it never silently downgrades. The tier's
+	// profile then flows through the unchanged candidate routing, budget,
+	// consent, breaker and escalation machinery below.
+	tierDecision := TierDecision{}
+	adaptive := false
+	if a.AdaptiveTiers(s, role) {
+		td, ok := a.TierFor(ctx, s, role)
+		if ok {
+			adaptive = true
+			tierDecision = td
+			if td.Wait {
+				msg := fmt.Sprintf("adaptive tier routing paused: %s", td.Reason)
+				return PiResult{Err: errors.New(msg)}, &stageError{err: errors.New(msg),
+					preflight: &RemoteCheckResult{ProviderKey: "tiers", Status: StatusUnreachable, Message: td.Reason}}
+			}
+			profile = td.Tier.Profile
+		}
+	}
 	// Candidate routing (issue #112): when the role carries an ordered
 	// catalog candidate list, pick the route deterministically — consent,
 	// availability (circuit breakers), tariffs, committed budget and model
@@ -1379,10 +1402,24 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 	// NEXT session automatically. Without candidates, #21 behavior is
 	// unchanged.
 	routeCfg := a.sessionConfigFor(s)
+	if adaptive {
+		// RouteStage evaluates cfg.Models[role]: swap in the tier profile on a
+		// private copy so the shared config map is never mutated.
+		models := make(map[string]ModelProfile, len(routeCfg.Models))
+		for k, v := range routeCfg.Models {
+			models[k] = v
+		}
+		models[role] = profile
+		routeCfg.Models = models
+	}
 	if len(profile.Candidates) > 0 {
 		decision := RouteStage(routeCfg, role, RouteOptions{
-			Breakers:       a.breakers,
-			CommittedMicro: ledgerCommittedMicros(a.cfg),
+			Breakers:         a.breakers,
+			CommittedMicro:   ledgerCommittedMicros(a.cfg),
+			Tier:             tierDecision.Tier.Name,
+			Complexity:       string(tierDecision.Complexity),
+			Risk:             string(tierDecision.Risk),
+			AssessmentSource: tierDecision.Source,
 		})
 		recordRoutingDecision(a.cfg.StateDir, decision)
 		if !decision.HasSelection() {

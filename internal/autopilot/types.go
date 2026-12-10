@@ -54,6 +54,10 @@ type ModelProfile struct {
 	// profile's ID (the primary). Cloud candidates require the global and
 	// (per project) cloud gates. Empty = legacy single-model routing.
 	Candidates []ModelCandidate `yaml:"candidates"`
+	// Tiers is the optional adaptive complexity/risk tier routing (issue
+	// #126): opt-in per-phase tiers (economy/standard/strong) selected from
+	// the validated complexity assessments. Absent/disabled = legacy routing.
+	Tiers *ModelTiersConfig `yaml:"tiers"`
 }
 
 // WebSearch configures the optional pinned web-search extension (issue #7).
