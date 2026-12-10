@@ -426,3 +426,52 @@ per-project issue filters are unchanged; no model configuration or merge
 authorization changes. Note the backend pool's waiter tie-break (#20)
 serves a HIGHER integer first — that queue ordering is existing behavior
 and intentionally untouched; drain ordering follows the #117 convention.
+
+## Queue probe and eligibility classification (issue #118)
+
+Before the drain slot is granted, each enabled project's queue is probed
+deterministically (`internal/autopilot/eligibility.go`). The probe answers
+"can this repository actually advance right now?" — no LLM ever chooses a
+repository.
+
+### States
+
+| State | Meaning |
+| --- | --- |
+| `runnable` | at least one open, eligible issue exists |
+| `empty` | the fetch succeeded and no eligible open issue exists |
+| `blocked` | open issues exist but none is eligible (unresolved dependencies or exhausted retries) |
+| `paused` / `disabled` | operator pause / configuration — the queue is untouched |
+| `waiting_ci` / `waiting_manual` / `waiting_run` | the persisted run owns the project; no second issue is ever surfaced for it |
+| `waiting_inference` / `waiting_budget` | eligible work exists but a capacity gate is closed |
+| `unknown` | GitHub unreachable/failed/rate-limited — **never treated as empty** |
+
+### Contract
+
+- **Supported dependency contract only**: `parseIssueDeps` (triage.go) —
+  "Depends on #N", "Blocks #N", "Dependencies: #N" lists. Arbitrary
+  issue-body references (e.g. `**Related:** #8`) are never dependencies.
+  A dependency is UNRESOLVED while its target stays in the open set; it is
+  COMPLETE when the number leaves the open set (closed or gone), the same
+  rule the deterministic queue ordering uses — so dependency completion,
+  new issues, restored capacity or cleared gates make a waiting project
+  eligible again automatically.
+- **Failed or partial GitHub responses are never proof of an empty
+  queue**: any page failure classifies the project `unknown`. Scans are
+  bounded (default 20 pages) and cancellable.
+- **Rate-limit awareness**: results are cached per project with a freshness
+  bound (default 60s TTL); failures set a per-project backoff (default 30s)
+  during which the cached `unknown` is served without touching GitHub.
+  Snapshots are in-memory; a restart simply re-probes.
+- **Claim-time revalidation**: `RevalidateIssue` re-runs the bounded fetch
+  and the same dependency/retry/capacity rules IMMEDIATELY before a claim,
+  so a probe raced by closures or merges cannot start stale work. Any fetch
+  failure refuses the claim (fail closed).
+- **Drain integration**: in `priority_drain` mode the Supervisor consults
+  the probe before granting the slot: a `blocked` or `unknown` project does
+  NOT take the slot, so a blocked high-priority project cannot stall an
+  independent runnable lower-priority one (the skip policy applies). An
+  empty queue still gets the slot — the runner polls for new work. The
+  candidate scan is bounded by a visited set and an exhausted pass resets,
+  so nothing is permanently skipped; retry deadlines and state are
+  preserved (blocked issues are never marked completed).
