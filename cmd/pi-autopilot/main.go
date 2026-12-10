@@ -57,6 +57,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
 	fmt.Fprintln(os.Stderr, "  compaction-benchmark: print the offline adaptive-compaction-policy benchmark (issue #141); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  prefix-cache-benchmark: print the offline prefix-cache stability benchmark (issue #142); no network, no inference")
+	fmt.Fprintln(os.Stderr, "  repo-search <dir> <query...>: deterministic repository index search (issue #143); offline, no inference")
 	fmt.Fprintln(os.Stderr, "  context-benchmark: print the offline structured-context-artifact benchmark (issue #140); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-benchmark: print the offline bounded-tool-output benchmark (issue #139); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-output get|meta: retrieve stored tool-output artifacts on demand (issue #139): --scope --name [--from --to --filter]; read-only and size bounded")
@@ -601,6 +602,20 @@ func main() {
 			BaseMicroPerMTok:       3_000_000,
 			Provider:               "anthropic",
 		}))
+		return
+	}
+
+	if action == "repo-search" {
+		// Deterministic repository index search (issue #143): offline, no
+		// network, no inference. Usage: repo-search <dir> <query words...>
+		if len(os.Args) < 4 {
+			log.Fatal("usage: pi-autopilot repo-search <dir> <query words...>")
+		}
+		idx, err := autopilot.BuildRepoIndex(os.Args[2], autopilot.RepoIndexConfig{Version: autopilot.RepoIndexVersion})
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Print(autopilot.FormatRepoIndexBenchmark(idx, strings.Join(os.Args[3:], " ")))
 		return
 	}
 
