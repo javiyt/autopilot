@@ -712,6 +712,15 @@ telegram_chat_id: 0
 #   max_entries: 512                  # store entry bound (0 = default)
 #   max_bytes: 2097152                # serialized store bound (0 = default)
 
+# Deterministic call elimination (issue #145, default off): zero
+# inference where a deterministic operation already exists (status
+# polls, git bookkeeping, dependency checks, verification selection,
+# duplicate events, validated-evidence reuse). Required review and
+# security judgment are never skipped.
+# deterministic_calls:
+#   enabled: false
+#   version: 1                        # only 1 is supported
+
 # Opt IN to structured context artifacts (issue #140). Default off:
 # the legacy concatenated handoff context stays byte-identical. When
 # enabled, each phase handoff persists a versioned context.json artifact
