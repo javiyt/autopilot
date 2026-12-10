@@ -138,10 +138,20 @@ func checkEvidence(cmd, source, arch, commit, started, ended string, exitCode in
 }
 
 func runCheck(ctx context.Context, dir, cmd string, timeout time.Duration) checkResult {
+	return runCheckEnv(ctx, dir, cmd, timeout, nil)
+}
+
+// runCheckEnv runs one check like runCheck; when env is non-nil the child
+// process gets EXACTLY that environment (issue #153 isolated toolchains: no
+// controller credentials leak into toolchain scripts or check commands).
+func runCheckEnv(ctx context.Context, dir, cmd string, timeout time.Duration, env []string) checkResult {
 	checkCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c := exec.CommandContext(checkCtx, "sh", "-c", cmd)
 	c.Dir = dir
+	if env != nil {
+		c.Env = env
+	}
 	stdout, stderr := &limitedBuffer{limit: 2 << 20}, &limitedBuffer{limit: 2 << 20}
 	c.Stdout = stdout
 	c.Stderr = stderr
