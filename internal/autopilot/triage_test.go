@@ -477,7 +477,7 @@ func TestRestartRestoresRepoFromState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.beginIssue(Issue{Number: 7, Title: "x", URL: "https://github.com/owner/repo/issues/7"}, []int{7}); err != nil {
+	if err := a.beginIssue(context.Background(), Issue{Number: 7, Title: "x", URL: "https://github.com/owner/repo/issues/7"}, []int{7}); err != nil {
 		t.Fatal(err)
 	}
 	a.Close()
@@ -513,7 +513,7 @@ func TestEnterNoWorkNotifiesOnceState(t *testing.T) {
 		t.Fatalf("second call must keep no_work: phase %q", s.Phase)
 	}
 	// Starting an issue clears the flag so a later empty queue notifies again.
-	if err := a.beginIssue(Issue{Number: 5, Title: "x"}, []int{5}); err != nil {
+	if err := a.beginIssue(context.Background(), Issue{Number: 5, Title: "x"}, []int{5}); err != nil {
 		t.Fatal(err)
 	}
 	s = a.snapshot()

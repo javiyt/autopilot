@@ -587,7 +587,7 @@ func TestBeginIssueResetsResearchGate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.beginIssue(Issue{Number: 77, Title: "New task"}, nil); err != nil {
+	if err := app.beginIssue(context.Background(), Issue{Number: 77, Title: "New task"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	s := app.snapshot()

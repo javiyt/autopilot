@@ -409,6 +409,63 @@ type triageOrderEntry struct {
 type triageAnswer struct {
 	Assignments []triageAssignment `json:"assignments"`
 	Order       []triageOrderEntry `json:"order"`
+	// Assessments carries the preliminary per-issue complexity/risk
+	// ratings emitted by the SAME triage call (issue #124): no extra LLM
+	// round trip is spent on classification.
+	Assessments []triageAssessmentEntry `json:"assessments"`
+}
+
+// triageAssessmentEntry is the model-side form of one preliminary
+// complexity/risk assessment (issue #123 schema, triage source). Go
+// validates and floors it; the model never selects providers or models.
+type triageAssessmentEntry struct {
+	N          int `json:"n"`
+	Complexity struct {
+		ScopeCoupling        ComplexityRating `json:"scope_coupling"`
+		ArchitecturalNovelty ComplexityRating `json:"architectural_novelty"`
+		ExternalUnknowns     ComplexityRating `json:"external_unknowns"`
+		Testability          ComplexityRating `json:"testability"`
+		MigrationCompat      ComplexityRating `json:"migration_compat"`
+	} `json:"complexity"`
+	Risk struct {
+		AuthSecurity         RiskRating `json:"auth_security"`
+		DataLoss             RiskRating `json:"data_loss"`
+		PublicContracts      RiskRating `json:"public_contracts"`
+		Concurrency          RiskRating `json:"concurrency"`
+		ProductionDeployment RiskRating `json:"production_deployment"`
+		FinancialControls    RiskRating `json:"financial_controls"`
+	} `json:"risk"`
+	Evidence    []string `json:"evidence"`
+	Uncertainty string   `json:"uncertainty"`
+}
+
+// buildTriageAssessment validates one model-side entry into the full
+// contract. A valid entry gets its overall ratings from the deterministic
+// floors (max of dimensions; missing evidence or any unknown dimension ->
+// unknown). An invalid entry degrades to unknown/unknown WITH the reason
+// recorded as its evidence — invalid assessments are never silently treated
+// as routine (issue #124).
+func buildTriageAssessment(e triageAssessmentEntry) ComplexityAssessment {
+	a := ComplexityAssessment{SchemaVersion: ComplexitySchemaVersion}
+	a.ComplexityDimensions = ComplexityDimensions{
+		ScopeCoupling: e.Complexity.ScopeCoupling, ArchitecturalNovelty: e.Complexity.ArchitecturalNovelty,
+		ExternalUnknowns: e.Complexity.ExternalUnknowns, Testability: e.Complexity.Testability,
+		MigrationCompat: e.Complexity.MigrationCompat,
+	}
+	a.RiskDimensions = RiskDimensions{
+		AuthSecurity: e.Risk.AuthSecurity, DataLoss: e.Risk.DataLoss,
+		PublicContracts: e.Risk.PublicContracts, Concurrency: e.Risk.Concurrency,
+		ProductionDeployment: e.Risk.ProductionDeployment, FinancialControls: e.Risk.FinancialControls,
+	}
+	a.Evidence = e.Evidence
+	a.Uncertainty = e.Uncertainty
+	a.Complexity, a.Risk = assessmentFloor(a)
+	if err := ValidateComplexityAssessment(a); err != nil {
+		bad := unknownAssessment()
+		bad.Evidence = []string{truncate("invalid preliminary assessment: "+err.Error(), maxEvidenceItemLen)}
+		return bad
+	}
+	return a
 }
 
 // QueuePlan is the planned execution order together with the facts the
@@ -423,6 +480,12 @@ type QueuePlan struct {
 	// Why carries the LLM rationale per issue, set when the LLM order was
 	// accepted.
 	Why map[int]string
+	// Complexity holds the validated preliminary complexity/risk
+	// assessments from the same triage call (issue #124). Purely
+	// informational: it never gates ordering, skipping or closing, and the
+	// final implementation assessment is produced separately at planning
+	// (issue #125).
+	Complexity map[int]ComplexityAssessment
 }
 
 // PlanQueue turns the collected issues and the raw triage LLM answer into the
@@ -431,19 +494,22 @@ type QueuePlan struct {
 // violating a dependency, or dropping or duplicating an issue makes the
 // deterministic order win.
 func PlanQueue(issues []QueueIssue, llmText string) QueuePlan {
-	assign, order, why := parseTriageAnswer(issues, llmText)
+	assign, order, why, assess := parseTriageAnswer(issues, llmText)
 	if order != nil && orderValid(issues, assign, order) {
-		return QueuePlan{Order: order, FromLLM: true, Assign: assign, Why: why}
+		return QueuePlan{Order: order, FromLLM: true, Assign: assign, Why: why, Complexity: assess}
 	}
-	return QueuePlan{Order: DeterministicQueueWithAssignments(issues, assign), Assign: assign}
+	// The preliminary assessments are independent of order validity: they
+	// survive even when the LLM order is rejected (issue #124).
+	return QueuePlan{Order: DeterministicQueueWithAssignments(issues, assign), Assign: assign, Complexity: assess}
 }
 
-// parseTriageAnswer extracts the milestone assignments and the proposed
-// order from the raw LLM text. A nil order means the text did not yield a
-// complete, duplicate-free permutation; assignments survive independently.
-func parseTriageAnswer(issues []QueueIssue, raw string) (assign map[int][]int, order []int, why map[int]string) {
+// parseTriageAnswer extracts the milestone assignments, the proposed order
+// and the preliminary complexity assessments (issue #124) from the raw LLM
+// text. A nil order means the text did not yield a complete, duplicate-free
+// permutation; assignments and assessments survive independently.
+func parseTriageAnswer(issues []QueueIssue, raw string) (assign map[int][]int, order []int, why map[int]string, assess map[int]ComplexityAssessment) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	text := strings.TrimSpace(raw)
 	if strings.HasPrefix(text, "```") {
@@ -495,6 +561,18 @@ func parseTriageAnswer(issues []QueueIssue, raw string) (assign map[int][]int, o
 		}
 		return out
 	}
+	buildAssess := func(entries []triageAssessmentEntry) map[int]ComplexityAssessment {
+		for _, e := range entries {
+			if !known[e.N] {
+				continue
+			}
+			if assess == nil {
+				assess = map[int]ComplexityAssessment{}
+			}
+			assess[e.N] = buildTriageAssessment(e)
+		}
+		return assess
+	}
 	// Object form: optional assignments plus the full order.
 	if i := strings.Index(text, "{"); i >= 0 {
 		if j := strings.LastIndex(text, "}"); j > i {
@@ -503,7 +581,7 @@ func parseTriageAnswer(issues []QueueIssue, raw string) (assign map[int][]int, o
 				for _, e := range ans.Assignments {
 					setAssign(e.N, e.Milestone)
 				}
-				return assign, buildOrder(ans.Order), why
+				return assign, buildOrder(ans.Order), why, buildAssess(ans.Assessments)
 			}
 		}
 	}
@@ -527,7 +605,7 @@ func parseTriageAnswer(issues []QueueIssue, raw string) (assign map[int][]int, o
 			}
 		}
 	}
-	return assign, order, why
+	return assign, order, why, assess
 }
 
 // orderValid checks the two contracts the LLM must keep: the sequence must
@@ -607,8 +685,9 @@ func TriagePrompt(issues []QueueIssue) string {
 		b.WriteString("\nKnown milestone versions: " + strings.Join(list, ", ") + "\n")
 	}
 	b.WriteString("\nRespond with STRICT JSON ONLY, no markdown fences, no commentary:\n")
-	b.WriteString("{\"assignments\":[{\"n\":<issue number>,\"milestone\":\"<version or none>\"}],\"order\":[{\"n\":<issue number>,\"why\":\"<one short sentence>\"}]}\n")
-	b.WriteString("'assignments' lists only the issues marked \"no milestone\", each exactly once. 'order' lists every listed issue exactly once, in your final order.\n\nIssues:\n")
+	b.WriteString("{\"assignments\":[{\"n\":<issue number>,\"milestone\":\"<version or none>\"}],\"order\":[{\"n\":<issue number>,\"why\":\"<one short sentence>\"}],\"assessments\":[<see rule 5>]}\n")
+	b.WriteString("'assignments' lists only the issues marked \"no milestone\", each exactly once. 'order' lists every listed issue exactly once, in your final order.\n")
+	b.WriteString("5. Complexity assessments (informational): add one entry to 'assessments' for EVERY issue, rating preliminary task complexity and risk INDEPENDENTLY of the order, urgency and priority above. Each entry: {\"n\":<issue number>,\"complexity\":{\"scope_coupling\":\"low|medium|high|unknown\",\"architectural_novelty\":...,\"external_unknowns\":...,\"testability\":...,\"migration_compat\":...},\"risk\":{\"auth_security\":\"low|medium|high|unknown\",\"data_loss\":...,\"public_contracts\":...,\"concurrency\":...,\"production_deployment\":...,\"financial_controls\":...},\"evidence\":[\"<short facts grounded ONLY in the issue text, labels and milestone>\"],\"uncertainty\":\"<what information is missing>\"}. Ground every rating in the issue description and acceptance criteria; use \"unknown\" whenever you cannot ground it. An underspecified issue (no target, no reproduction, no acceptance criteria) must be rated \"unknown\" in EVERY dimension. A small but auth/security-touching change stays low complexity with high auth_security risk. Never name providers or models. The assessments never change the order and never justify skipping or closing an issue.\n\nIssues:\n")
 	for _, issue := range issues {
 		f := factFor(issue)
 		fmt.Fprintf(&b, "#%d %q (created %s", issue.Number, issue.Title, issue.CreatedAt.Format("2006-01-02"))
@@ -697,6 +776,18 @@ func triageIssueRows(issues []QueueIssue, plan QueuePlan) []map[string]any {
 			"bug":     f.bug,
 			"created": issue.CreatedAt.Format("2006-01-02"),
 		}
+		// Preliminary complexity/risk assessment (issue #124): recorded
+		// alongside the order facts, never part of the ordering rules.
+		if ca, ok := plan.Complexity[n]; ok {
+			row["complexity"] = string(ca.Complexity)
+			row["risk"] = string(ca.Risk)
+			if len(ca.Evidence) > 0 {
+				row["assessment_evidence"] = ca.Evidence
+			}
+			if ca.Uncertainty != "" {
+				row["assessment_uncertainty"] = ca.Uncertainty
+			}
+		}
 		if strings.TrimSpace(issue.Milestone.Title) != "" {
 			row["milestone"] = issue.Milestone.Title
 		}
@@ -762,17 +853,17 @@ func triageReport(issues []QueueIssue, plan QueuePlan, source string) string {
 // call assigns missing milestones and refines the order inside bands, and
 // any unusable LLM answer falls back to the deterministic rule stack. Errors
 // are reserved for collection failures, which the retry machinery handles.
-func (a *App) planTaskQueue(ctx context.Context, s State) ([]QueueIssue, []int, string, error) {
+func (a *App) planTaskQueue(ctx context.Context, s State) ([]QueueIssue, QueuePlan, string, error) {
 	issues, err := a.collectQueue(ctx)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, QueuePlan{}, "", err
 	}
 	return a.planTaskQueueWithIssues(ctx, s, issues)
 }
 
 // planTaskQueueWithIssues plans an already-collected open issue set. See
 // planTaskQueue for the division of labour between Go and the LLM.
-func (a *App) planTaskQueueWithIssues(ctx context.Context, s State, issues []QueueIssue) ([]QueueIssue, []int, string, error) {
+func (a *App) planTaskQueueWithIssues(ctx context.Context, s State, issues []QueueIssue) ([]QueueIssue, QueuePlan, string, error) {
 	llmText := ""
 	if len(issues) > 0 && len(issues) <= triageLLMCap {
 		res, llmErr := a.runStageIn(ctx, s, "triage", TriagePrompt(issues), true, a.cfg.StateDir)
@@ -795,7 +886,7 @@ func (a *App) planTaskQueueWithIssues(ctx context.Context, s State, issues []Que
 	})
 	_ = a.storeQueueArtifact("order-"+stamp+".json", string(data))
 	_ = a.storeQueueArtifact("order-"+stamp+".md", report)
-	return issues, plan.Order, report, nil
+	return issues, plan, report, nil
 }
 
 // openQueueFromBaseline decides whether a saved triage baseline still covers
@@ -846,17 +937,24 @@ func (a *App) nextTaskQueue(ctx context.Context, s State) ([]QueueIssue, []int, 
 			return issues, prioritizeMainHealthRepairs(issues, queue), nil
 		}
 	}
-	issues, queue, _, err := a.planTaskQueueWithIssues(ctx, s, issues)
+	issues, plan, _, err := a.planTaskQueueWithIssues(ctx, s, issues)
 	if err != nil {
 		return nil, nil, err
 	}
+	queue := plan.Order
 	queue = prioritizeMainHealthRepairs(issues, queue)
 	seen := make([]int, 0, len(issues))
 	for _, issue := range issues {
 		seen = append(seen, issue.Number)
 	}
 	sort.Ints(seen)
-	if err := a.update(func(st *State) { st.TriagedRepo, st.TriagedSeen, st.TriagedOrder = a.cfg.Repo, seen, queue }); err != nil {
+	if err := a.update(func(st *State) {
+		st.TriagedRepo, st.TriagedSeen, st.TriagedOrder = a.cfg.Repo, seen, queue
+		// Preliminary assessments persist with the baseline (issue #124):
+		// they inform investigation/planning tiers later and are never used
+		// to skip, close or reorder issues.
+		st.TriagedComplexity = plan.Complexity
+	}); err != nil {
 		return nil, nil, err
 	}
 	return issues, queue, nil
