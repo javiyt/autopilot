@@ -226,6 +226,11 @@ type Config struct {
 	// duplicate events and validated-evidence reuse. Required review and
 	// security judgment are never skipped. Default off.
 	DeterministicCalls DeterministicCallsConfig `yaml:"deterministic_calls,omitempty"`
+	// DeliveryBench opts IN to paired baseline/optimized delivery
+	// benchmarks (issue #146): replay-only deterministic projections by
+	// default; real-inference trials require allow_real_trials and stay
+	// budgeted. Regressions and failures are always reported. Default off.
+	DeliveryBench DeliveryBenchConfig `yaml:"delivery_bench,omitempty"`
 	// ContextArtifacts opts IN to structured context artifacts (issue
 	// #140): versioned, schema-validated, deterministic handoff context for
 	// fresh Pi sessions — bounded summaries plus retrievable evidence
@@ -566,6 +571,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidateDeterministicCalls(cfg.DeterministicCalls); err != nil {
+		return cfg, err
+	}
+	if err := ValidateDeliveryBench(cfg.DeliveryBench); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {

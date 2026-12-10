@@ -60,6 +60,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  repo-search <dir> <query...>: deterministic repository index search (issue #143); offline, no inference")
 	fmt.Fprintln(os.Stderr, "  knowledge-cache-benchmark: print the offline repository knowledge cache benchmark (issue #144); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  deterministic-calls-benchmark: print the offline zero-inference transition report (issue #145)")
+	fmt.Fprintln(os.Stderr, "  delivery-benchmark: print the offline paired baseline/optimized delivery benchmark (issue #146); replay-only, zero spend")
 	fmt.Fprintln(os.Stderr, "  context-benchmark: print the offline structured-context-artifact benchmark (issue #140); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-benchmark: print the offline bounded-tool-output benchmark (issue #139); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-output get|meta: retrieve stored tool-output artifacts on demand (issue #139): --scope --name [--from --to --filter]; read-only and size bounded")
@@ -633,6 +634,15 @@ func main() {
 		// Deterministic-calls benchmark (issue #145): offline invocation
 		// count + net cost report with equivalent delivery gates.
 		fmt.Print(autopilot.FormatDeterministicCallsBenchmark())
+		return
+	}
+
+	if action == "delivery-benchmark" {
+		// Paired delivery benchmark (issue #146): offline replay-only
+		// deterministic projection report pinned to the current checkout.
+		// No network, no inference, zero spend. Real trials require
+		// delivery_bench.allow_real_trials and stay budgeted.
+		fmt.Print(autopilot.FormatDeliveryBenchmarkReport(nil))
 		return
 	}
 

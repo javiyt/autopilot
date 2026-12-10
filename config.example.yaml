@@ -721,6 +721,16 @@ telegram_chat_id: 0
 #   enabled: false
 #   version: 1                        # only 1 is supported
 
+# Delivery outcome benchmarks (issue #146, default off): paired
+# baseline/optimized benchmark arms with honest failure/regression
+# reporting. Replay-only by default; real-inference trials are opt-in
+# and stay budgeted. CLI: delivery-benchmark
+# delivery_bench:
+#   enabled: false
+#   version: 1                        # only 1 is supported
+#   rollout: []                       # profiles for conservative activation
+#   allow_real_trials: false          # true enables budgeted real trials
+
 # Opt IN to structured context artifacts (issue #140). Default off:
 # the legacy concatenated handoff context stays byte-identical. When
 # enabled, each phase handoff persists a versioned context.json artifact
