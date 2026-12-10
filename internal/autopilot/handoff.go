@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -123,12 +125,59 @@ func (a *App) recordHandoff(ctx context.Context, s State, from, next, report str
 			handoff.Research = status
 		}
 	}
+	// Structured context artifact (issue #140, opt-in): persisted for the
+	// next fresh session; failures never break the handoff.
+	a.storeStructuredContext(s, from, next, report)
 	// Historical handoffs help diagnose past corrections; the latest handoff
 	// is read by the next session. The state transition happens only after it.
 	if err := atomicJSON(a.artifact(s.Issue.Number, filepath.Join("attempts", from, timestamp+".handoff.json")), handoff); err != nil {
 		return err
 	}
 	return atomicJSON(a.artifact(s.Issue.Number, "handoff.json"), handoff)
+}
+
+// storeStructuredContext persists the structured context artifact for this
+// handoff when the opt-in (#140) is enabled. Best-effort: a persistence or
+// assembly failure logs and never breaks the handoff — the legacy context
+// path remains authoritative in that case.
+func (a *App) storeStructuredContext(s State, from, to, report string) {
+	if !a.cfg.ContextArtifacts.Enabled {
+		return
+	}
+	in := a.BuildContextArtifactInput(s, from, to, "", currentCheckoutHeadSHA(a.checkout), a.readArtifact(s.Issue.Number, "plan.md"))
+	// Bounded facts the supervisor already holds: the report's test outcome
+	// lines and the artifact paths of this handoff's evidence.
+	for _, line := range strings.Split(report, "\n") {
+		if strings.HasPrefix(line, "- `") && strings.Contains(line, "exit ") {
+			if len(in.TestResults.FailingNames) < 10 && strings.Contains(line, "FAIL") {
+				in.TestResults.FailingNames = append(in.TestResults.FailingNames, line)
+			}
+			in.TestResults.ChecksRun++
+			if !strings.Contains(line, "FAIL") {
+				in.TestResults.ChecksPassed++
+			} else {
+				in.TestResults.ChecksFailed++
+			}
+		}
+	}
+	if err := a.StoreContextArtifact(s, assembleContextArtifact(in)); err != nil {
+		log.Printf("context-artifact: store failed (%v); the legacy handoff context stays authoritative", err)
+	}
+}
+
+// currentCheckoutHeadSHA resolves the checkout HEAD deterministically; ""
+// when unavailable (never guessed — staleness checks skip empty anchors).
+func currentCheckoutHeadSHA(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func (a *App) handoffContext(s State) string {
@@ -160,10 +209,19 @@ func (a *App) handoffContext(s State) string {
 		header += "; endpoint: " + h.Endpoint
 	}
 	header += "; merge policy: " + h.MergePolicy
-	context := fmt.Sprintf("%s\nImmutable artifact paths:\n%s\n%s\nPrior stage evidence (%s):\n%s\nSaved git status:\n%s\n",
-		header,
-		a.artifact(s.Issue.Number, h.ReportFile), a.artifact(s.Issue.Number, h.StatusFile),
-		h.ReportFile, truncate(report, 12000), truncate(status, 4000))
+	// Structured context artifact (issue #140, opt-in): the fresh session
+	// receives the validated bounded artifact INSTEAD of concatenated
+	// transcripts. Stale or missing artifacts are never silently used: an
+	// explicit refresh instruction keeps the transition recoverable.
+	var context string
+	if a.cfg.ContextArtifacts.Enabled {
+		context = a.structuredHandoffContext(s, h)
+	} else {
+		context = fmt.Sprintf("%s\nImmutable artifact paths:\n%s\n%s\nPrior stage evidence (%s):\n%s\nSaved git status:\n%s\n",
+			header,
+			a.artifact(s.Issue.Number, h.ReportFile), a.artifact(s.Issue.Number, h.StatusFile),
+			h.ReportFile, truncate(report, 12000), truncate(status, 4000))
+	}
 	if s.Phase == "review" {
 		context += "Implementation report (" + a.artifact(s.Issue.Number, "implementation.md") + "):\n" + truncate(a.readArtifact(s.Issue.Number, "implementation.md"), 8000) + "\n"
 	}

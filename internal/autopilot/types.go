@@ -198,6 +198,12 @@ type Config struct {
 	// off: today's prompts and tool allowlists are byte-identical, and the
 	// legacy templates stay available for rollback.
 	PromptOptimization PromptOptimizationConfig `yaml:"prompt_optimization,omitempty"`
+	// ContextArtifacts opts IN to structured context artifacts (issue
+	// #140): versioned, schema-validated, deterministic handoff context for
+	// fresh Pi sessions — bounded summaries plus retrievable evidence
+	// references replace concatenated transcripts. Default off: the legacy
+	// concatenated handoff context stays byte-identical.
+	ContextArtifacts ContextArtifactsConfig `yaml:"context_artifacts,omitempty"`
 	// ToolOutputBounds opts IN to bounded tool-output summaries with
 	// on-demand artifact retrieval (issue #139): prompt-embedded command
 	// outputs become deterministic bounded summaries (exit codes, failure
@@ -514,6 +520,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidateToolOutputBounds(cfg); err != nil {
+		return cfg, err
+	}
+	if err := ValidateContextArtifacts(cfg); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {

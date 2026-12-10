@@ -447,6 +447,13 @@ as the source of truth for behavior:
   reasoning reserves is a fail-safe admission boundary — oversized requests
   are refused before transmission, never sent. `pi-autopilot doctor`
   prints the effective resolved profile per role.
+- **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
+  `context_artifacts` (issue #140): versioned, schema-validated,
+  deterministic handoff artifacts replace concatenated transcripts for
+  fresh Pi sessions — freshness anchors, bounded fields, evidence
+  references with digests; stale/missing artifacts are explicit, never
+  silently valid. Benchmark offline with `pi-autopilot context-benchmark`.
+  Default off — legacy handoff context stays byte-identical.
 - **[Bounded tool output](docs/bounded-tool-output.md)** — opt-in
   `tool_output_bounds` (issue #139): the supervisor's prompt-embedded
   command outputs become deterministic bounded summaries (exact exit codes,
