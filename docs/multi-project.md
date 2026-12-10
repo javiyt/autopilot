@@ -648,3 +648,67 @@ notification: the reason, the previous holder, the new holder's queue
 state (probe-known counts only) and the next candidate. Idle and
 unreachable states are polled silently — notifications fire only on real
 slot movements, so a quiet fleet never spams the chat.
+
+## 24/7 unattended operation (issue #122)
+
+`priority_drain` is designed to run unattended on a Raspberry Pi (or any
+single host) indefinitely. The continuous-operation guarantees validated by
+the integration tests in `internal/autopilot/drain247_test.go`:
+
+- **Single mutator, always.** At most one project's automated mutating work
+  runs at any instant, across every scheduling transition: drain handoffs,
+  fast yields at confirmed-empty queues, blocked/paused skips, runtime
+  priority changes, operator safe yields (`/nextproject`), crashes and
+  restarts. The concurrency tracker in the test asserts `max concurrent
+  mutating runs == 1` over a five-phase scenario.
+- **The active repository drains before the next selection.** An active
+  holder keeps the slot even if its queue momentarily reads empty; the slot
+  only moves at an idle or blocked checkpoint with a confirmed-empty /
+  blocked successor scan.
+- **Bounded idle polling.** With every queue empty the fleet does NOT
+  rotate at watcher rate: `poll.idle_interval_seconds` bounds the idle
+  polling period and confirmed-empty holders are not churned.
+- **Unknown never means empty.** Rate limits, partial scans, auth errors and
+  temporary outages classify the queue `QueueUnknown`; only the idle grace
+  governs, and unreachable projects never consume the slot (#118).
+- **Crash and backoff.** An abnormal holder exit is paced by
+  `poll.failure_backoff_seconds` before re-election — no retry storm.
+- **Shutdown/restart is recoverable.** The durable fenced exec lease is
+  claimed before start and released at documented checkpoints
+  (`issue_boundary`, `drained`, `blocked`, `shutdown`, `crash`,
+  `restart_reconcile`, `operator`); a restart reconciles a stale hold
+  instead of double-running (#119).
+- **Explicit pause is never bypassed.** A paused project yields the slot at
+  its next checkpoint and its runs never advance work while paused
+  (`TestDrain24x7PausedNeverHolds`); mode switches and restarts preserve
+  pause, review, verification, CI and merge gates.
+- **Provider changes keep ownership.** Switching inference providers
+  (oMLX → cloud → oMLX) does not move repository ownership; global cloud
+  budget exhaustion pauses affected work without retry storms (hybrid
+  inference gates, #106), and local recovery wakes eligible projects.
+- **Legacy compatibility.** A config without `scheduler:` runs byte-identical
+  parallel scheduling; the runtime mode overlay (`/scheduler`,
+  `projectRegistry scheduler`) switches live without a restart (#121).
+
+### Troubleshooting a 24/7 fleet
+
+- **Which project holds the slot?** `/queue` (Telegram) or
+  `pi-autopilot projectRegistry inspect -json` (CLI); the durable record is
+  `<state_dir>/exec_lease.json` (owner, issue/run, stage, checkpoint,
+  pending, switch reason).
+- **A project never runs.** Check its queue state in `/queue`: `paused`
+  (explicit pause — intended), `blocked` (dependencies/retries), `unknown`
+  (probe unreachable — rate limit/auth/network; NOT treated as empty), or
+  `disabled`. The scheduler skips unreachable/blocked projects so a stalled
+  high-priority repo cannot stall the fleet.
+- **Lower priorities seem stuck.** Strict priority drains higher-priority
+  repos first BY DESIGN (#120). To let a repo advance sooner, raise it
+  without a restart: `/priority <id> <n>` or `projectRegistry priority <id>
+  <n>` (durable; wins over `config.yaml`). A reset restores the file value.
+- **The fleet rotates too often / not at all.** `poll.idle_interval_seconds`
+  is the idle grace before rotation; confirmed-empty fleets intentionally
+  hold the slot to avoid churn. `poll.interval_seconds` bounds watcher
+  checks; `poll.failure_backoff_seconds` paces crash re-elections.
+- **Mode changes rejected at startup.** `priority_drain` with
+  `coordination.mode: distributed`, `workers.max_parallel > 1`, or
+  `max_active_projects != 1` is refused at load with a precise error.

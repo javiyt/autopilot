@@ -196,6 +196,92 @@ inference:
 
 Legacy configs (no `projects`) load unchanged — the migration adapter is in-memory only and the YAML file is never rewritten. A multi-project config that first starts over a pre-#18 state tree migrates the legacy layout into the single enabled project's dir with byte-for-byte backups (corrupt or ambiguous state is refused explicitly, nothing half-moved). See [docs/multi-project.md](docs/multi-project.md) for the full schema, validation rules, resolution order, concurrency, Telegram routing, and migration semantics.
 
+## Prioritized 24/7 multi-repo operation (issues #117–#122)
+
+For unattended single-host deployments (the Raspberry Pi controller is the
+reference), opt in to `scheduler.strategy: priority_drain`: ONE project runs
+at a time, its queue drains to exhaustion in priority order (LOWER integer =
+higher priority; absent = 0; ties follow registry order), then the slot
+rotates to the next project. Blocked or unreachable projects are skipped —
+a stalled high-priority repo never stalls the fleet, and an unreachable
+queue is never mistaken for an empty one. Scheduling is deterministic Go;
+no LLM is involved in repository selection.
+
+Complete prioritized Raspberry Pi example (Pi controller + Mac Studio
+oMLX inference, safe pilot `auto_merge: false`):
+
+```yaml
+version: 1
+state_dir: ./autopilot-state
+
+inference:
+  backends:
+    - name: mac-studio
+      provider: omlx
+      base_url: https://mac-studio:8000/v1
+      api_key: "${OMLX_API_KEY}"
+
+scheduler:
+  strategy: priority_drain     # opt-in; absent = legacy parallel mode
+  max_active_projects: 1
+  # preemption:
+  #   enabled: false           # opt-in: a strictly higher-priority project
+  #                            # may take the slot at the next checkpoint
+  # repair_preemption: false   # opt-in: main-health incidents preempt at the
+  #                            # next safe boundary; pause is never bypassed
+  poll:
+    interval_seconds: 30
+    idle_interval_seconds: 300 # idle grace before the slot rotates
+    failure_backoff_seconds: 60
+  skip_blocked: true
+
+projects:
+  - id: webapp
+    repo: javiyt/webapp
+    milestone: "v1.0"
+    priority: 0                # drained first; absent = 0
+    auto_merge: false
+  - id: api
+    repo: javiyt/api
+    priority: 5
+    auto_merge: false
+  - id: docs-site
+    repo: javiyt/docs-site
+    priority: 10               # drained last; strict priority can starve it
+    auto_merge: false
+```
+
+Manage priorities and mode at runtime — both surfaces write the same
+durable registry overlay (no restart; a running supervisor applies changes
+live):
+
+```text
+Telegram:  /priority <id> <int|reset>   /scheduler <parallel|priority_drain>
+           /queue                        /nextproject  (safe yield)
+CLI:       pi-autopilot projectRegistry priority <id> <int|reset> [-json]
+           pi-autopilot projectRegistry scheduler <parallel|priority_drain|default> [-json]
+           pi-autopilot projectRegistry inspect [-json]
+```
+
+**Starvation semantics:** strict priority drains higher-priority repos
+first BY DESIGN — a lower-priority repo waits while any higher-priority
+queue has eligible work. This is documented, opt-in behavior. To let a repo
+advance sooner, raise it at runtime (`/priority <id> 0`) or enable the opt-in
+`preemption` block so a strictly higher-priority project can take the slot
+at the next safe checkpoint. An explicit operator pause is never bypassed
+by any scheduling path.
+
+**Troubleshooting:** `/queue` reports who holds the slot and every project's
+queue state; the durable fenced exec-lease record lives at
+`<state_dir>/exec_lease.json`. A project stuck on `paused`/`blocked`/`disabled`
+is skipped by design; `unknown` means the probe failed (rate limit, auth,
+network) and is never treated as an empty queue. Startup rejections (e.g.
+`priority_drain` with `coordination.mode: distributed`) name the offending
+field. See [docs/multi-project.md](docs/multi-project.md) ("24/7 unattended
+operation", "Priority-drain scheduling", "Runtime priority & scheduler
+management", "Exclusive execution lease") for the full semantics, and the
+[deployment playbook](docs/deployment-playbook.md) / [diagnostic runbook](docs/diagnostic-runbook.md) for Pi operations.
+
 ## Remote inference: Raspberry Pi (Linux ARM64) → Mac Studio
 
 The supervisor runs on a Raspberry Pi and sends inference to a Mac Studio

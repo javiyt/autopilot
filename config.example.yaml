@@ -809,6 +809,40 @@ telegram_chat_id: 0
 # docs/multi-project.md ("Exclusive execution lease", issue #119).
 # Docs: docs/multi-project.md ("Priority-drain scheduling").
 #
+# Complete prioritized 24/7 Raspberry Pi example (issues #117-#122):
+# Pi controller + Mac Studio oMLX inference; ONE project at a time, drained
+# in priority order (LOWER = higher; absent = 0); safe pilot auto_merge.
+#
+# version: 1
+# state_dir: ./autopilot-state
+# inference:
+#   backends:
+#     - name: mac-studio
+#       provider: omlx
+#       base_url: https://mac-studio:8000/v1
+#       api_key: "${OMLX_API_KEY}"
+# scheduler:
+#   strategy: priority_drain
+#   max_active_projects: 1
+#   poll:
+#     interval_seconds: 30
+#     idle_interval_seconds: 300
+#     failure_backoff_seconds: 60
+#   skip_blocked: true
+# projects:
+#   - {id: webapp,    repo: javiyt/webapp,    priority: 0,  auto_merge: false}
+#   - {id: api,       repo: javiyt/api,       priority: 5,  auto_merge: false}
+#   - {id: docs-site, repo: javiyt/docs-site, priority: 10, auto_merge: false}
+#
+# Runtime control without restart: Telegram /priority, /scheduler, /queue,
+# /nextproject; CLI `pi-autopilot projectRegistry priority|scheduler|inspect`.
+# Strict priority drains higher-priority repos first BY DESIGN (a lower
+# priority may starve while a higher one has work); raise it at runtime or
+# enable the opt-in preemption block. Explicit pause is never bypassed.
+# Troubleshooting: /queue + <state_dir>/exec_lease.json; "unknown" queue
+# state = probe failure (never treated as empty). README: "Prioritized 24/7
+# multi-repo operation"; docs/multi-project.md: "24/7 unattended operation".
+#
 # ======================= MULTI-INSTANCE COORDINATION (issue #24) =======================
 #
 # ABSENT (below) = standalone mode, the explicit safe default: one host, one
