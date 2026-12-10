@@ -491,7 +491,7 @@ func (a *App) step(ctx context.Context, s State) error {
 		}
 
 	case "plan":
-		prompt := "You are a software architect. PLANNING ONLY: read the issue.json, context.md and source; do not edit code. Write an actionable plan with requirements-to-tests mapping, files/interfaces, smallest safe solution, security, risks, rollback and conditions requiring replanning. Use numbered acceptance criteria. Before the final summary include a section titled exactly \"## Local verification\". Inside that section place one fenced code block tagged \"checks\" that lists, one shell command per line, the commands that reproduce this repository's CI locally. Derive them from the CI definitions and repository conventions cited in context.md; every line must be a single command runnable from the repository root, because the supervisor passes them to the local verification phase together with the configured checks, where the verify model reconciles both with the repository's actual build/CI definitions and Go executes the resulting list. No implementation or GitHub mutation.\nIssue: " + issue.URL + "\nContext artifact: " + a.artifact(issue.Number, "context.md")
+		prompt := "You are a software architect. PLANNING ONLY: read the issue.json, context.md and source; do not edit code. Write an actionable plan with requirements-to-tests mapping, files/interfaces, smallest safe solution, security, risks, rollback and conditions requiring replanning. Use numbered acceptance criteria. Before the final summary include a section titled exactly \"## Local verification\". Inside that section place one fenced code block tagged \"checks\" that lists, one shell command per line, the commands that reproduce this repository's CI locally. Derive them from the CI definitions and repository conventions cited in context.md; every line must be a single command runnable from the repository root, because the supervisor passes them to the local verification phase together with the configured checks, where the verify model reconciles both with the repository's actual build/CI definitions and Go executes the resulting list. No implementation or GitHub mutation. Finally, include a fenced code block tagged \"assessment\" with STRICT JSON (no commentary inside the block) finalizing the complexity/risk assessment from the #123 schema, now grounded in the inspected repository: schema_version 1; overall \"complexity\" and \"risk\" (max of their dimensions); all five \"complexity_dimensions\" and all six \"risk_dimensions\" (\"low\", \"medium\", \"high\" or \"unknown\"); \"evidence\" (short facts citing files, tests or CI you actually read — empty evidence or any unknown dimension is floored to unknown); \"uncertainty\" for remaining unknowns; plus \"relevant_modules\", \"dependency_edges\", \"contract_changes\", \"migration_needs\", \"test_strategy\", \"unknowns\" (lists of short strings except the two text fields); \"triage_reassessment\" (\"upgrade\", \"downgrade\" or \"unchanged\" — your verdict on the preliminary triage rating shown in the handoff, after repository inspection) and \"reassessment_rationale\" (mandatory evidence-backed explanation whenever the verdict is not \"unchanged\", so both upgrades and justified downgrades are recorded). Never invent precise token counts, never name providers or models, and know that the deterministic safety floors are re-applied by the supervisor — invented or floor-violating ratings are rejected as unknown.\nIssue: " + issue.URL + "\nContext artifact: " + a.artifact(issue.Number, "context.md")
 		plan, err := a.runStage(ctx, s, "plan", prompt, true)
 		if err != nil {
 			return err
@@ -502,6 +502,19 @@ func (a *App) step(ctx context.Context, s State) error {
 		}
 		if err = atomicJSON(a.artifact(issue.Number, "plan-checks.json"), planChecks); err != nil {
 			return err
+		}
+		// Issue #125: record the planner's FINAL assessment. A missing or
+		// invalid block is never silently routine — it stays unknown and the
+		// routing policy decides whether to wait or use a stronger allowed
+		// tier; the plan itself always proceeds.
+		if block := parseAssessmentBlock(plan); block != "" {
+			if pa, perr := ParsePlanAssessment(block); perr != nil {
+				log.Printf("plan: assessment block rejected, classification stays unknown: %v", perr)
+			} else if rerr := a.RecordPlanAssessment(ctx, s, pa); rerr != nil {
+				log.Printf("plan: assessment not recorded: %v", rerr)
+			}
+		} else {
+			log.Printf("plan: no assessment block in the planner report; classification stays unknown")
 		}
 		report := plan
 		if len(planChecks) > 0 {
@@ -540,6 +553,12 @@ func (a *App) step(ctx context.Context, s State) error {
 			checkList += "\nNOTE: this host cannot run the Go race detector (no C toolchain for CGO); the -race flag was removed from the commands above — do not attempt to run -race checks here, the remote CI is the authoritative -race gate."
 		}
 		prompt := "Implement exactly this issue and its saved plan in the current issue branch. Read context.md, plan.md and any local-checks.md, review.md and ci.md rework evidence. Add targeted regression tests. Preserve unrelated work and do not run git commit/push or mutate GitHub: Go owns those tasks. Before finishing, run each of the local verification commands below from the repository root and fix every failure until they all pass, because a failing check here costs a fresh implementation session. If the list is empty, derive the repository's canonical local checks from its CI definitions and run them. If a listed command cannot run because the repository does not define its entrypoint (for example a make target while no Makefile exists), do not create files or workarounds to satisfy it; run the repository's CI-equivalent checks instead and record the skipped command in your final report, because the verification phase owns the final check list. If verified evidence invalidates the plan, say 'REPLAN_REQUIRED' on the first line and explain precisely. Otherwise finish with a final message describing the files changed, the acceptance criteria covered and the tests added: the supervisor stores your final message as the implementation.md artifact, so never write report or evidence files into the repository checkout — only change the source this issue requires.\nLocal verification commands:\n" + checkList + "\nIssue: " + issue.URL + "\nPlan: " + a.artifact(issue.Number, "plan.md") + "\nCurrent git status:\n" + truncate(status, 4000)
+		// Issue #125: a plan assessment stale against the current base is
+		// never reused blindly — the session is told its assumptions are
+		// unverified so it re-derives them from the repository.
+		if fresh, reason := a.PlanAssessmentFreshness(ctx, issue.Number); !fresh {
+			prompt += "\nPlan-assessment warning: " + reason + ". Treat the saved plan's complexity/risk assumptions as unverified and re-derive from the repository what you depend on."
+		}
 		implementation, err := a.runStage(ctx, s, "implement", prompt, false)
 		if err != nil {
 			return err
