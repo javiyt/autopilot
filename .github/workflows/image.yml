@@ -9,6 +9,22 @@ on:
     branches: [main]
 
 jobs:
+  pins-check:
+    name: Container pins consistency (issue #151)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Manifest vs Containerfile sync (offline, no network)
+        # The canonical manifest (container/pins.yaml) owns every external
+        # pin; this gate fails loudly on any drift before an image build
+        # spends runner time on stale pins.
+        run: go run ./cmd/update-container-pins --check
+
   image:
     name: Build + smoke (${{ matrix.platform }})
     runs-on: ubuntu-latest
@@ -186,26 +202,21 @@ jobs:
           fi
 
       - name: npm audit (pinned Pi package, AC-9)
-        # Audit the exact pinned Pi version's dependency tree. Fail on a
-        # critical severity; high is advisory (reported, not blocking) —
+        # Audit the EXACT tracked dependency manifest the image installs
+        # (container/pi-package.json, issue #151 — single source of truth;
+        # the Containerfile COPYs the same file). Auditing the locked tree
+        # means overrides (cross-spawn GHSA-ghv9-86vm-4v8m, issue #82;
+        # minimatch GHSA-cf2h-pxjq-68xw / GHSA-c859-jr93-m5j4 /
+        # GHSA-hqmv-qgp3-jx75, issue #23 rework) are evaluated against the
+        # actual installed graph instead of a recreated manifest.
+        # Fail on critical severity; high is advisory —
         # --audit-level=critical implements that contract exactly (a plain
-        # `npm audit` exits non-zero on ANY severity, which blocked PR #95 on
-        # two high minimatch findings; issue #23 rework).
+        # `npm audit` exits non-zero on ANY severity, which blocked PR #95
+        # on two high minimatch findings; issue #23 rework).
         run: |
           set -eu
-          # Read the exact pinned Pi version straight from the Containerfile.
-          PI_VERSION=$(grep -oE 'ARG PI_VERSION=[0-9]+\.[0-9]+\.[0-9]+' Containerfile | head -n1 | cut -d= -f2)
-          [ -n "$PI_VERSION" ] || { echo "could not read PI_VERSION from Containerfile"; exit 1; }
-          # Build a scratch package pinning that exact version plus the same
-          # cross-spawn (GHSA-ghv9-86vm-4v8m, issue #82) and minimatch
-          # (GHSA-cf2h-pxjq-68xw / GHSA-c859-jr93-m5j4 / GHSA-hqmv-qgp3-jx75,
-          # issue #23 rework) overrides the Containerfile ships, so the
-          # audited tree mirrors the image tree. Audit the
-          # production tree (omit dev).
           mkdir -p /tmp/pi-audit && cd /tmp/pi-audit
-          cat > package.json <<EOF
-          { "name": "pi-audit", "version": "0.0.0", "private": true, "dependencies": { "@earendil-works/pi-coding-agent": "${PI_VERSION}" }, "overrides": { "cross-spawn": "^7.0.7", "minimatch": "^11.0.8" } }
-          EOF
+          cp "$GITHUB_WORKSPACE/container/pi-package.json" ./package.json
           npm install --no-audit --no-fund 2>/dev/null
           npm audit --omit=dev --audit-level=critical || { echo "npm audit: critical findings"; exit 1; }
 
