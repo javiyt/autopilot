@@ -107,6 +107,15 @@ type Supervisor struct {
 	// slot is granted (issue #118). ok=false means "no result" and never
 	// blocks the slot (the claim gate fails closed on its own).
 	queueProbe func(ctx context.Context, projectID string) (ProbeResult, bool)
+	// repairPreempt/repairProbe/repairTarget (issue #120) implement the
+	// opt-in emergency repair handoff: an open main-health incident routes
+	// the slot to its owning project at the next safe boundary.
+	repairPreempt bool
+	// repairProbe reports whether the named project has an open main-health
+	// incident. It is invoked by the drain watcher with s.mu held; it must
+	// not re-acquire s.mu (tests inject a deterministic classifier).
+	repairProbe  func(projectID string) bool
+	repairTarget string
 	// Exclusive execution lease (issue #119): nil unless
 	// scheduler.strategy == "priority_drain". The durable record names the
 	// slot holder (project, issue/run, stage, checkpoint, pending work,
@@ -263,6 +272,18 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		s.drainPoll = cfg.Scheduler.Poll
 		s.drainPreempt = cfg.Scheduler.Preemption.Enabled
 		s.drainSkipBlk = cfg.Scheduler.drainSkipBlocked()
+		if cfg.Scheduler.RepairPreemption {
+			s.repairPreempt = true
+			s.repairProbe = func(id string) bool {
+				// Caller holds s.mu (drain watcher); read the runner's durable
+				// incident record without re-locking.
+				h := s.runnerHandles[id]
+				if h == nil || h.app == nil {
+					return false
+				}
+				return h.app.currentIncident() != nil
+			}
+		}
 		// Issue #118: classify each project's queue (bounded, cached,
 		// backoff-paced) before granting the drain slot. A blocked or
 		// unreachable project yields to an independent runnable one.
@@ -679,10 +700,58 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 		if exited != "" {
 			s.drainPlanner.MarkFailed(exited)
 		}
+		// Issue #120: opt-in emergency repair handoff. An open main-health
+		// incident (#75) routes the slot to its OWNING project at the next safe
+		// boundary, even when that project ranks lower. The handoff uses the
+		// same deferred release as any other switch (never mid-commit/push/
+		// merge); an explicitly paused project is never granted, and budget/
+		// provider gates stay enforced inside the runner.
+		if s.repairPreempt && s.repairProbe != nil {
+			target := ""
+			for _, id := range s.drainPlanner.order {
+				if id == holderID || !s.repairProbe(id) {
+					continue
+				}
+				if h, ok := s.runnerHandles[id]; ok && h.app.DrainStatus() == DrainBlocked {
+					continue // explicit pause (or blocked phase): never bypassed
+				}
+				target = id
+				break
+			}
+			s.repairTarget = target
+			if target != "" && holder != nil && holder.cancel != nil {
+				s.pendingExec = &execRelease{id: holderID, checkpoint: ExecCheckpointIssueBoundary, reason: "emergency repair preemption"}
+				holder.preempted = true
+				holder.cancel()
+			}
+		}
 		switch {
 		case holder != nil:
 			st := holder.app.DrainStatus()
 			release := s.drainPlanner.Observe(holderID, st, time.Now())
+			// Issue #120: re-check the active repository at safe checkpoints.
+			// A CONFIRMED empty queue (bounded probe) releases the slot at
+			// once — without waiting out the idle grace — but only when the
+			// next project in drain order has confirmed runnable work to take
+			// over; an all-empty fleet keeps the plain idle policy so nothing
+			// churns. Runnable work re-confirmed on the holder keeps it active
+			// (the idle clock restarts). An unreachable probe (unknown) never
+			// proves either way: the idle policy governs, so a GitHub outage
+			// cannot look like exhaustion.
+			if st == DrainIdle && s.queueProbe != nil {
+				if res, ok := s.queueProbe(ctx, holderID); ok {
+					if res.State == QueueEmpty {
+						if next := s.drainPlanner.NextAfter(holderID); next != "" {
+							if res2, ok2 := s.queueProbe(ctx, next); ok2 && res2.State == QueueRunnable {
+								release = true
+							}
+						}
+					} else if len(res.Runnable) > 0 {
+						s.drainPlanner.Hold(holderID)
+						release = false
+					}
+				}
+			}
 			if s.drainPreempt && s.drainPlanner.HigherPriority(holderID) != "" {
 				release = true
 			}
@@ -698,7 +767,10 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 					checkpoint, reason = ExecCheckpointBlocked, "blocked project yield"
 					s.drainPlanner.MarkFailed(holderID)
 				} else if st == DrainIdle {
-					checkpoint, reason = ExecCheckpointDrained, "idle release"
+					// Issue #120: the idle grace expired OR the bounded probe
+					// just confirmed the queue empty — either way the holder is
+					// drained and yields at this safe boundary.
+					checkpoint, reason = ExecCheckpointDrained, "queue drained"
 				}
 				s.pendingExec = &execRelease{id: holderID, checkpoint: checkpoint, reason: reason}
 				holder.preempted = true
@@ -708,6 +780,19 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 			// No holder: start the next candidate after any failure backoff.
 			// After a release the slot ROTATES to the next project in drain
 			// order (NextAfter), so an idle holder is not instantly re-elected.
+			if s.repairPreempt && s.repairTarget != "" {
+				// Issue #120: the emergency repair project takes the slot next
+				// (its queue holds the generated repair issue; the incident
+				// closes through the normal main-health pipeline).
+				if h, ok := s.runnerHandles[s.repairTarget]; ok && !h.started {
+					if lerr := s.acquireDrainSlotLocked(ctx, s.repairTarget, "emergency repair"); lerr == nil {
+						s.startRunnerLocked(s.repairTarget, h)
+					} else {
+						log.Printf("supervisor | repair preemption for %s deferred: %v", s.repairTarget, lerr)
+					}
+				}
+				break
+			}
 			next := ""
 			if lastReleased != "" {
 				next = s.drainPlanner.NextAfter(lastReleased)

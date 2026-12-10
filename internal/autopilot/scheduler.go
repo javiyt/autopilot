@@ -58,6 +58,13 @@ type SchedulerConfig struct {
 	// scheduler checkpoint. The preempted project keeps its durable state and
 	// resumes when the slot comes back around.
 	Preemption SchedulerPreemption `yaml:"preemption"`
+	// RepairPreemption is opt-in and default-off (issue #120): an open
+	// main-health incident (#75) hands the drain slot to its OWNING project
+	// at the next safe boundary, even when that project ranks lower. The
+	// handoff uses the same safe release path as any other switch (never
+	// mid-commit/push/merge); explicit operator pause is never bypassed and
+	// budget/provider gates stay enforced inside the runner.
+	RepairPreemption bool `yaml:"repair_preemption"`
 	// Poll configures bounded polling, idle polling and transient-failure
 	// backoff of the drain watcher.
 	Poll SchedulerPoll `yaml:"poll"`
@@ -149,6 +156,9 @@ func validateScheduler(cfg Config) error {
 		}
 		if cfg.Scheduler.Preemption.Enabled {
 			return fmt.Errorf("scheduler.preemption is only valid with strategy %q", SchedulerPriorityDrain)
+		}
+		if cfg.Scheduler.RepairPreemption {
+			return fmt.Errorf("scheduler.repair_preemption is only valid with strategy %q", SchedulerPriorityDrain)
 		}
 		return nil
 	}
@@ -342,6 +352,13 @@ func (p *drainPlanner) MarkFailed(holder string) {
 	if p.skipBlocked {
 		p.skip[holder] = true
 	}
+	delete(p.idleSince, holder)
+}
+
+// Hold records that the holder still has work (issue #120): the idle clock
+// restarts, so a project whose queue was just re-checked and still has
+// confirmed runnable work is never rotated out while it can advance.
+func (p *drainPlanner) Hold(holder string) {
 	delete(p.idleSince, holder)
 }
 
