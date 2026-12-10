@@ -476,6 +476,15 @@ as the source of truth for behavior:
   diff-bound verification that is never reused as proof for a new diff.
   Benchmark offline with `pi-autopilot knowledge-cache-benchmark`.
   Default off.
+- **[Deterministic call elimination](docs/deterministic-calls.md)** —
+  opt-in `deterministic_calls` (issue #145): zero-inference transitions
+  where a deterministic operation already exists (status polls, git/GitHub
+  bookkeeping, dependency checks, verification selection, duplicate
+  events, validated-evidence reuse with strict fingerprint invalidation).
+  Required review and security judgment are never skipped; transient
+  failures route to bounded escalation instead of pointless retries.
+  Benchmark offline with `pi-autopilot deterministic-calls-benchmark`.
+  Default off.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

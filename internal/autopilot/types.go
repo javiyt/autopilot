@@ -220,6 +220,12 @@ type Config struct {
 	// strict invalidation on revision/content/config changes. Verification
 	// entries stay diff-bound. Default off: no cross-phase read reuse.
 	KnowledgeCache KnowledgeCacheConfig `yaml:"knowledge_cache,omitempty"`
+	// DeterministicCalls opts IN to zero-inference transitions where a
+	// deterministic operation already exists (issue #145): status polls,
+	// git/GitHub bookkeeping, dependency checks, verification selection,
+	// duplicate events and validated-evidence reuse. Required review and
+	// security judgment are never skipped. Default off.
+	DeterministicCalls DeterministicCallsConfig `yaml:"deterministic_calls,omitempty"`
 	// ContextArtifacts opts IN to structured context artifacts (issue
 	// #140): versioned, schema-validated, deterministic handoff context for
 	// fresh Pi sessions — bounded summaries plus retrievable evidence
@@ -557,6 +563,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidateKnowledgeCache(cfg.KnowledgeCache); err != nil {
+		return cfg, err
+	}
+	if err := ValidateDeterministicCalls(cfg.DeterministicCalls); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {

@@ -59,6 +59,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  prefix-cache-benchmark: print the offline prefix-cache stability benchmark (issue #142); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  repo-search <dir> <query...>: deterministic repository index search (issue #143); offline, no inference")
 	fmt.Fprintln(os.Stderr, "  knowledge-cache-benchmark: print the offline repository knowledge cache benchmark (issue #144); no network, no inference")
+	fmt.Fprintln(os.Stderr, "  deterministic-calls-benchmark: print the offline zero-inference transition report (issue #145)")
 	fmt.Fprintln(os.Stderr, "  context-benchmark: print the offline structured-context-artifact benchmark (issue #140); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-benchmark: print the offline bounded-tool-output benchmark (issue #139); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-output get|meta: retrieve stored tool-output artifacts on demand (issue #139): --scope --name [--from --to --filter]; read-only and size bounded")
@@ -625,6 +626,13 @@ func main() {
 		// deterministic repeated-read vs full re-read report. No network,
 		// no inference.
 		fmt.Print(autopilot.FormatKnowledgeCacheBenchmark("bench-session"))
+		return
+	}
+
+	if action == "deterministic-calls-benchmark" {
+		// Deterministic-calls benchmark (issue #145): offline invocation
+		// count + net cost report with equivalent delivery gates.
+		fmt.Print(autopilot.FormatDeterministicCallsBenchmark())
 		return
 	}
 
