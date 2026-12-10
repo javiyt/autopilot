@@ -358,3 +358,71 @@ crash cleanup relies on child command cancellation. `/projects` and
   no unsafe worktree deletion, no forced clean/reset, immutable merge policy.
 - `State.RunID` + handoff `RunID` distinguish repeated attempts on the same
   issue number in durable artifacts.
+
+## Priority-drain scheduling (issue #117)
+
+An **opt-in** repository scheduling strategy for single-host supervisors
+(e.g. one Raspberry Pi): `scheduler.strategy: priority_drain` drains ONE
+repository at a time in a deterministic priority order, without removing
+the default parallel execution — absent `scheduler:` the registry behaves
+exactly as before (runners bounded by `workers.max_parallel`).
+
+### Semantics
+
+- **Priority**: `projects[].priority` is reused (issue #18). For drain
+  ordering, **lower integer = higher priority**; an absent priority is `0`
+  (the field's zero value — backward compatible and deterministic).
+- **Ties**: broken by **stable registry order** — the order of the
+  effective registry when the Supervisor starts (config order for config
+  projects; runtime `/add` appends). Reordering registry entries changes
+  tie results exactly as the persisted order says; the choice is documented
+  here and stable across restarts.
+- **Enforcement**: the Supervisor watcher holds at most ONE active project
+  runner — the cap covers ALL automated issue work (Pi sessions, local
+  checks, handoffs), not just inference. The scheduling decision is pure
+  Go: no LLM ever chooses a repository.
+- **Idle rotation**: when the holder idles past
+  `poll.idle_interval_seconds` and another project exists, the slot
+  ROTATES to the next project in drain order (a lone project keeps the
+  slot — no churn). With the registry idle, every project gets the slot in
+  turn (bounded idle polling).
+- **Blocked-project skipping** (default on): a paused/blocked project
+  yields the slot for the pass (`skip_blocked: false` keeps it). A failed
+  holder is skipped for the pass and the next start is paced by
+  `poll.failure_backoff_seconds`; an exhausted pass resets, so nothing is
+  permanently starved.
+- **Preemption** (opt-in, default off): a strictly higher-priority project
+  may take the slot from the current holder at the next watcher checkpoint.
+  The preempted project keeps its durable state and resumes when the slot
+  comes back around.
+- **Bounded polling**: `poll.interval_seconds` bounds how often the watcher
+  re-evaluates the active project. All poll durations are validated to
+  1..86400 seconds.
+
+### Validation (fails loudly at load)
+
+- `strategy` must be `""`, `parallel` or `priority_drain`.
+- `priority_drain` requires a `projects` registry; `max_active_projects`
+  must be `1` or absent — **any other value is rejected**.
+- `workers.max_parallel > 1` contradicts `priority_drain` (rejected).
+- `preemption` and `max_active_projects` are rejected outside
+  `priority_drain`.
+
+### Migration
+
+Existing configurations need **no changes**: the section is absent by
+default and behavior is byte-identical. To adopt drain scheduling on a
+single host, add the `scheduler:` block (see `config.example.yaml`),
+ensure `workers.max_parallel` is 1 or absent, and order
+`projects[].priority` deliberately (remember: lower = more urgent). A
+sequential round-robin policy is NOT implemented; the idle rotation above
+provides fair turn-taking and is documented as separate optional work.
+
+### Relation to other policies
+
+The scheduler policy is project-level only: inference backend capacity
+(#19/#20 worker caps and backend pool), cloud budgets (#109–#110) and
+per-project issue filters are unchanged; no model configuration or merge
+authorization changes. Note the backend pool's waiter tie-break (#20)
+serves a HIGHER integer first — that queue ordering is existing behavior
+and intentionally untouched; drain ordering follows the #117 convention.

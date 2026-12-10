@@ -40,6 +40,9 @@ type runnerHandle struct {
 	started bool // Work goroutine launched
 	cancel  context.CancelFunc
 	done    chan struct{} // closed when the Work goroutine returns
+	// preempted marks a drain-slot handoff (issue #117): the watcher cancels
+	// the holder itself, so the exit is NOT an abnormal failure.
+	preempted bool
 }
 
 type Supervisor struct {
@@ -93,6 +96,16 @@ type Supervisor struct {
 	// drainTimeout bounds how long DrainProject waits for a runner's Work to
 	// return after its context is cancelled (issue #23).
 	drainTimeout time.Duration
+	// Priority-drain scheduling (issue #117): nil unless
+	// scheduler.strategy == "priority_drain". The planner is pure Go and the
+	// watcher enforces one active project at a time in deterministic order.
+	drainPlanner *drainPlanner
+	drainPoll    SchedulerPoll
+	drainPreempt bool
+	drainSkipBlk bool
+	// launchWork is the runner-Work seam (tests inject a stub so drain
+	// scheduling needs no git/gh/pi). Nil = (*App).Work.
+	launchWork func(ctx context.Context, once bool, a *App) error
 	// Coordination (issue #24): the supervisor-level leaser guards the SHARED
 	// Telegram poll loop (the runners' own leasers guard issue leases via
 	// NewApp). pollLeaseKey is the SHA-256-derived token key (never the token
@@ -225,6 +238,15 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		}
 	}
 	registry.setRunner(s) // wire the live-runner seam (Supervisor implements RegistryRunner)
+	// Priority-drain scheduling (issue #117): opt-in. The drain order is
+	// computed once from the effective active set (config order for ties);
+	// runtime /add appends, so tie semantics stay stable (documented).
+	if cfg.Scheduler.drainEnabled() {
+		s.drainPlanner = newDrainPlanner(DrainOrder(active, drainPriorities(cfg)), cfg.Scheduler.Poll.drainIdle(), cfg.Scheduler.drainSkipBlocked())
+		s.drainPoll = cfg.Scheduler.Poll
+		s.drainPreempt = cfg.Scheduler.Preemption.Enabled
+		s.drainSkipBlk = cfg.Scheduler.drainSkipBlocked()
+	}
 	for _, id := range active {
 		if err := s.launchProject(id); err != nil {
 			s.closeRunners()
@@ -297,14 +319,28 @@ func (s *Supervisor) Work(ctx context.Context, _ bool) error {
 	s.sem = make(chan struct{}, s.maxParallel)
 	s.runnerErrs = make(chan error, 16)
 	s.mu.Lock()
-	for id, h := range s.runnerHandles {
-		if !h.started {
-			s.startRunnerLocked(id, h)
+	if s.drainPlanner != nil {
+		// Drain mode (issue #117): only the highest-priority eligible project
+		// starts; the watcher advances the slot as projects idle/exit.
+		if next := s.drainPlanner.Candidate(); next != "" {
+			if h, ok := s.runnerHandles[next]; ok {
+				s.startRunnerLocked(next, h)
+			}
+		}
+	} else {
+		for id, h := range s.runnerHandles {
+			if !h.started {
+				s.startRunnerLocked(id, h)
+			}
 		}
 	}
 	count := len(s.runners)
 	s.mu.Unlock()
 	s.launchMu.Unlock()
+
+	if s.drainPlanner != nil {
+		go s.drainMonitor(ctx)
+	}
 
 	if s.telegram != nil {
 		go s.poll(ctx)
@@ -430,7 +466,14 @@ func (s *Supervisor) launchProject(id string) error {
 	s.runners = append(s.runners, app)
 	s.rebuildRunnerIDsLocked()
 	if s.workWG != nil {
-		s.startRunnerLocked(id, h)
+		if s.drainPlanner != nil {
+			// Drain mode (issue #117): register only — the watcher starts the
+			// candidate in drain order. A runtime-added higher-priority
+			// project preempts the holder at the next checkpoint when
+			// scheduler.preemption is enabled.
+		} else {
+			s.startRunnerLocked(id, h)
+		}
 	}
 	s.mu.Unlock()
 	s.launchMu.Unlock()
@@ -494,7 +537,11 @@ func (s *Supervisor) startRunnerLocked(id string, h *runnerHandle) {
 		if hctx.Err() != nil {
 			return
 		}
-		if err := h.app.Work(hctx, false); err != nil && hctx.Err() == nil {
+		workFn := func(ctx context.Context, once bool) error { return h.app.Work(ctx, once) }
+		if s.launchWork != nil {
+			workFn = func(ctx context.Context, once bool) error { return s.launchWork(ctx, once, h.app) }
+		}
+		if err := workFn(hctx, false); err != nil && hctx.Err() == nil {
 			if errs != nil {
 				select {
 				case errs <- err:
@@ -503,6 +550,125 @@ func (s *Supervisor) startRunnerLocked(id string, h *runnerHandle) {
 			}
 		}
 	}()
+}
+
+// drainMonitor is the priority-drain watcher (issue #117): it runs while
+// Work is active and enforces ONE active project at a time in drain order.
+// Per tick it observes the holder's status (active/idle/blocked), releases
+// the slot to the next project when the holder idles past
+// poll.idle_interval_seconds, is blocked under the skip-blocked policy, or
+// (opt-in) a strictly higher-priority project exists; and starts the next
+// candidate when no holder runs. A holder that exits abnormally is skipped
+// for the pass (skip-blocked policy) and the next start is paced by
+// poll.failure_backoff_seconds. Lock order: launchMu -> mu (same chain as
+// Start/Stop).
+func (s *Supervisor) drainMonitor(ctx context.Context) {
+	tick := s.drainPoll.drainInterval()
+	if s.drainPoll.drainIdle() < tick {
+		tick = s.drainPoll.drainIdle()
+	}
+	s.drainMonitorTick(ctx, tick)
+}
+
+// drainMonitorTick is the watcher loop with an injectable tick (tests use a
+// fast tick; production derives it from the poll policy).
+func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
+	backoff := s.drainPoll.drainBackoff()
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	var lastExit time.Time
+	var lastReleased string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		s.launchMu.Lock()
+		if s.workCtx == nil || s.workCtx.Err() != nil {
+			s.launchMu.Unlock()
+			return
+		}
+		s.mu.Lock()
+		var holderID string
+		var holder *runnerHandle
+		exited := ""
+		for id, h := range s.runnerHandles {
+			if !h.started {
+				continue
+			}
+			if doneClosed(h.done) {
+				h.started = false
+				if h.preempted {
+					h.preempted = false
+				} else {
+					exited = id
+					lastExit = time.Now()
+				}
+				h.cancel = nil
+				continue
+			}
+			if holderID == "" {
+				holderID, holder = id, h
+			}
+		}
+		if exited != "" {
+			s.drainPlanner.MarkFailed(exited)
+		}
+		switch {
+		case holder != nil:
+			st := holder.app.DrainStatus()
+			release := s.drainPlanner.Observe(holderID, st, time.Now())
+			if s.drainPreempt && s.drainPlanner.HigherPriority(holderID) != "" {
+				release = true
+			}
+			if release && holder.cancel != nil {
+				lastReleased = holderID
+				if s.drainSkipBlk && st == DrainBlocked {
+					// A paused/blocked project yields for the remainder of
+					// the pass (a fresh pass retries it).
+					s.drainPlanner.MarkFailed(holderID)
+				}
+				holder.preempted = true
+				holder.cancel()
+			}
+		case exited == "" || time.Since(lastExit) >= backoff:
+			// No holder: start the next candidate after any failure backoff.
+			// After a release the slot ROTATES to the next project in drain
+			// order (NextAfter), so an idle holder is not instantly re-elected.
+			next := ""
+			if lastReleased != "" {
+				next = s.drainPlanner.NextAfter(lastReleased)
+				lastReleased = ""
+			}
+			if next == "" {
+				next = s.drainPlanner.Candidate()
+			}
+			if next == "" {
+				// Idle polling: every project is skipped/exhausted — start a
+				// fresh pass so a transiently failing project is retried.
+				s.drainPlanner.ResetSkipsIfExhausted()
+			} else if h, ok := s.runnerHandles[next]; ok && !h.started {
+				s.startRunnerLocked(next, h)
+			}
+		}
+		s.mu.Unlock()
+		s.launchMu.Unlock()
+	}
+}
+
+// doneClosed reports whether the Work goroutine has returned (non-blocking).
+// Caller holds s.mu.
+func doneClosed(done chan struct{}) bool {
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // drainProject stops the runner for id (cancel its context) and waits, bounded
