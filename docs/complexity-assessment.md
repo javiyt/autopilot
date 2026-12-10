@@ -227,6 +227,55 @@ Deterministic rules (no LLM involvement, no inference spend to decide):
   bounded escalation chain, and infrastructure failures never count as
   task-complexity evidence.
 
+## Complexity outcome metrics (#127)
+
+A read-only report ties the assessments to observed delivery — internal
+package `complexitymetrics.go`, exposed two ways (both fully offline and
+write-free):
+
+- `pi-autopilot metrics [issue] -config config.yaml` — JSON export for one
+  issue or every issue with durable records (`completed.json`,
+  `skipped.json`, `artifacts/<n>/`).
+- Telegram `/metrics [issue number|all]` — human-readable report under the
+  same authorization as every other command.
+
+Each report separates the three views the ticket requires:
+
+1. **Initial assessment** — the triage stream (#124);
+2. **Final assessment** — the planner stream (#125) with the Go-computed
+   delta and the planner's triage-reassessment verdict;
+3. **Observed outcome** — `completed` / `abandoned` (skipped) / `blocked` /
+   `in_progress` / `unattributed`, plus routing decisions with effective
+   tiers and rejection reasons (#126), escalation records (#113), attempts,
+   review/CI counters and per-issue tokens/cache/spend (#108/#109).
+
+A delivered PR is explicitly **not** proof of post-merge correctness; the
+report says so instead of overclaiming. The export carries ratings, model/
+tier names, counts and Go-authored reasons only — never source code,
+prompts, evidence text or credentials. Building metrics performs zero
+inference and zero writes: no classification-only call is added on the
+standard path, and fixed-model installs simply show legacy routing lines
+with no assessments.
+
+### Operator tuning (conservative by contract)
+
+Tune tier policies with **cost per successful delivery**, not cost per
+token:
+
+- `/usage` already reports `CostPerSuccessfulMerge`; compare it across
+  tier-policy periods.
+- Retry pressure per issue is visible in the metrics report (`attempts`,
+  `review_rounds`, `ci_fixes`) next to the tier that was selected: an
+  economy tier with elevated retries on similar issues is a candidate for
+  a stronger tier — decide from several issues, never one.
+- Underestimation is visible directly: `final.delta` showing `complexity
+  up` on issues triaged low means the triage prompt or the economy tier
+  boundaries need attention.
+- Metrics NEVER auto-promote or demote models and never rewrite tier
+  policy: every change stays a deliberate, reviewed configuration edit.
+  The conservative fallback is always available — delete the `tiers`
+  block and the role routes with its fixed legacy profile.
+
 ## Compatibility
 
 - Old artifacts (handoffs, reports, state files) are untouched — the

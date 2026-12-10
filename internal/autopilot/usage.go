@@ -288,13 +288,18 @@ type UsageRecord struct {
 	// EventKey deduplicates: the provider message ID when reported, else a
 	// fingerprint of the record fields. A request reported by multiple
 	// events is counted once.
-	EventKey  string    `json:"event_key"`
-	Project   string    `json:"project,omitempty"`
-	Role      string    `json:"role"`
-	Session   string    `json:"session,omitempty"`
-	Provider  string    `json:"provider"`
-	Model     string    `json:"model"`
-	Timestamp time.Time `json:"timestamp"`
+	EventKey string `json:"event_key"`
+	Project  string `json:"project,omitempty"`
+	// IssueNumber labels the in-flight issue for per-issue complexity
+	// outcome metrics (issue #127); 0 = unattributed (legacy records).
+	// Excluded from the dedupe fingerprint: attribution never changes what
+	// a request WAS, only where it is reported.
+	IssueNumber int       `json:"issue_number,omitempty"`
+	Role        string    `json:"role"`
+	Session     string    `json:"session,omitempty"`
+	Provider    string    `json:"provider"`
+	Model       string    `json:"model"`
+	Timestamp   time.Time `json:"timestamp"`
 
 	Tokens UsageTokens `json:"tokens"`
 	// UsageKnown=false marks provider usage that was never reported: the
@@ -558,16 +563,17 @@ func (c *usageCollector) add(msgID string, u *piUsage) {
 	}
 	ts := time.Now().UTC()
 	rec := UsageRecord{
-		EventKey:   msgID,
-		Project:    c.project,
-		Role:       c.role,
-		Session:    c.session,
-		Provider:   c.provider,
-		Model:      c.model,
-		Timestamp:  ts,
-		Tokens:     usageEventToTokens(u),
-		UsageKnown: true,
-		Failed:     false,
+		EventKey:    msgID,
+		Project:     c.project,
+		IssueNumber: c.cfg.IssueNumber,
+		Role:        c.role,
+		Session:     c.session,
+		Provider:    c.provider,
+		Model:       c.model,
+		Timestamp:   ts,
+		Tokens:      usageEventToTokens(u),
+		UsageKnown:  true,
+		Failed:      false,
 	}
 	if u.CostTotal != nil && *u.CostTotal > 0 {
 		// Provider-reported charge, in micro units of the tariff currency
@@ -611,16 +617,17 @@ func (c *usageCollector) finalize(failed, partial bool) []UsageRecord {
 		return c.records
 	}
 	rec := UsageRecord{
-		Project:    c.project,
-		Role:       c.role,
-		Session:    c.session,
-		Provider:   c.provider,
-		Model:      c.model,
-		Timestamp:  time.Now().UTC(),
-		UsageKnown: false, // explicit unknown: never treat as free
-		Failed:     failed,
-		Partial:    partial,
-		CostSource: "unknown",
+		IssueNumber: c.cfg.IssueNumber,
+		Project:     c.project,
+		Role:        c.role,
+		Session:     c.session,
+		Provider:    c.provider,
+		Model:       c.model,
+		Timestamp:   time.Now().UTC(),
+		UsageKnown:  false, // explicit unknown: never treat as free
+		Failed:      failed,
+		Partial:     partial,
+		CostSource:  "unknown",
 	}
 	rec.EventKey = usageFingerprint(rec)
 	return []UsageRecord{rec}

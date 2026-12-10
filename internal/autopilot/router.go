@@ -71,8 +71,12 @@ type CandidateRejection struct {
 // attempt: reason, effective endpoint identity and model, plus every
 // rejection that was evaluated.
 type RoutingDecision struct {
-	Role         string               `json:"role"`
-	Legacy       bool                 `json:"legacy"` // no candidate list: configured primary/fallback
+	Role   string `json:"role"`
+	Legacy bool   `json:"legacy"` // no candidate list: configured primary/fallback
+	// IssueNumber attributes the decision to the in-flight issue for the
+	// per-issue complexity outcome metrics (issue #127); 0 = unattributed.
+	// Additive omitempty: legacy decision lines stay parseable.
+	IssueNumber  int                  `json:"issue_number,omitempty"`
 	Provider     string               `json:"provider,omitempty"`
 	Model        string               `json:"model,omitempty"`
 	ProviderKey  string               `json:"provider_key,omitempty"`
@@ -132,13 +136,13 @@ func RouteStage(cfg Config, role string, opts RouteOptions) RoutingDecision {
 	if !ok || len(profile.Candidates) == 0 {
 		r := ResolveRole(cfg, State{}, role)
 		return RoutingDecision{
-			Role: role, Legacy: true,
+			Role: role, Legacy: true, IssueNumber: cfg.IssueNumber,
 			Provider: r.Provider, Model: r.Model, ProviderKey: r.ProviderKey, EndpointHost: r.EndpointHost,
 			Reason:    "legacy route: no candidate list configured",
 			DecidedAt: time.Now().UTC(),
 		}
 	}
-	decision := RoutingDecision{Role: role, DecidedAt: time.Now().UTC()}
+	decision := RoutingDecision{Role: role, DecidedAt: time.Now().UTC(), IssueNumber: cfg.IssueNumber}
 	// Adaptive tier context (issue #126): recorded verbatim per attempt.
 	decision.Tier = opts.Tier
 	decision.Complexity = opts.Complexity
