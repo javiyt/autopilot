@@ -594,6 +594,14 @@ telegram_chat_id: 0
 # feature-flagged-off commands (e.g. /use without allowed_models) are never
 # advertised.
 # telegram_commands_disabled: false   # opt out of menu registration
+
+# Opt IN to per-request token attribution (issue #136): measures the
+# serialized stage prompt, tool-output bytes and conversation growth per
+# request and reconciles them against provider-reported usage in
+# <state_dir>/attribution.jsonl (hotspots per role/project via
+# `pi-autopilot context-audit -attribution`). Default off; sizes and counts
+# only — prompts, tool contents and credentials are never stored.
+# token_attribution: false
 # telegram_commands_language: ""      # optional BCP 47 language code
 
 # Service secret file (issue #10): `pi-autopilot service install` writes the

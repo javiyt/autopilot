@@ -365,6 +365,13 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	// stream reports and persist them at session end (every exit path, dedup
 	// by message ID or record fingerprint; failures are still counted).
 	usage := newUsageCollector(cfg, role, provider, model, strings.TrimSuffix(filepath.Base(logPath), ".log"))
+	// Source attribution (issue #136, opt-in): measures the serialized stage
+	// prompt, tool-output bytes/reads and conversation growth at this trusted
+	// boundary and reconciles them against the provider-reported usage the
+	// SAME stream reports. Default off: the collector is nil and every hook
+	// below is a no-op — behavior is byte-identical without the flag.
+	attribution := newAttributionCollector(cfg, role, provider, model,
+		strings.TrimSuffix(filepath.Base(logPath), ".log"), int64(len(prompt)))
 	var mu sync.Mutex
 	var stderrBuf bytes.Buffer
 	var fullText strings.Builder
@@ -401,12 +408,14 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 						for _, block := range event.Result.Content {
 							n += len(block.Text)
 						}
+						attribution.addNote("tool", n) // counts bytes, never stores them
 						log.Printf("[pi %s] <- tool %s finished (%d bytes)", role, event.ToolName, n)
 					case "message_end":
 						if event.Message.Role == "assistant" {
 							if event.Message.Usage != nil {
 								usage.add(event.Message.ID, event.Message.Usage)
 							}
+							attribution.add(event.Message.ID, event.Message.Usage)
 							stopReason = event.Message.StopReason
 							if event.Message.Error != "" {
 								finalError = event.Message.Error
@@ -416,6 +425,7 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 									result.Text = block.Text
 									fullText.WriteString(block.Text)
 									fullText.WriteString("\n")
+									attribution.addNote("conversation", len(block.Text)+1)
 								}
 							}
 							if result.Text != "" {
@@ -439,10 +449,12 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 							}
 						}
 					case "compaction_end":
+						attribution.addNote("compaction", 0)
 						if event.ErrorMessage != "" {
 							finalError = event.ErrorMessage
 						}
 					case "auto_retry_end":
+						attribution.addNote("retry", 0)
 						if event.Success != nil && !*event.Success {
 							finalError = event.FinalError
 						}
@@ -573,6 +585,10 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	// zero-free. Accounting failures never destabilize the stage.
 	usageRecords := usage.finalize(result.Err != nil, result.Err != nil && result.FullText != "")
 	RecordAll(cfg, usageRecords)
+	// Attribution persistence (issue #136): same every-exit-path contract as
+	// usage accounting — failed and cancelled sessions get explicit records
+	// (unknown usage stays unknown, never zero). No-op when the flag is off.
+	RecordAttribution(cfg, attribution.finalize(result.Err != nil, result.Err != nil && result.FullText != ""))
 	// Ledger settlement (issue #109): book the session's spend against the
 	// pre-flight reservation on every exit path. Failed sessions with no
 	// reported usage settle their hold as an uncertain (conservative) charge.

@@ -427,7 +427,11 @@ as the source of truth for behavior:
   session and flags repeated-read churn from the durable telemetry
   (`usage.jsonl` + raw session logs) — read-only, counts only (no prompts,
   arguments or repo content), no inference spend; the fixture-corpus
-  baseline is pinned by `TestContextAuditCorpus`.
+  baseline is pinned by `TestContextAuditCorpus`. The opt-in
+  `token_attribution: true` flag (issue #136) adds per-request source
+  attribution (prompt/tool-output/conversation sizes reconciled against
+  provider-reported usage, explicit unclassified residual, unique vs
+  retransmitted split) exported via `pi-autopilot context-audit -attribution`.
 - **[Telegram command registration](docs/telegram-commands.md)** — every
   supported command is registered automatically with Telegram's native
   command menu (`setMyCommands`, issue #128): one authoritative registry

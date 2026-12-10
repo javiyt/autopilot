@@ -129,3 +129,35 @@ CI and merge gates — never silently omit required evidence to save tokens.
 - Issue #127 — per-issue complexity/outcome metrics (same usage records).
 - Issue #108/#110 — usage capture, cloud ledger, budget admission.
 - Issue #136 — prompt/token attribution instrumentation (next in the series).
+## Token attribution by source (issue #136)
+
+The audit above ranks hotspots per STAGE. Issue #136 adds per-request source
+attribution — opt-in via `token_attribution: true` (default off, reversible):
+
+- **Measured at the trusted boundary**: the serialized stage prompt (bytes),
+  tool-output bytes and read counts (`tool_execution_end` events — the same
+  events that already feed loop detection), assistant conversation growth,
+  plus compaction/retry facts. Content is counted, **never stored**.
+- **Reconciled, not assumed**: every record carries the provider-reported
+  input/cached/output for that request, the char-estimate (`char-estimate/v1`,
+  4 chars/token — declared estimate, version recorded per record) and the
+  EXPLICIT error term. Pi-internal system prompt and tool-schema serialization
+  are not visible at this boundary (`--no-session`, no gateway hook): those
+  bytes land in `unclassified_input_tokens`, recorded separately — never
+  silently folded into an estimate.
+- **Unique vs retransmitted**: `unique_content_tokens` vs
+  `retransmitted_tokens` split the estimate, so repeated transmission of the
+  same context (--no-session replays everything each request) is a measured
+  number, not an assumption. Cached reads pass through untouched.
+- **Ledger**: `<state>/attribution.jsonl`, deduped by the same EventKeys as
+  `usage.jsonl`; failed/cancelled sessions recorded with explicit unknown
+  usage (never zero); recording never destabilizes a stage.
+- **Report**: `pi-autopilot context-audit -attribution` prints per-role AND
+  per-project hotspot rankings (estimated input, unclassified residual,
+  retransmission, cached reads, estimation error, unknown-usage counts).
+
+Acceptance mapping: synthetic requests with known repeated content pin the
+source totals and explicit estimation error (`TestAttributionSyntheticRequestSources`);
+unique vs retransmitted and cached vs uncached are distinguished
+(`TestAttributionReportRanking`); missing usage is counted as unknown, never
+reported as zero (`TestAttributionUnknownUsageNeverZero`).

@@ -175,8 +175,13 @@ type Config struct {
 	// TelegramCommandsLanguage sets the optional BCP 47 language code for
 	// command registration (empty = Telegram default).
 	TelegramCommandsLanguage string `yaml:"telegram_commands_language,omitempty"`
-	ManualRepo               string `yaml:"manual_repo,omitempty"`
-	ManualMilestone          string `yaml:"manual_milestone,omitempty"`
+	// TokenAttribution opts IN to per-request prompt-composition and token
+	// attribution (issue #136): sizes/counts/reconciliation records in
+	// <state>/attribution.jsonl. Default OFF — behavior is byte-identical
+	// without it; no prompts, tool contents or credentials are stored.
+	TokenAttribution bool   `yaml:"token_attribution,omitempty"`
+	ManualRepo       string `yaml:"manual_repo,omitempty"`
+	ManualMilestone  string `yaml:"manual_milestone,omitempty"`
 	// RequiredCheckGraceMinutes bounds how long unreported required checks
 	// (issue #42) may be tolerated after CI start before remediation acts.
 	RequiredCheckGraceMinutes int `yaml:"required_check_grace_minutes"`

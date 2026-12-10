@@ -55,7 +55,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
 	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
-	fmt.Fprintln(os.Stderr, "  context-audit: print an offline context-growth and token-hotspot report (issue #135) from usage.jsonl + session logs; read-only, counts only (no prompts/arguments), no inference")
+	fmt.Fprintln(os.Stderr, "  context-audit: print an offline context-growth and token-hotspot report (issue #135) from usage.jsonl + session logs; read-only, counts only (no prompts/arguments), no inference (-attribution also prints the issue #136 token attribution report)")
 	fmt.Fprintln(os.Stderr, "  doctor: check local binaries and registered Pi models; with web_research.enabled also probes web provider connectivity/auth/schema and Pi registration (unavailable = failure, degraded = WARNING) (--brief: PATH-only, no auth/endpoints/model, fully offline)")
 	fmt.Fprintln(os.Stderr, "  setup: sync the managed (isolated) Pi installation from config.yaml and validate it")
 	fmt.Fprintln(os.Stderr, "  discover-chat: show Telegram chat IDs after sending /start to your bot")
@@ -379,6 +379,7 @@ func main() {
 	jsonOut := flags.Bool("json", false, "projectRegistry: machine-readable output")
 	brief := flags.Bool("brief", false, "PATH-only diagnosis (doctor): platform + git/gh/pi presence; no auth, endpoints or model")
 	dryRun := flags.Bool("dry-run", false, "service/container install/uninstall: render and print all changes without applying them")
+	attribution := flags.Bool("attribution", false, "context-audit: also print the token attribution report (issue #136) from attribution.jsonl")
 	image := flags.String("image", "", "container image ref (container install/update)")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		log.Fatal(err)
@@ -588,6 +589,15 @@ func main() {
 			log.Fatal(cerr)
 		}
 		fmt.Print(autopilot.FormatContextAudit(report))
+		if *attribution {
+			// Token attribution export (issue #136): per-role and
+			// per-project hotspot ranking from attribution.jsonl.
+			records, lerr := autopilot.LoadAttribution(autopilot.AttributionLogPath(autopilot.Config{StateDir: stateDir}))
+			if lerr != nil {
+				log.Fatal(lerr)
+			}
+			fmt.Print(autopilot.FormatAttributionReport(autopilot.BuildAttributionReport(records)))
+		}
 		return
 	}
 
