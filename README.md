@@ -485,6 +485,14 @@ as the source of truth for behavior:
   failures route to bounded escalation instead of pointless retries.
   Benchmark offline with `pi-autopilot deterministic-calls-benchmark`.
   Default off.
+- **[Delivery outcome benchmarks](docs/delivery-benchmarks.md)** —
+  opt-in `delivery_bench` (issue #146): paired baseline/optimized
+  benchmark arms across ten work-type scenarios on pinned revisions with
+  equivalent gates; failures and regressions always reported, projections
+  labeled separately from observed results, the 30–50% input-token target
+  framed as a target — never a gate. Replay-only offline; real trials
+  opt-in and budgeted. Report with
+  `pi-autopilot delivery-benchmark`. Default off.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

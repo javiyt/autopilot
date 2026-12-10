@@ -55,6 +55,7 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	}
 	lines = append(lines, KnowledgeCacheDiagnostics(cfg)...)
 	lines = append(lines, DeterministicCallsDiagnostics(cfg)...)
+	lines = append(lines, DeliveryBenchDiagnostics(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err
