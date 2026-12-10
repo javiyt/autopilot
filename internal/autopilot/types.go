@@ -26,6 +26,13 @@ type ModelProfile struct {
 	// 16384 default so stages with long thinking turns are not cut off at
 	// stopReason=length. Zero (absent) keeps the default.
 	MaxTokens int `yaml:"max_tokens"`
+	// ContextWindow is the operator-declared model context window (issue
+	// #137): METADATA for the context-profile cross-check only — it is not
+	// emitted into the managed Pi registry and never changes request
+	// behavior. When declared, the effective profile hard limit must fit
+	// inside it. Zero (absent) = undeclared: diagnostics flag the gap,
+	// nothing is guessed.
+	ContextWindow int `yaml:"context_window,omitempty"`
 	// Backend references a named inference backend from inference.backends.
 	// When set, provider/base_url/api_key are filled from the backend entry.
 	// A profile cannot mix backend with an explicit provider or base_url.
@@ -179,9 +186,15 @@ type Config struct {
 	// attribution (issue #136): sizes/counts/reconciliation records in
 	// <state>/attribution.jsonl. Default OFF — behavior is byte-identical
 	// without it; no prompts, tool contents or credentials are stored.
-	TokenAttribution bool   `yaml:"token_attribution,omitempty"`
-	ManualRepo       string `yaml:"manual_repo,omitempty"`
-	ManualMilestone  string `yaml:"manual_milestone,omitempty"`
+	TokenAttribution bool `yaml:"token_attribution,omitempty"`
+	// ContextProfiles is the opt-in provider-aware context optimization
+	// profile configuration (issue #137): versioned, validated budgets per
+	// provider class/phase/tier with an admission boundary that refuses
+	// oversized requests instead of transmitting them. Default off:
+	// legacy behavior is byte-identical (no budget, no validation).
+	ContextProfiles ContextProfilesConfig `yaml:"context_profiles,omitempty"`
+	ManualRepo      string                `yaml:"manual_repo,omitempty"`
+	ManualMilestone string                `yaml:"manual_milestone,omitempty"`
 	// RequiredCheckGraceMinutes bounds how long unreported required checks
 	// (issue #42) may be tolerated after CI start before remediation acts.
 	RequiredCheckGraceMinutes int `yaml:"required_check_grace_minutes"`
@@ -482,6 +495,9 @@ func ReadConfig(path string) (Config, error) {
 	}
 	// Remote-check runner (issue #9, AC-6): workflow name and ref are
 	// validated; empty means the feature is off.
+	if err := ValidateContextProfiles(cfg); err != nil {
+		return cfg, err
+	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {
 		return cfg, err
 	}

@@ -432,6 +432,13 @@ as the source of truth for behavior:
   attribution (prompt/tool-output/conversation sizes reconciled against
   provider-reported usage, explicit unclassified residual, unique vs
   retransmitted split) exported via `pi-autopilot context-audit -attribution`.
+- **[Context optimization profiles](docs/context-profiles.md)** — opt-in
+  provider-aware budgets (issue #137): versioned, validated targets and
+  limits per provider class/phase/tier (`context_profiles.enabled: true`,
+  default off). Targets are optimization goals; the hard limit plus output/
+  reasoning reserves is a fail-safe admission boundary — oversized requests
+  are refused before transmission, never sent. `pi-autopilot doctor`
+  prints the effective resolved profile per role.
 - **[Telegram command registration](docs/telegram-commands.md)** — every
   supported command is registered automatically with Telegram's native
   command menu (`setMyCommands`, issue #128): one authoritative registry

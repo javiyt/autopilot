@@ -236,6 +236,29 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 		result.FailureKind = "execution"
 		return result
 	}
+	// Context profile admission (issue #137, opt-in): the char-estimated
+	// prompt plus the output/reasoning reserves must fit the resolved hard
+	// limit, or the request is refused BEFORE any process is spawned —
+	// oversized input is never transmitted and required quality is never
+	// silently lowered. The target is an optimization goal: exceeding it
+	// logs a warning, never fails the stage. Disabled = zero cost here.
+	if cfg.ContextProfiles.Enabled {
+		budget, _, profileErr := ResolveContextProfile(cfg, ContextClassForProvider(cfg, provider), "", "")
+		if profileErr != nil {
+			result.Err = fmt.Errorf("context profile error: %w", profileErr)
+			result.FailureKind = "execution"
+			return result
+		}
+		est := estimateTokens(int64(len(prompt)))
+		if err := AdmitContextBudget(budget, est); err != nil {
+			result.Err = fmt.Errorf("context profile refused the %s request: %w", role, err)
+			result.FailureKind = "execution"
+			return result
+		}
+		if budget.TargetInputTokens > 0 && est > budget.TargetInputTokens {
+			log.Printf("[pi %s] context profile target exceeded: estimated input %d > target %d (optimization goal, not a limit)", role, est, budget.TargetInputTokens)
+		}
+	}
 	var cloudLedger *CostLedger
 	if cloudReservation.ID != "" {
 		if l, err := OpenCostLedger(cfg); err == nil {

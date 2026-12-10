@@ -42,6 +42,9 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	// Free hybrid-inference diagnostics (issue #115): no paid requests, no
 	// secrets — the cloud capability probes stay zero-token catalog checks.
 	lines = append(lines, hybridDoctor(cfg)...)
+	// Effective context profiles (issue #137): offline diagnostics of the
+	// resolved budgets per role; a one-line notice when the feature is off.
+	lines = append(lines, ContextProfilesDiagnostics(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err
