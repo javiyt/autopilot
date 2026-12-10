@@ -780,6 +780,9 @@ telegram_chat_id: 0
 #   preemption:
 #     enabled: false           # opt-in; a strictly higher-priority project may
 #                              # take the slot at the next checkpoint (default off)
+#   repair_preemption: false   # opt-in (issue #120); an open main-health incident
+#                              # hands the slot to its owning project at the next
+#                              # safe boundary; pause is never bypassed (default off)
 #   poll:
 #     interval_seconds: 30            # bounded watcher check interval (1..86400)
 #     idle_interval_seconds: 300      # idle grace before the slot rotates;
@@ -788,7 +791,8 @@ telegram_chat_id: 0
 #   skip_blocked: true          # paused/blocked projects yield the slot (default true)
 #
 # Notes: workers.max_parallel > 1 contradicts priority_drain (rejected at
-# load); preemption and max_active_projects are rejected outside it.
+# load); preemption, repair_preemption and max_active_projects are rejected
+# outside it.
 # priority_drain is single-host: coordination.mode "distributed" with it is
 # rejected at load. The drain slot holder is tracked in a durable fenced
 # record at <state_dir>/exec_lease.json (owner project, issue/run, epoch,

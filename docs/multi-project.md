@@ -386,6 +386,19 @@ exactly as before (runners bounded by `workers.max_parallel`).
   ROTATES to the next project in drain order (a lone project keeps the
   slot — no churn). With the registry idle, every project gets the slot in
   turn (bounded idle polling).
+- **Queue re-checks at safe checkpoints** (issue #120): while the holder
+  idles, its queue is re-checked with the bounded probe (issue #118).
+  - **Confirmed empty** ⇒ the slot is released AT ONCE (no idle-grace
+    wait) — but only when the next project in drain order has confirmed
+    runnable work. An all-empty fleet keeps the plain idle policy, so
+    nothing churns.
+  - **Runnable work re-confirmed** ⇒ the holder KEEPS the slot: the idle
+    clock restarts, so a project that can advance is never rotated out
+    after each issue (priority_drain does not rotate per success).
+  - **Unreachable (unknown)** ⇒ proves nothing either way: the idle grace
+    governs, so a GitHub outage can never look like exhaustion. Unreachable
+    projects are skipped for the grant pass with visible backoff (#118) and
+    re-evaluated on the next pass — they are never marked drained.
 - **Blocked-project skipping** (default on): a paused/blocked project
   yields the slot for the pass (`skip_blocked: false` keeps it). A failed
   holder is skipped for the pass and the next start is paced by
@@ -395,6 +408,16 @@ exactly as before (runners bounded by `workers.max_parallel`).
   may take the slot from the current holder at the next watcher checkpoint.
   The preempted project keeps its durable state and resumes when the slot
   comes back around.
+- **Emergency repair preemption** (issue #120, opt-in, default off):
+  `scheduler.repair_preemption: true` lets an open main-health incident
+  (#75) hand the drain slot to its OWNING project at the next safe
+  boundary, even when that project ranks lower. The handoff uses the same
+  deferred release as any other switch (never mid-commit/push/merge); an
+  explicitly paused (or blocked) project is never granted, and the
+  budget/provider gates stay enforced inside the runner. Repair work runs
+  through the normal pipeline, so it always competes for the same exclusive
+  execution lease — repairs never run in parallel with ordinary automated
+  mutations.
 - **Bounded polling**: `poll.interval_seconds` bounds how often the watcher
   re-evaluates the active project. All poll durations are validated to
   1..86400 seconds.
@@ -407,6 +430,17 @@ exactly as before (runners bounded by `workers.max_parallel`).
 - `workers.max_parallel > 1` contradicts `priority_drain` (rejected).
 - `preemption` and `max_active_projects` are rejected outside
   `priority_drain`.
+
+### Starvation note (issue #120)
+
+Priority drain is intentionally NOT fair-share: a permanently busy
+higher-priority repository keeps the slot while lower-priority repositories
+wait. The mitigations are the ones above — idle/blocked/unreachable holders
+yield, blocked projects are skipped for the pass, and an exhausted pass
+resets — but a repository with a continuous stream of eligible work can
+starve lower-priority ones. Use `preemption` (or balanced priorities) when
+you want higher-priority work to interrupt long-running lower-priority
+batches.
 
 ### Migration
 
