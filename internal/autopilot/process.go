@@ -259,6 +259,29 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 			log.Printf("[pi %s] context profile target exceeded: estimated input %d > target %d (optimization goal, not a limit)", role, est, budget.TargetInputTokens)
 		}
 	}
+	// Adaptive compaction policy (issue #141, opt-in): evaluate the policy
+	// at the request boundary and record EVERY decision in the compaction
+	// ledger (failures included — #108/#110 accounting discipline). With
+	// --no-session ephemeral runs Pi's in-run overflow recovery stays the
+	// only in-flight fallback; the ledger makes compaction cost bounded,
+	// observable and storm-free. Disabled = zero cost here.
+	if cfg.CompactionPolicy.Enabled {
+		budget, _, profileErr := ResolveContextProfile(cfg, ContextClassForProvider(cfg, provider), "", "")
+		if profileErr == nil {
+			est := estimateTokens(int64(len(prompt)))
+			dec := EvaluateCompactionPolicy(CompactionEvaluationInput{
+				Role: role, Provider: provider, Class: ContextClassForProvider(cfg, provider),
+				Budget: budget, EstInputTokens: est, Now: time.Now().UTC(),
+				Config: cfg.CompactionPolicy,
+			})
+			_ = RecordCompactionEvent(cfg, CompactionLedgerRecord{
+				Timestamp: time.Now().UTC(), Role: role, Provider: provider,
+				Class: ContextClassForProvider(cfg, provider), Action: string(dec.Action),
+				Rationale: dec.Rationale, Attempted: dec.Action == CompactionCompactNow,
+				EstInput: dec.EstInputTokens, HardLimit: dec.HardLimitTokens, UsageKnown: false,
+			})
+		}
+	}
 	var cloudLedger *CostLedger
 	if cloudReservation.ID != "" {
 		if l, err := OpenCostLedger(cfg); err == nil {

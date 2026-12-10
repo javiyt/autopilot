@@ -447,6 +447,12 @@ as the source of truth for behavior:
   reasoning reserves is a fail-safe admission boundary — oversized requests
   are refused before transmission, never sent. `pi-autopilot doctor`
   prints the effective resolved profile per role.
+- **[Compaction policies](docs/compaction-policies.md)** — opt-in
+  `compaction_policy` (issue #141): deterministic evaluate-then-act
+  decisions around Pi's built-in overflow recovery (admission safety,
+  storm guards, economic tradeoff, reserve band) with a full compaction
+  ledger under the #108/#110 accounting discipline. Benchmark offline with
+  `pi-autopilot compaction-benchmark`. Default off — byte-identical.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

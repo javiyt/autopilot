@@ -55,6 +55,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
 	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
+	fmt.Fprintln(os.Stderr, "  compaction-benchmark: print the offline adaptive-compaction-policy benchmark (issue #141); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  context-benchmark: print the offline structured-context-artifact benchmark (issue #140); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-benchmark: print the offline bounded-tool-output benchmark (issue #139); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-output get|meta: retrieve stored tool-output artifacts on demand (issue #139): --scope --name [--from --to --filter]; read-only and size bounded")
@@ -575,6 +576,14 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Println(out)
+		return
+	}
+
+	if action == "compaction-benchmark" {
+		// Adaptive compaction policy benchmark (issue #141): offline,
+		// fake-clock comparison of no/early/late/cloud compaction policies.
+		// No network, no inference.
+		fmt.Print(autopilot.FormatCompactionBenchmark())
 		return
 	}
 
