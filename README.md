@@ -453,6 +453,14 @@ as the source of truth for behavior:
   storm guards, economic tradeoff, reserve band) with a full compaction
   ledger under the #108/#110 accounting discipline. Benchmark offline with
   `pi-autopilot compaction-benchmark`. Default off — byte-identical.
+- **[Prefix-cache stability](docs/prefix-cache-stability.md)** — opt-in
+  `prefix_cache` (issue #142): stable prompt prefixes first with dynamic
+  content appended after a canonical marker, per-provider cache semantics
+  pinned from official contracts (Anthropic/OpenAI), digest-only prefix
+  fingerprinting with named invalidation causes, and a prefcache ledger
+  for absolute uncached-token/cost measurement. No warm-up requests; never
+  fabricated cache hits. Benchmark offline with
+  `pi-autopilot prefix-cache-benchmark`. Default off — legacy order kept.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

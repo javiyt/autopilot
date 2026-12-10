@@ -679,6 +679,16 @@ telegram_chat_id: 0
 #   estimated_compaction_input_tokens: 8000   # 0 = derive from context estimate
 #   cache_invalidation_percent: 100   # next-request cache-miss re-billing estimate
 
+# Prefix-cache stability (issue #142, default off): stable prompt parts
+# first, dynamic handoff context appended after a canonical marker so
+# provider prompt caches hit on the unchanged prefix. Digest-only prefix
+# fingerprints (never raw content) plus a prefcache ledger record cached /
+# uncached tokens from the #108 usage accounting. No warm-up requests are
+# ever sent; unsupported providers make no cache claims.
+# prefix_cache:
+#   enabled: false
+#   version: 1                        # only 1 is supported
+
 # Opt IN to structured context artifacts (issue #140). Default off:
 # the legacy concatenated handoff context stays byte-identical. When
 # enabled, each phase handoff persists a versioned context.json artifact

@@ -46,6 +46,7 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	// resolved budgets per role; a one-line notice when the feature is off.
 	lines = append(lines, ContextProfilesDiagnostics(cfg)...)
 	lines = append(lines, CompactionPolicyDiagnostics(cfg)...)
+	lines = append(lines, PrefixCacheDiagnostics(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err

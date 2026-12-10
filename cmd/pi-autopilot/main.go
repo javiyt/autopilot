@@ -56,6 +56,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
 	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
 	fmt.Fprintln(os.Stderr, "  compaction-benchmark: print the offline adaptive-compaction-policy benchmark (issue #141); no network, no inference")
+	fmt.Fprintln(os.Stderr, "  prefix-cache-benchmark: print the offline prefix-cache stability benchmark (issue #142); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  context-benchmark: print the offline structured-context-artifact benchmark (issue #140); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-benchmark: print the offline bounded-tool-output benchmark (issue #139); no network, no inference")
 	fmt.Fprintln(os.Stderr, "  tool-output get|meta: retrieve stored tool-output artifacts on demand (issue #139): --scope --name [--from --to --filter]; read-only and size bounded")
@@ -584,6 +585,22 @@ func main() {
 		// fake-clock comparison of no/early/late/cloud compaction policies.
 		// No network, no inference.
 		fmt.Print(autopilot.FormatCompactionBenchmark())
+		return
+	}
+
+	if action == "prefix-cache-benchmark" {
+		// Prefix-cache stability benchmark (issue #142): offline, deterministic
+		// legacy-dynamic-first vs stable-prefix-first token/cost comparison.
+		// No network, no inference.
+		fmt.Print(autopilot.FormatPrefixCacheBenchmark(autopilot.PrefixCacheBenchmarkInput{
+			Requests:               8,
+			StablePrefixTokens:     6000,
+			DynamicTokens:          2000,
+			GrowthPerRequest:       1500,
+			CompactionAfterRequest: 5,
+			BaseMicroPerMTok:       3_000_000,
+			Provider:               "anthropic",
+		}))
 		return
 	}
 

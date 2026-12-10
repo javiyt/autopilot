@@ -1596,7 +1596,15 @@ func (a *App) runStageIn(ctx context.Context, s State, role, prompt string, read
 		// Supports an in-flight v1 issue that predates handoff manifests.
 		handoff = "Existing plan (plan.md):\n" + truncate(a.readArtifact(s.Issue.Number, "plan.md"), 12000) + "\n"
 	}
-	prompt = handoff + prompt
+	if a.cfg.PrefixCache.Enabled {
+		// Prefix-cache stability (issue #142, opt-in): stable phase prompt
+		// first, dynamic handoff context appended after the canonical marker
+		// so provider prompt caches can hit on the unchanged prefix. Legacy
+		// order (handoff first) is untouched when the flag is off.
+		prompt = StablePromptAssembly(prompt, handoff)
+	} else {
+		prompt = handoff + prompt
+	}
 	// Backend resource pool (issue #20): acquire a session lease on this role's
 	// inference backend BEFORE launching Pi, so the endpoint's configured
 	// capacity is enforced across all projects. A nil pool (standalone legacy

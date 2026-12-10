@@ -643,6 +643,48 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	// usage accounting — failed and cancelled sessions get explicit records
 	// (unknown usage stays unknown, never zero). No-op when the flag is off.
 	RecordAttribution(cfg, attribution.finalize(result.Err != nil, result.Err != nil && result.FullText != ""))
+	// Prefix-cache fingerprinting (issue #142): digest-only prefix segments
+	// plus cached/uncached token counts from the usage ledger, on every exit
+	// path. Never raw prompt content; no-op when the flag is off.
+	if cfg.PrefixCache.Enabled {
+		_, segs := FingerprintPrefixSegments(PrefixSegmentInput{
+			ProjectScope:   cfg.StateDir,
+			Provider:       provider,
+			Model:          model,
+			Tools:          tools,
+			PromptTemplate: SplitStablePrompt(prompt),
+		})
+		var uncached, read, write int64
+		for _, r := range usageRecords {
+			if !r.UsageKnown {
+				continue // unknown usage stays unknown, never fabricated
+			}
+			uncached += r.Tokens.Input
+			read += r.Tokens.CachedInputRead
+			write += r.Tokens.CachedInputWrite
+		}
+		reason := ""
+		if prior, err := LoadPrefixCacheRecords(cfg); err == nil {
+			for i := len(prior) - 1; i >= 0; i-- {
+				if prior[i].ScopeKey == scopeKeyForPrefixCache(cfg, provider, model) {
+					reason = PrefixInvalidationReason(prior[i].Segments, segs)
+					break
+				}
+			}
+		}
+		RecordPrefixCacheEvent(cfg, PrefixCacheRecord{
+			Time:             nowPrefixCacheTime().Format(time.RFC3339),
+			Role:             role,
+			Provider:         provider,
+			Model:            model,
+			ScopeKey:         scopeKeyForPrefixCache(cfg, provider, model),
+			Invalidation:     reason,
+			Segments:         segs,
+			UncachedInput:    uncached,
+			CachedInputRead:  read,
+			CachedInputWrite: write,
+		})
+	}
 	// Ledger settlement (issue #109): book the session's spend against the
 	// pre-flight reservation on every exit path. Failed sessions with no
 	// reported usage settle their hold as an uncertain (conservative) charge.
