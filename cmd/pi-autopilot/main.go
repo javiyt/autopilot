@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -60,7 +61,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  container <install|uninstall|start|stop|restart|status|update|rollback>: manage the rootless Podman Quadlet container deployment (Linux only); -dry-run renders without applying; -image sets the container image ref (install/update)")
 	fmt.Fprintln(os.Stderr, "  bump: bump SemVer version for new main commit")
 	fmt.Fprintln(os.Stderr, "  version: print the version, source commit, and GOOS/GOARCH (zero dependencies, no config)")
-	fmt.Fprintln(os.Stderr, "  projectRegistry <add|start|stop|remove|list|inspect> [args]: manage the runtime project registry without restarting (issue #23); takes the supervisor lock; -json for machine-readable output")
+	fmt.Fprintln(os.Stderr, "  projectRegistry <add|start|stop|remove|list|inspect|priority|scheduler> [args]: manage the runtime project registry without restarting (issue #23; priority/scheduler from issue #121); takes the supervisor lock; -json for machine-readable output")
 	fmt.Fprintln(os.Stderr, "  research <search|fetch> <query|url>: run the native web research stack standalone (issue #49, AC-7); requires web_research.enabled: true; -json output")
 	fmt.Fprintln(os.Stderr, "  -project <id>: select a project from a multi-project config (issue #18)")
 }
@@ -158,9 +159,151 @@ func runProjectRegistry(cfg autopilot.Config, args []string, jsonOut bool) error
 			state = "active"
 		}
 		fmt.Printf("Project %s: state=%s origin=%s repo=%s\n", e.ID, state, e.Origin, e.Repo)
+	case args[0] == "priority":
+		return runRegistryPriority(reg, cfg, args[1:], jsonOut)
+	case args[0] == "scheduler":
+		return runRegistryScheduler(reg, cfg, args[1:], jsonOut)
 	default:
-		return fmt.Errorf("unknown projectRegistry action %q (add|start|stop|remove|list|inspect)", args[0])
+		return fmt.Errorf("unknown projectRegistry action %q (add|start|stop|remove|list|inspect|priority|scheduler)", args[0])
 	}
+	return nil
+}
+
+// runRegistryPriority implements `projectRegistry priority [<id> <int|reset>]`
+// (issue #121): no arguments print the effective priorities in drain order;
+// with an id the runtime override is validated and persisted atomically
+// (invalid ids or priorities change nothing). CLI changes apply on the next
+// supervisor start — the lock is held by a running supervisor.
+func runRegistryPriority(reg *autopilot.Registry, cfg autopilot.Config, args []string, jsonOut bool) error {
+	if len(args) == 0 {
+		overrides := map[string]int{}
+		for _, e := range reg.List() {
+			if e.PriorityOverride != nil {
+				overrides[e.ID] = *e.PriorityOverride
+			}
+		}
+		ids := make([]string, 0, len(cfg.Projects))
+		for _, p := range cfg.Projects {
+			ids = append(ids, p.ID)
+		}
+		ids = append(ids, reg.ActiveIDs()...)
+		seen := map[string]bool{}
+		uniq := ids[:0]
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				uniq = append(uniq, id)
+			}
+		}
+		order := autopilot.DrainOrder(uniq, func(id string) int {
+			if p, ok := overrides[id]; ok {
+				return p
+			}
+			for _, proj := range cfg.Projects {
+				if proj.ID == id {
+					return proj.Priority
+				}
+			}
+			return 0
+		})
+		if jsonOut {
+			data, err := json.MarshalIndent(map[string]any{
+				"scheduler_override": reg.SchedulerMode(),
+				"drain_order":        order,
+				"overrides":          overrides,
+			}, "", "  ")
+			if err != nil {
+				return err
+			}
+			fmt.Println(string(data))
+			return nil
+		}
+		parts := make([]string, 0, len(order))
+		for _, id := range order {
+			mark := ""
+			if _, ok := overrides[id]; ok {
+				mark = " (override)"
+			}
+			parts = append(parts, fmt.Sprintf("%s(prio %d%s)", id, func() int {
+				for _, p := range cfg.Projects {
+					if p.ID == id {
+						return p.Priority
+					}
+				}
+				return 0
+			}(), mark))
+		}
+		fmt.Println("Drain order: " + strings.Join(parts, " > "))
+		fmt.Println("Set with: projectRegistry priority <id> <int|reset>")
+		return nil
+	}
+	if len(args) != 2 {
+		return fmt.Errorf("usage: projectRegistry priority [<project-id> <int -1000..1000|reset>]")
+	}
+	id, val := args[0], args[1]
+	if val == "reset" {
+		if err := reg.SetPriority(id, 0, true); err != nil {
+			return err
+		}
+		fmt.Printf("Priority override cleared for %s (configured priority applies)\n", id)
+		return nil
+	}
+	prio, err := strconv.Atoi(val)
+	if err != nil {
+		return fmt.Errorf("invalid priority %q (use an integer in -1000..1000 or 'reset')", val)
+	}
+	if err := reg.SetPriority(id, prio, false); err != nil {
+		return err
+	}
+	fmt.Printf("Priority override for %s set to %d (applies on the next supervisor start)\n", id, prio)
+	return nil
+}
+
+// runRegistryScheduler implements `projectRegistry scheduler [<parallel|
+// priority_drain|default>]` (issue #121): no argument reports the effective
+// mode; with a mode the durable override is persisted. Invalid modes are
+// refused without any change. A running supervisor holds the registry lock,
+// so CLI switches take effect on the next start (use /scheduler in the bot
+// for a live switch).
+func runRegistryScheduler(reg *autopilot.Registry, cfg autopilot.Config, args []string, jsonOut bool) error {
+	eff := reg.SchedulerMode()
+	src := "config.yaml"
+	if eff == "" {
+		eff = cfg.Scheduler.Strategy
+		if eff == "" {
+			eff = "parallel"
+		}
+	} else {
+		src = "runtime override"
+	}
+	if len(args) == 0 {
+		if jsonOut {
+			data, err := json.MarshalIndent(map[string]string{"mode": eff, "source": src}, "", "  ")
+			if err != nil {
+				return err
+			}
+			fmt.Println(string(data))
+			return nil
+		}
+		fmt.Printf("Scheduler mode: %s (%s)\n", eff, src)
+		fmt.Println("Set with: projectRegistry scheduler <parallel|priority_drain|default>")
+		return nil
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("usage: projectRegistry scheduler [<parallel|priority_drain|default>]")
+	}
+	mode := args[0]
+	if mode == "default" {
+		mode = ""
+	}
+	if err := reg.SetSchedulerMode(mode); err != nil {
+		return err
+	}
+	shown := mode
+	if shown == "" {
+		shown = "default (config.yaml applies)"
+	}
+	fmt.Printf("Scheduler mode set to %q (applies on the next supervisor start)\n", shown)
 	return nil
 }
 

@@ -793,6 +793,15 @@ telegram_chat_id: 0
 # Notes: workers.max_parallel > 1 contradicts priority_drain (rejected at
 # load); preemption, repair_preemption and max_active_projects are rejected
 # outside it.
+#
+# Runtime management (issue #121): the operator can override priorities and
+# the scheduler mode WITHOUT a restart — Telegram /priority, /scheduler,
+# /queue, /nextproject and `projectRegistry priority|scheduler` write the
+# same durable registry.json overlay (priority_override per project;
+# top-level scheduler mode). The override wins over this file; an explicit
+# reset restores it. A running supervisor applies the Telegram surface live
+# (workers drain to safe checkpoints); CLI changes apply on the next start.
+# See docs/multi-project.md ("Runtime priority & scheduler management").
 # priority_drain is single-host: coordination.mode "distributed" with it is
 # rejected at load. The drain slot holder is tracked in a durable fenced
 # record at <state_dir>/exec_lease.json (owner project, issue/run, epoch,

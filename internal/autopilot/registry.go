@@ -53,10 +53,15 @@ type RegistryEntry struct {
 
 	// Definition (runtime-added projects only; config-origin entries keep
 	// their YAML definitions).
-	Repo                 string                  `json:"repo,omitempty"`
-	Milestone            string                  `json:"milestone,omitempty"`
-	Label                string                  `json:"label,omitempty"`
-	Priority             int                     `json:"priority,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	Milestone string `json:"milestone,omitempty"`
+	Label     string `json:"label,omitempty"`
+	Priority  int    `json:"priority,omitempty"`
+	// PriorityOverride is the runtime priority override (issue #121): when
+	// set it WINS over the static YAML priority for config-origin entries and
+	// over the runtime Priority for runtime entries. Cleared by the explicit
+	// reset (the YAML/default priority applies again).
+	PriorityOverride     *int                    `json:"priority_override,omitempty"`
 	StateDir             string                  `json:"state_dir,omitempty"`
 	CheckCommands        []string                `json:"check_commands,omitempty"`
 	AutoMerge            *bool                   `json:"auto_merge,omitempty"`
@@ -71,8 +76,13 @@ type RegistryEntry struct {
 
 // RegistryFile is the persisted shape of <state_dir>/registry.json.
 type RegistryFile struct {
-	Version int             `json:"version"`
-	Entries []RegistryEntry `json:"entries"`
+	Version int `json:"version"`
+	// Scheduler is the durable scheduler-mode override (issue #121):
+	// "" (absent) = the config.yaml strategy applies; "parallel" or
+	// "priority_drain" wins over the static config until reset. Additive
+	// field: the version is unchanged and old builds ignore it.
+	Scheduler string          `json:"scheduler,omitempty"`
+	Entries   []RegistryEntry `json:"entries"`
 }
 
 // RegistryRunner is the live-runner seam the registry uses for lifecycle
@@ -90,12 +100,13 @@ type RegistryRunner interface {
 // (issue #23). All mutation ops are idempotent, validated against the merged
 // view BEFORE writing, and persisted atomically under the global state dir.
 type Registry struct {
-	mu       sync.Mutex
-	cfg      Config
-	path     string
-	entries  []RegistryEntry
-	runner   RegistryRunner // nil in CLI mode (no live runners)
-	fileSeen bool           // durable file existed at load (or was written)
+	mu        sync.Mutex
+	cfg       Config
+	path      string
+	entries   []RegistryEntry
+	scheduler string         // durable mode override ("" = config applies)
+	runner    RegistryRunner // nil in CLI mode (no live runners)
+	fileSeen  bool           // durable file existed at load (or was written)
 }
 
 // LoadRegistry loads the durable overlay for cfg's global state dir. It
@@ -119,6 +130,7 @@ func LoadRegistry(cfg Config, runner RegistryRunner) (*Registry, error) {
 	path := filepath.Join(cfg.StateDir, registryFileName)
 	fileSeen := false
 	entries := []RegistryEntry{}
+	scheduler := ""
 	if data, err := os.ReadFile(path); err == nil {
 		fileSeen = true
 		var file RegistryFile
@@ -131,8 +143,9 @@ func LoadRegistry(cfg Config, runner RegistryRunner) (*Registry, error) {
 		if file.Entries != nil {
 			entries = file.Entries
 		}
+		scheduler = file.Scheduler
 	}
-	return &Registry{cfg: cfg, path: path, entries: entries, runner: runner, fileSeen: fileSeen}, nil
+	return &Registry{cfg: cfg, path: path, entries: entries, scheduler: scheduler, runner: runner, fileSeen: fileSeen}, nil
 }
 
 // setRunner wires the live-runner seam (the Supervisor) after construction.
@@ -173,6 +186,10 @@ func mergeRegistry(base Config, entries []RegistryEntry) Config {
 		if e := byID[p.ID]; e != nil && e.State == registryStatePurged {
 			continue // tombstone wins: a purged project stays out of the view
 		}
+		if e := byID[p.ID]; e != nil && e.PriorityOverride != nil {
+			// Runtime override wins over the static YAML priority (#121).
+			p.Priority = *e.PriorityOverride
+		}
 		out = append(out, p)
 	}
 	for i := range entries {
@@ -180,7 +197,11 @@ func mergeRegistry(base Config, entries []RegistryEntry) Config {
 		if static[e.ID] || e.State == registryStatePurged {
 			continue
 		}
-		out = append(out, projectFromEntry(*e))
+		proj := projectFromEntry(*e)
+		if e.PriorityOverride != nil {
+			proj.Priority = *e.PriorityOverride // explicit override wins (#121)
+		}
+		out = append(out, proj)
 	}
 	merged.Projects = out
 	return merged
@@ -326,6 +347,85 @@ func (r *Registry) List() []RegistryEntry {
 	out := make([]RegistryEntry, len(r.entries))
 	copy(out, r.entries)
 	return out
+}
+
+// SetPriority sets (or, with reset, clears) the durable runtime priority
+// override for id (issue #121). Precedence: override > YAML/runtime priority
+// > zero. Any known project id is accepted (config-origin included — the
+// override is lifecycle-adjacent, the YAML definition stays authoritative for
+// everything else). Invalid priorities (out of the documented -1000..1000
+// band) and unknown aliases fail WITHOUT partial changes; the file is written
+// atomically only after validation.
+func (r *Registry) SetPriority(id string, priority int, reset bool) error {
+	id = strings.TrimSpace(id)
+	if !reset && (priority < -1000 || priority > 1000) {
+		return fmt.Errorf("priority %d out of range (-1000..1000)", priority)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	view := mergeRegistry(r.cfg, r.entries)
+	known := false
+	for _, p := range view.Projects {
+		if p.ID == id {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return fmt.Errorf("unknown project %q", id)
+	}
+	cur, ok := r.entryForLocked(id)
+	if !ok {
+		cur = RegistryEntry{ID: id, Origin: registryOriginConfig}
+	}
+	if reset {
+		cur.PriorityOverride = nil
+	} else {
+		cur.PriorityOverride = &priority
+	}
+	cur.UpdatedAt = time.Now().UTC()
+	r.setEntryLocked(cur)
+	if err := r.persistLocked(); err != nil {
+		return fmt.Errorf("priority %q: persisting registry: %w", id, err)
+	}
+	return nil
+}
+
+// Priority reports the durable runtime priority override for id (ok=false
+// when unset — the static/runtime priority applies).
+func (r *Registry) Priority(id string) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entryForLocked(id); ok && e.PriorityOverride != nil {
+		return *e.PriorityOverride, true
+	}
+	return 0, false
+}
+
+// SetSchedulerMode persists the durable scheduler-mode override (issue
+// #121). "" resets to the config.yaml strategy; "parallel" and
+// "priority_drain" win over the static config. Anything else fails without
+// writing.
+func (r *Registry) SetSchedulerMode(mode string) error {
+	switch mode {
+	case "", SchedulerParallel, SchedulerPriorityDrain:
+	default:
+		return fmt.Errorf("unknown scheduler mode %q (use parallel, priority_drain, or default to reset)", mode)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.scheduler = mode
+	if err := r.persistLocked(); err != nil {
+		return fmt.Errorf("scheduler mode: persisting registry: %w", err)
+	}
+	return nil
+}
+
+// SchedulerMode reports the durable mode override ("" = config applies).
+func (r *Registry) SchedulerMode() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.scheduler
 }
 
 // Add registers a project at runtime (issue #23). The merged view including
@@ -741,13 +841,14 @@ func (r *Registry) Update(id string, e RegistryEntry) error {
 func (r *Registry) persistLocked() error {
 	r.fileSeen = true
 	now := time.Now().UTC()
-	file := RegistryFile{Version: registryFileVersion, Entries: make([]RegistryEntry, 0, len(r.cfg.Projects)+len(r.entries))}
+	file := RegistryFile{Version: registryFileVersion, Scheduler: r.scheduler, Entries: make([]RegistryEntry, 0, len(r.cfg.Projects)+len(r.entries))}
 	seen := make(map[string]bool, len(r.cfg.Projects))
 	for _, p := range r.cfg.Projects {
 		e := RegistryEntry{ID: p.ID, Origin: registryOriginConfig, UpdatedAt: now}
 		if cur, ok := r.entryForLocked(p.ID); ok {
 			e.State = cur.State
 			e.UpdatedAt = cur.UpdatedAt
+			e.PriorityOverride = cur.PriorityOverride // lifecycle-adjacent: durable (#121)
 		}
 		file.Entries = append(file.Entries, redactEntry(e))
 		seen[p.ID] = true

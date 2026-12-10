@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -116,6 +117,12 @@ type Supervisor struct {
 	// not re-acquire s.mu (tests inject a deterministic classifier).
 	repairProbe  func(projectID string) bool
 	repairTarget string
+	// Runtime scheduling management (issue #121).
+	baseStrategy string             // config.yaml strategy (the override's reset target)
+	probeSnap    *ProbeSnapshot     // queue-probe cache (drain mode; /queue reads it)
+	drainWatch   bool               // the watcher goroutine was launched
+	watchCancel  context.CancelFunc // stops the watcher on a runtime mode switch
+	lastSwitch   schedulerSwitch    // last recorded slot movement (/scheduler)
 	// Exclusive execution lease (issue #119): nil unless
 	// scheduler.strategy == "priority_drain". The durable record names the
 	// slot holder (project, issue/run, stage, checkpoint, pending work,
@@ -140,6 +147,14 @@ type Supervisor struct {
 	pollLeaseKey    string
 	coordRenew      time.Duration
 	pollLeaseLogged time.Time
+}
+
+// schedulerSwitch records one slot movement for the /scheduler report.
+type schedulerSwitch struct {
+	At     time.Time
+	From   string
+	To     string
+	Reason string
 }
 
 // NewSupervisor resolves the enabled projects of a multi-project config,
@@ -203,6 +218,11 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		lockFile.Close()
 		return nil, errors.New("no enabled projects in config")
 	}
+	// Scheduler-mode override (issue #121): the durable runtime mode wins over
+	// the static config strategy until it is reset ("default").
+	if mode := registry.SchedulerMode(); mode != "" {
+		cfg.Scheduler.Strategy = mode
+	}
 
 	var telegram *Telegram
 	if botToken != "" {
@@ -228,6 +248,7 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		registry:      registry,
 		newApp:        newAppFn,
 		drainTimeout:  30 * time.Second,
+		baseStrategy:  cfg.Scheduler.Strategy,
 	}
 	// Build the single shared backend pool (issue #20) from the registry
 	// config. It is shared by every runner so a named backend's capacity is
@@ -268,7 +289,7 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 	// computed once from the effective active set (config order for ties);
 	// runtime /add appends, so tie semantics stay stable (documented).
 	if cfg.Scheduler.drainEnabled() {
-		s.drainPlanner = newDrainPlanner(DrainOrder(active, drainPriorities(cfg)), cfg.Scheduler.Poll.drainIdle(), cfg.Scheduler.drainSkipBlocked())
+		s.drainPlanner = newDrainPlanner(DrainOrder(active, s.priorityFor), cfg.Scheduler.Poll.drainIdle(), cfg.Scheduler.drainSkipBlocked())
 		s.drainPoll = cfg.Scheduler.Poll
 		s.drainPreempt = cfg.Scheduler.Preemption.Enabled
 		s.drainSkipBlk = cfg.Scheduler.drainSkipBlocked()
@@ -288,6 +309,7 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		// backoff-paced) before granting the drain slot. A blocked or
 		// unreachable project yields to an independent runnable one.
 		snap := NewProbeSnapshot()
+		s.probeSnap = snap
 		s.queueProbe = func(ctx context.Context, id string) (ProbeResult, bool) {
 			return probeSupervisorProject(ctx, cfg, snap, id)
 		}
@@ -406,7 +428,14 @@ func (s *Supervisor) Work(ctx context.Context, _ bool) error {
 	s.launchMu.Unlock()
 
 	if s.drainPlanner != nil {
-		go s.drainMonitor(ctx)
+		// Issue #121: the watcher runs on a cancellable child context so a
+		// runtime mode switch (/scheduler parallel) can stop it cleanly.
+		wctx, wcancel := context.WithCancel(ctx)
+		s.mu.Lock()
+		s.drainWatch = true
+		s.watchCancel = wcancel
+		s.mu.Unlock()
+		go s.drainMonitor(wctx)
 	}
 
 	if s.telegram != nil {
@@ -841,13 +870,239 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 				if err := s.acquireDrainSlotLocked(ctx, next, reason); err != nil {
 					log.Printf("exec-lease: slot %s not started: %v", next, err)
 				} else {
+					// Issue #121: record and announce the switch. The notification
+					// fires ONLY on an actual slot movement to another project
+					// (no idle/unreachable spam); runnable counts come from the
+					// bounded probe and are reported as unknown when unprobed.
+					from := s.lastSwitch.To
+					s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), From: from, To: next, Reason: reason}
 					s.startRunnerLocked(next, h)
+					if from != "" && from != next {
+						s.notifySwitch(next, from, reason)
+					}
 				}
 			}
 		}
 		s.mu.Unlock()
 		s.launchMu.Unlock()
 	}
+}
+
+// --- runtime scheduling management (issue #121) ---
+
+// priorityFor resolves the effective drain priority of id: the durable
+// runtime override (registry) wins; otherwise the configured priority
+// (absent = 0). Scheduling stays deterministic Go — no LLM is involved.
+func (s *Supervisor) priorityFor(id string) int {
+	if s.registry != nil {
+		if p, ok := s.registry.Priority(id); ok {
+			return p
+		}
+	}
+	for _, p := range s.cfg.Projects {
+		if p.ID == id {
+			return p.Priority
+		}
+	}
+	return 0
+}
+
+// refreshDrainOrderLocked recomputes the drain order from the LIVE ids and
+// effective priorities (after /priority or /add-while-draining). The current
+// holder is NOT preempted: reordering affects future selection, and the
+// operator requests an explicit yield with /nextproject.
+func (s *Supervisor) refreshDrainOrderLocked() {
+	if s.drainPlanner == nil {
+		return
+	}
+	ids := idsOf(s.runners)
+	s.drainPlanner.order = DrainOrder(ids, s.priorityFor)
+}
+
+// queueInfo serves the cached probe classification for id, or ok=false when
+// no probe result is available (parallel mode, first tick, or expired
+// backoff). Counts are NEVER guessed: unknown stays unknown.
+func (s *Supervisor) queueInfo(id string) (ProbeResult, bool) {
+	if s.probeSnap == nil {
+		return ProbeResult{}, false
+	}
+	return s.probeSnap.Get(id, time.Now(), 10*time.Minute)
+}
+
+// notifySwitch announces an actual slot movement (issue #121). It fires only
+// when the slot moved to ANOTHER project — idle/unreachable states produce
+// no messages (deduplicated by construction).
+func (s *Supervisor) notifySwitch(to, from, reason string) {
+	parts := []string{fmt.Sprintf("Slot → %s (%s). Previous holder: %s.", to, reason, from)}
+	if res, ok := s.queueInfo(to); ok {
+		switch res.State {
+		case QueueRunnable:
+			parts = append(parts, fmt.Sprintf("%s queue: runnable (%d eligible issue(s) known).", to, len(res.Runnable)))
+		case QueueEmpty:
+			parts = append(parts, to+" queue: empty.")
+		case QueueUnknown:
+			parts = append(parts, to+" queue: unknown (unreachable).")
+		default:
+			parts = append(parts, fmt.Sprintf("%s queue: %s.", to, res.State))
+		}
+	} else {
+		parts = append(parts, to+" queue: unknown.")
+	}
+	if next := s.drainPlanner.NextAfter(to); next != "" && next != to {
+		parts = append(parts, "Next candidate: "+next+".")
+	}
+	s.notify(strings.Join(parts, " "))
+}
+
+// SetSchedulerMode switches the scheduler mode at runtime WITHOUT a restart
+// (issue #121): "parallel", "priority_drain" or "" (reset to the config
+// strategy). The change is persisted atomically through the registry first;
+// invalid modes never write. Entering exclusive mode cancels the extra
+// runners (bounded, durable state — they stop at their next checkpoint) so
+// the single-active-project invariant holds; leaving it stops the watcher,
+// releases the execution lease at the operator checkpoint and restarts the
+// remaining runners. Coordination (distributed) configs refuse the switch to
+// priority_drain, mirroring the load-time validation.
+func (s *Supervisor) SetSchedulerMode(mode string) error {
+	if mode != "" && mode != SchedulerParallel && mode != SchedulerPriorityDrain {
+		return fmt.Errorf("unknown scheduler mode %q (use parallel, priority_drain, or default to reset)", mode)
+	}
+	eff := mode
+	if eff == "" {
+		eff = s.baseStrategy
+	}
+	if eff == SchedulerPriorityDrain && s.cfg.Coordination.Enabled() {
+		return errors.New("priority_drain is single-host: coordination.mode distributed refuses the switch (same rule as config load)")
+	}
+	if s.registry == nil {
+		return errors.New("no runtime registry: edit scheduler.strategy in config.yaml instead")
+	}
+	if err := s.registry.SetSchedulerMode(mode); err != nil {
+		return err
+	}
+	if eff == SchedulerPriorityDrain {
+		return s.enableDrainRuntime()
+	}
+	return s.enableParallelRuntime()
+}
+
+// enableDrainRuntime enters priority-drain mode while the supervisor runs:
+// build the drain infrastructure when absent, cancel the extra runners so
+// exactly one project advances, and make sure the watcher is live. Caller:
+// SetSchedulerMode (validated + persisted beforehand).
+func (s *Supervisor) enableDrainRuntime() error {
+	s.launchMu.Lock()
+	defer s.launchMu.Unlock()
+	if s.workCtx == nil || s.workCtx.Err() != nil {
+		return errors.New("supervisor is not running; the persisted mode applies on the next start")
+	}
+	s.mu.Lock()
+	if s.drainPlanner == nil {
+		s.drainPlanner = newDrainPlanner(DrainOrder(idsOf(s.runners), s.priorityFor), s.cfg.Scheduler.Poll.drainIdle(), s.cfg.Scheduler.drainSkipBlocked())
+		s.drainPoll = s.cfg.Scheduler.Poll
+		s.drainPreempt = s.cfg.Scheduler.Preemption.Enabled
+		s.drainSkipBlk = s.cfg.Scheduler.drainSkipBlocked()
+		if s.cfg.Scheduler.RepairPreemption {
+			s.repairPreempt = true
+			if s.repairProbe == nil {
+				s.repairProbe = func(id string) bool {
+					h := s.runnerHandles[id]
+					if h == nil || h.app == nil {
+						return false
+					}
+					return h.app.currentIncident() != nil
+				}
+			}
+		}
+		if s.probeSnap == nil {
+			snap := NewProbeSnapshot()
+			s.probeSnap = snap
+			cfg := s.cfg
+			s.queueProbe = func(ctx context.Context, id string) (ProbeResult, bool) {
+				return probeSupervisorProject(ctx, cfg, snap, id)
+			}
+		}
+		if s.execLease == nil {
+			host, herr := os.Hostname()
+			if herr != nil || host == "" {
+				host = "unknown-host"
+			}
+			s.execLease = NewExecLease(s.cfg.StateDir, host)
+		}
+	} else {
+		s.refreshDrainOrderLocked()
+	}
+	// Drain existing workers to safe checkpoints: every started runner except
+	// the target candidate is cancelled (bounded; durable state; the workers
+	// stop at their next checkpoint — same mechanism as a drain handoff).
+	target := s.drainPlanner.Candidate()
+	for id, h := range s.runnerHandles {
+		if id == target || !h.started || h.cancel == nil {
+			continue
+		}
+		h.preempted = true
+		h.cancel()
+	}
+	if !s.drainWatch {
+		wctx, wcancel := context.WithCancel(s.workCtx)
+		s.watchCancel = wcancel
+		s.drainWatch = true
+		go s.drainMonitor(wctx)
+	}
+	if target != "" {
+		if h, ok := s.runnerHandles[target]; ok && !h.started {
+			if err := s.acquireDrainSlotLocked(context.Background(), target, "mode switch to priority_drain"); err == nil {
+				s.startRunnerLocked(target, h)
+			}
+		}
+	}
+	s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), Reason: "mode switch to priority_drain"}
+	s.mu.Unlock()
+	return nil
+}
+
+// enableParallelRuntime leaves exclusive mode: stop the watcher, release the
+// execution lease at the operator checkpoint (the deferred release no-ops
+// when no lease is held), and restart every registered runner. Caller:
+// SetSchedulerMode.
+func (s *Supervisor) enableParallelRuntime() error {
+	s.launchMu.Lock()
+	defer s.launchMu.Unlock()
+	if s.workCtx == nil || s.workCtx.Err() != nil {
+		return errors.New("supervisor is not running; the persisted mode applies on the next start")
+	}
+	s.mu.Lock()
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+		s.drainWatch = false
+	}
+	s.drainPlanner = nil
+	s.repairTarget = ""
+	if s.execLease != nil && s.execEpoch.Load() != 0 && s.execHolderID != "" {
+		s.releaseExecLeaseLocked(s.execHolderID, "operator switch to parallel", ExecCheckpointOperator)
+	}
+	for id, h := range s.runnerHandles {
+		if h.started && h.done != nil {
+			// The drain switch cancelled this runner and its worker returned;
+			// reset the handle so the restart actually re-launches it.
+			select {
+			case <-h.done:
+				h.started = false
+				h.cancel = nil
+				h.done = nil
+				h.preempted = false
+			default:
+				continue // still draining: the normal exit path handles it
+			}
+		}
+		if !h.started {
+			s.startRunnerLocked(id, h)
+		}
+	}
+	s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), Reason: "mode switch to parallel"}
+	s.mu.Unlock()
+	return nil
 }
 
 // execOpTimeout bounds every exec-lease file operation driven from a runner
@@ -1224,6 +1479,292 @@ func (s *Supervisor) registryInspect(id string) {
 	s.notify(line)
 }
 
+// --- issue #121: priority / scheduler / queue / nextproject controls ---
+
+// registryPriority implements "/priority [<id> <int|reset>]". With no
+// arguments it reports the effective priorities in drain order; with an id
+// it validates and persists a runtime override atomically (invalid or unknown
+// ids change nothing). Reordering affects future selection — the current
+// holder is not preempted; /nextproject requests the explicit yield.
+func (s *Supervisor) registryPriority(rest string) {
+	fields := strings.Fields(strings.TrimSpace(rest))
+	s.mu.Lock()
+	reg := s.registry
+	s.mu.Unlock()
+	if reg == nil {
+		s.notify("Registry unavailable.")
+		return
+	}
+	if len(fields) == 0 {
+		order := s.drainOrderSnapshot()
+		mode := "parallel"
+		if s.drainModeActive() {
+			mode = "priority_drain"
+		}
+		if len(order) == 0 {
+			s.notify(fmt.Sprintf("Scheduler mode: %s. Drain order: (empty).", mode))
+			return
+		}
+		s.notify(fmt.Sprintf("Scheduler mode: %s. Drain order: %s. Set with: /priority <id> <int|reset>.", mode, strings.Join(order, " > ")))
+		return
+	}
+	if len(fields) != 2 {
+		s.notify("Usage: /priority <project-id> <int -1000..1000|reset> — or /priority to show the effective drain order.")
+		return
+	}
+	id, arg := fields[0], fields[1]
+	if _, ok := reg.Inspect(id); !ok {
+		s.notify(fmt.Sprintf("Unknown project %q — /priority changed nothing. /projects lists the registry ids.", id))
+		return
+	}
+	if arg == "reset" {
+		if err := reg.SetPriority(id, 0, true); err != nil {
+			s.notify("/priority failed: " + err.Error())
+			return
+		}
+		s.applyPriorityOrderLocked()
+		s.notify(fmt.Sprintf("Priority override cleared for %s — the configured priority applies again. Reordering affects future selection; /nextproject requests a safe yield now.", id))
+		return
+	}
+	var prio int
+	if !allDigits(arg) {
+		s.notify(fmt.Sprintf("Invalid priority %q — /priority changed nothing. Use an integer in -1000..1000 or 'reset'.", arg))
+		return
+	}
+	if n, err := strconv.Atoi(arg); err != nil || n < -1000 || n > 1000 {
+		s.notify(fmt.Sprintf("Invalid priority %q — /priority changed nothing. Use an integer in -1000..1000 or 'reset'.", arg))
+		return
+	} else {
+		prio = n
+	}
+	if err := reg.SetPriority(id, prio, false); err != nil {
+		s.notify("/priority failed: " + err.Error())
+		return
+	}
+	s.applyPriorityOrderLocked()
+	s.notify(fmt.Sprintf("Priority override for %s set to %d (runtime override wins over config). Reordering affects future selection; /nextproject requests a safe yield now.", id, prio))
+}
+
+// allDigits reports whether s is a plain base-10 integer (optional leading
+// sign), so "12abc" never coerces to 12.
+func allDigits(s string) bool {
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "+"), "-")
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// applyPriorityOrderLocked recomputes the drain order after a priority change.
+func (s *Supervisor) applyPriorityOrderLocked() {
+	s.launchMu.Lock()
+	s.mu.Lock()
+	s.refreshDrainOrderLocked()
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+}
+
+// drainModeActive reports whether the exclusive drain scheduler is live.
+func (s *Supervisor) drainModeActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.drainPlanner != nil
+}
+
+// registryScheduler implements "/scheduler [<mode>]": with no argument it
+// reports the mode, drain order, active project, next candidate, probe
+// freshness and the last switch; with a mode it switches at runtime
+// (persisted first; invalid modes change nothing).
+func (s *Supervisor) registryScheduler(rest string) {
+	arg := strings.TrimSpace(rest)
+	if arg == "" {
+		order := s.drainOrderSnapshot()
+		s.mu.Lock()
+		active := ""
+		for id, h := range s.runnerHandles {
+			if h.started {
+				active = id
+				break
+			}
+		}
+		var next string
+		if s.drainPlanner != nil {
+			if active != "" {
+				next = s.drainPlanner.NextAfter(active)
+			}
+			if next == "" {
+				next = s.drainPlanner.Candidate()
+			}
+		}
+		sw := s.lastSwitch
+		mode := "parallel"
+		if s.drainPlanner != nil {
+			mode = "priority_drain"
+		}
+		s.mu.Unlock()
+		line := "Scheduler: " + mode
+		if len(order) > 0 {
+			line += " | order: " + strings.Join(order, " > ")
+		}
+		if active != "" {
+			line += " | active: " + active
+			if res, ok := s.queueInfo(active); ok {
+				line += " [" + string(res.State)
+				if res.State == QueueRunnable {
+					line += fmt.Sprintf(", %d eligible", len(res.Runnable))
+				}
+				line += "]"
+			}
+		}
+		if next != "" {
+			line += " | next candidate: " + next
+		}
+		if !sw.At.IsZero() {
+			line += " | last switch: " + sw.Reason
+			if sw.From != "" {
+				line = fmt.Sprintf("%s (%s → %s)", line, sw.From, sw.To)
+			}
+			line += " at " + sw.At.Format(time.RFC3339)
+		}
+		s.notify(line)
+		return
+	}
+	if arg == "default" {
+		arg = ""
+	}
+	if err := s.SetSchedulerMode(arg); err != nil {
+		s.notify("Scheduler switch refused: " + err.Error())
+		return
+	}
+	mode := arg
+	if mode == "" {
+		mode = "default"
+	}
+	s.notify(fmt.Sprintf("Scheduler mode set to %q (persisted; survives restart). Drain/parallel transition happens at safe checkpoints — no issue is lost.", mode))
+}
+
+// registrySchedulerModeLocked describes the effective scheduler mode.
+func (s *Supervisor) registrySchedulerModeLocked() string {
+	switch {
+	case s.drainPlanner != nil:
+		return "priority_drain (runtime)"
+	default:
+		return "parallel"
+	}
+}
+
+// registryQueue implements "/queue": the per-project queue classification.
+// Blocked and empty are ALWAYS distinct, and counts are only reported when
+// the bounded probe actually produced them (never guessed).
+func (s *Supervisor) registryQueue() {
+	order := s.drainOrderSnapshot()
+	s.mu.Lock()
+	mode := s.registrySchedulerModeLocked()
+	s.mu.Unlock()
+	if len(order) == 0 {
+		s.notify("Queue report: no projects.")
+		return
+	}
+	line := "Queue report (" + mode + "): "
+	first := true
+	for _, entry := range order {
+		id := entry
+		if i := strings.IndexByte(entry, '('); i >= 0 {
+			id = entry[:i]
+		}
+		res, ok := s.queueInfo(id)
+		if !first {
+			line += " | "
+		}
+		first = false
+		if !ok {
+			line += id + ": unknown (not probed yet)"
+			continue
+		}
+		line += id + ": " + string(res.State)
+		switch res.State {
+		case QueueRunnable:
+			line += fmt.Sprintf(" (%d eligible)", len(res.Runnable))
+		case QueueBlocked:
+			line += " (" + res.Reason + ")"
+		case QueueUnknown:
+			line += " (" + res.Reason + ")"
+		}
+		if !res.ProbedAt.IsZero() {
+			line += " probed " + time.Since(res.ProbedAt).Round(time.Second).String() + " ago"
+		}
+	}
+	s.notify(line)
+}
+
+// registryNextProject implements "/nextproject": an explicit safe yield from
+// the current holder. The worker is cancelled with a bounded deadline and
+// persists its state (the execution lease records the issue_boundary
+// checkpoint); the slot then rotates to the next drain candidate. Parallel
+// mode has no slot to rotate — the command says so instead of acting.
+func (s *Supervisor) registryNextProject() {
+	s.launchMu.Lock()
+	s.mu.Lock()
+	if s.drainPlanner == nil {
+		s.mu.Unlock()
+		s.launchMu.Unlock()
+		s.notify("nextproject requires scheduler.mode priority_drain (no exclusive slot to yield in parallel mode).")
+		return
+	}
+	var holder string
+	for id, h := range s.runnerHandles {
+		if h.started && h.cancel != nil {
+			holder = id
+			s.drainPlanner.MarkFailed(id)
+			s.pendingExec = &execRelease{id: id, checkpoint: ExecCheckpointIssueBoundary, reason: "operator nextproject"}
+			h.preempted = true
+			h.cancel()
+			break
+		}
+	}
+	next := s.drainPlanner.NextAfter(holder)
+	if next == "" {
+		next = s.drainPlanner.Candidate()
+	}
+	if holder != "" {
+		s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), From: holder, To: next, Reason: "operator nextproject"}
+	}
+	s.mu.Unlock()
+	s.launchMu.Unlock()
+	if holder == "" {
+		s.notify("No active project to yield — the next candidate will start on its own: " + next)
+		return
+	}
+	s.notify(fmt.Sprintf("Safe yield requested for %s: the worker stops at its next checkpoint (durable state kept, lease released on return). Next candidate: %s.", holder, next))
+}
+
+// drainOrderSnapshot renders the current drain order for reports: ids in
+// order with their effective priorities and the override marker.
+func (s *Supervisor) drainOrderSnapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	order := idsOf(s.runners)
+	if s.drainPlanner != nil {
+		order = s.drainPlanner.order
+	}
+	out := make([]string, 0, len(order))
+	for _, id := range order {
+		mark := ""
+		if s.registry != nil {
+			if _, ok := s.registry.Priority(id); ok {
+				mark = " (override)"
+			}
+		}
+		out = append(out, fmt.Sprintf("%s(prio %d%s)", id, s.priorityFor(id), mark))
+	}
+	return out
+}
+
 // confirmRemove executes a pending /remove <id> purge confirmation (issue #23,
 // AC-5): same user, exact scope and live TTL — never guessed.
 func (s *Supervisor) confirmRemove(userID int64, id string) {
@@ -1494,6 +2035,18 @@ func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, tex
 		return true
 	case "/inspect":
 		s.registryInspect(rest)
+		return true
+	case "/priority":
+		s.registryPriority(rest)
+		return true
+	case "/scheduler":
+		s.registryScheduler(rest)
+		return true
+	case "/queue":
+		s.registryQueue()
+		return true
+	case "/nextproject":
+		s.registryNextProject()
 		return true
 	}
 	// "confirm ..." — the explicit confirmation replies (issue #22 AC-4 for
@@ -1800,6 +2353,11 @@ func supervisorHelp() string {
 /start <id>: resume an archived project (no restart)
 /remove <id> [purge]: archive a project; purge deletes its state tree after confirmation
 /inspect <id>: show one project's durable registry record (state, origin, definition)
+/priority [<id> <int|reset>]: show effective priorities (drain order) or set/clear a runtime priority override (no restart; future selection)
+/scheduler: show the scheduling mode, drain order, active project, next candidate and last switch
+/scheduler <parallel|priority_drain|default>: switch mode at runtime (default resets to config.yaml; workers drain to safe checkpoints)
+/queue: per-project queue classification (runnable/blocked/empty/unknown) with freshness when probed
+/nextproject: request a safe yield from the current project (stops at the next checkpoint; the slot advances)
 <command> <id>: run /status, /models, /use, /pause, /resume, /retry, /skip, /fix, /chat, /ask, /close, /reinvestigate, /exit on one project — the project id goes LAST
 Unqualified commands only run after /select <id>. /begin is not available in multi-project mode (except a single-project registry).`
 }
