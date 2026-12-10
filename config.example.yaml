@@ -701,6 +701,17 @@ telegram_chat_id: 0
 #   max_file_bytes: 1048576           # per-file indexing bound (0 = default)
 #   skip_dirs: [vendor, node_modules, .git, dist, build]   # optional override
 
+# Repository knowledge caching (issue #144, default off): bounded
+# per-project metadata with provenance and revision/content hashes.
+# Digests and references only (never raw source); session-scoped compact
+# references for repeated unchanged reads; verification entries stay
+# diff-bound. CLI: knowledge-cache-benchmark
+# knowledge_cache:
+#   enabled: false
+#   version: 1                        # only 1 is supported
+#   max_entries: 512                  # store entry bound (0 = default)
+#   max_bytes: 2097152                # serialized store bound (0 = default)
+
 # Opt IN to structured context artifacts (issue #140). Default off:
 # the legacy concatenated handoff context stays byte-identical. When
 # enabled, each phase handoff persists a versioned context.json artifact

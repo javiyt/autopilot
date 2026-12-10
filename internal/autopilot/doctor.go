@@ -53,6 +53,7 @@ func Doctor(parent context.Context, cfg Config) (string, error) {
 	} else {
 		lines = append(lines, "repo-index: disabled (default: unbounded search surface)")
 	}
+	lines = append(lines, KnowledgeCacheDiagnostics(cfg)...)
 	managed, err := ManagedDoctor(ctx, cfg)
 	if err != nil {
 		return "", err
