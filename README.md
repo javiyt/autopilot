@@ -426,7 +426,12 @@ as the source of truth for behavior:
   command menu (`setMyCommands`, issue #128): one authoritative registry
   drives `/help`, the menu and the dispatch-coverage guard tests; the sync is
   idempotent, lease-holder-only, bounded and never blocks development; opt
-  out with `telegram_commands_disabled: true`.
+  out with `telegram_commands_disabled: true`. Parameterized commands also
+  get **interactive inline-keyboard selectors** (issue #129): bare `/use`,
+  `/fix`, cursorless `/pause`//`resume`, `/priority` and `/scheduler` open
+  server-bound menus (opaque short callbacks, per-callback authorization,
+  explicit confirmation for disruptive actions, duplicate-tap protection);
+  textual commands stay fully backward compatible.
 
 ## Linux Installation
 

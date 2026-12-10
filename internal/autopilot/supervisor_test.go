@@ -629,7 +629,19 @@ func TestSupervisorUnqualifiedGuard(t *testing.T) {
 	ctx := context.Background()
 
 	aPre, bPre := a.snapshot(), b.snapshot()
-	stateChanging := []string{"/pause", "/resume", "/retry", "/skip", "/fix", "/reset"}
+	// Issue #129: the cursorless bare /pause and /resume (previously rejected
+	// by the state-changing guard) now open the interactive project selector;
+	// every other state-changing command keeps the textual guard.
+	rec := withKeypadAPI(t)
+	t.Cleanup(func() { resetKeypadsForTest()() })
+	menuCommands := []string{"/pause", "/resume"}
+	for _, cmd := range menuCommands {
+		s.route(ctx, 1, cmd)
+		if len(rec.menus()) == 0 || !strings.Contains(rec.lastText(), cmd) {
+			t.Errorf("%s must open the project selector menu, last request = %q", cmd, rec.lastText())
+		}
+	}
+	stateChanging := []string{"/retry", "/skip", "/fix", "/reset"}
 	// notify() is async: synchronize after every command on the cumulative
 	// sink count so each index is deterministic.
 	for i, cmd := range stateChanging {
@@ -760,29 +772,39 @@ func TestPauseAllConfirmation(t *testing.T) {
 	if a.snapshot().Paused || b.snapshot().Paused {
 		t.Fatal("confirmation must not pause before the confirm reply")
 	}
-	// Unqualified /pause before confirm: the no-selection guard, not a pause.
-	step("/pause", 2, "can change a project's state")
+	// Unqualified /pause before confirm: since issue #129 the cursorless bare
+	// form opens the interactive project selector instead of the guard text —
+	// and, like the old guard, it pauses nothing and sends no notification.
+	rec := withKeypadAPI(t)
+	t.Cleanup(func() { resetKeypadsForTest()() })
+	s.route(ctx, 1, "/pause")
+	if len(rec.menus()) == 0 {
+		t.Fatalf("bare /pause must open the project selector menu")
+	}
+	if msgs0 := sink.capture(); len(msgs0) != 1 {
+		t.Fatalf("the selector menu must not notify, got %v", msgs0)
+	}
 	// Wrong action: refused.
-	step("confirm resume all", 3, `Nothing to confirm (no pending "resume all"`)
+	step("confirm resume all", 2, `Nothing to confirm (no pending "resume all"`)
 	// Different user: refused.
 	s.route(ctx, 2, "confirm pause all")
-	msgs := sink.waitForExact(4, notifyWaitTimeout)
-	if !strings.Contains(safeIndex(msgs, 3), "Nothing to confirm") {
-		t.Fatalf("a different user must not confirm: %q", safeIndex(msgs, 3))
+	msgs := sink.waitForExact(3, notifyWaitTimeout)
+	if !strings.Contains(safeIndex(msgs, 2), "Nothing to confirm") {
+		t.Fatalf("a different user must not confirm: %q", safeIndex(msgs, 2))
 	}
 	// Correct user + action: both runners pause.
-	step("confirm pause all", 5, "Paused all 2 projects")
+	step("confirm pause all", 4, "Paused all 2 projects")
 	if !a.snapshot().Paused || !b.snapshot().Paused {
 		t.Fatalf("confirm pause all must pause both runners: a=%v b=%v", a.snapshot().Paused, b.snapshot().Paused)
 	}
 	// /resume all executes directly and restores.
-	step("/resume all", 6, "Resumed all 2 projects")
+	step("/resume all", 5, "Resumed all 2 projects")
 	if a.snapshot().Paused || b.snapshot().Paused {
 		t.Fatalf("resume all must un-pause both runners: a=%v b=%v", a.snapshot().Paused, b.snapshot().Paused)
 	}
 	// Nothing pending anymore: stray confirms are refused.
-	step("confirm pause all", 7, `Nothing to confirm (no pending "pause all"`)
-	step("confirm", 8, "Nothing to confirm. Use /pause all")
+	step("confirm pause all", 6, `Nothing to confirm (no pending "pause all"`)
+	step("confirm", 7, "Nothing to confirm. Use /pause all")
 }
 
 // TestPauseAllSingleProject (issue #22, AC-4): a single-project registry

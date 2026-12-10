@@ -98,3 +98,67 @@ telegram_commands_language: ""
   absent until their feature is configured — this is not a failure.
 - In multi-project deployments, menu registration happens in the Supervisor
   process only; a runner logging nothing about sync is expected.
+## Interactive inline-keyboard flows (issue #129)
+
+Telegram's native menu can only insert command NAMES — never arguments. For
+the supported parameterized commands the bot therefore offers deterministic,
+server-bound inline-keyboard selectors, so the whole management surface works
+from a phone without memorizing syntax. No inference is involved: navigation
+and confirmation are pure Go + Bot API calls.
+
+### What is interactive
+
+| Command | Flow |
+|---|---|
+| `/use` (bare) | phase → allowed model → **Confirm** (applies exactly `/use <phase> <number>`) |
+| `/fix` (bare, blocked issue) | the bot asks for the recovery instruction as your NEXT message; `/cancel` aborts |
+| `/pause`, `/resume` (bare, cursorless, 2+ projects) | project selector → **Confirm** (pauses/resumes only that project) |
+| `/priority` (bare) | project → preset value (`10/20/50/100/reset`) → **Confirm** |
+| `/scheduler` (bare) | mode picker with the full scheduler report → **Confirm** |
+
+Textual commands keep full support and remain byte-compatible: an explicit
+argument (`/use implement 2`, `/pause alpha`, `/priority alpha 40`, …) always
+goes through the ORIGINAL parser. Interactive execution synthesizes exactly
+that textual command, so authorization, confirmation semantics, budgets,
+safe checkpoints and execution leases are re-checked there — a menu never
+bypasses anything. Where a command already had an exact textual meaning
+(e.g. `/pause` with a `/select` cursor, bare `/select`, bare `/remove`), the
+textual behavior is unchanged and no menu is offered.
+
+### Security and reliability guarantees
+
+- **Opaque, short callbacks**: `callback_data` is `k:` + 12 hex chars (well
+  inside Telegram's 64-byte limit). Prompts, credentials and repository
+  content are NEVER encoded in it — all state lives server-side.
+- **Bound interactions**: every menu is bound to the authorized user, the
+  configured chat, the operation and a 10-minute TTL. Authorization is
+  re-checked on EVERY callback and again before the final action; cross-user,
+  cross-chat and stale callbacks are refused.
+- **No double execution**: confirmed mutations are consumed under a lock —
+  duplicate taps, reordered callbacks and Telegram redelivery report
+  "already applied" and never re-run.
+- **Expired/removed targets**: an expired or post-restart button offers a
+  fresh menu instead of executing; a project removed from the registry before
+  the confirm tap fails through the normal route validation.
+- **Ownership**: only the owning controller handles interactions — the
+  Supervisor owns registry-wide menus, a standalone runner owns its own.
+- **Disruptive actions always confirm**: skip-style/global controls and mode
+  switches show the exact target and effect first; merely opening a menu is
+  never approval. Read-only views never mutate state.
+
+### Cancellation
+
+Every menu carries a ✕ Cancel button (textual `/cancel` aborts the `/fix`
+prompt). Cancelling makes no change; the free-text `/fix` prompt is
+single-use — an unrelated message after it is never consumed.
+
+### Troubleshooting
+
+- "This menu expired. Send the command again…" — the 10-minute TTL elapsed or
+  the process restarted; re-invoke the command.
+- "This selection was already applied." — the button was tapped twice or
+  Telegram redelivered the callback; nothing was re-executed.
+- "Access denied. This menu belongs to another operator/chat." — the button
+  was bound to a different authorized identity.
+- `telegram_commands_disabled: true` disables menus entirely and restores
+  pure textual behavior (including the bare `/use` usage line).

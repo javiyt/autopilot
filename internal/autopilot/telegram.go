@@ -384,7 +384,22 @@ type telegramUpdate struct {
 			IsBot  bool  `json:"is_bot"`
 		} `json:"from"`
 		Data string `json:"data"`
+		// Message is the menu message the button lives in (issue #129): the
+		// poll loop uses its chat id to reject cross-chat callbacks and its
+		// message id is the bound interaction target.
+		Message struct {
+			MessageID int `json:"message_id"`
+			Chat      struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+		} `json:"message"`
 	} `json:"callback_query"`
+}
+
+// ownsChat reports whether a callback_query arrived from the bot's
+// authorized chat (issue #129: cross-chat callbacks never execute).
+func (t *Telegram) ownsChat(id int64) bool {
+	return id == 0 || id == t.chatID
 }
 
 func (t *Telegram) Poll(ctx context.Context, app *App) {
@@ -436,7 +451,7 @@ func (t *Telegram) Poll(ctx context.Context, app *App) {
 			// like a command, then answer the callback so the client's loading
 			// spinner clears even when the handler refused (access denied,
 			// stale button).
-			if u.CallbackQuery.ID != "" && u.CallbackQuery.From.UserID != 0 {
+			if u.CallbackQuery.ID != "" && u.CallbackQuery.From.UserID != 0 && t.ownsChat(u.CallbackQuery.Message.Chat.ID) {
 				app.HandleTelegramCallback(ctx, u.CallbackQuery.From.UserID, u.CallbackQuery.Data)
 				acCtx, acCancel := context.WithTimeout(ctx, 10*time.Second)
 				_ = t.AnswerCallback(acCtx, u.CallbackQuery.ID)
@@ -480,6 +495,26 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 	if a.cfg.AuthorizedUserID > 0 && userID != a.cfg.AuthorizedUserID {
 		_ = sendTelegram(a.telegram, ctx, "Access denied. Only authorized users can control this bot.")
 		return
+	}
+
+	// Pending /fix keypad prompt (issue #129): plain free text is consumed as
+	// the recovery instruction ONLY while a prompt is pending and ONLY from
+	// the bound operator; unrelated messages with no pending prompt fall
+	// through untouched. /cancel aborts the prompt.
+	if !strings.HasPrefix(text, "/") {
+		if instr, ok := a.takeKeypadPrompt(userID, text); ok {
+			a.HandleTelegram(ctx, userID, "/fix "+instr)
+			return
+		}
+	} else if text == "/cancel" {
+		a.mu.Lock()
+		had := a.keypadPrompt != nil
+		a.keypadPrompt, a.keypadPromptToken = nil, ""
+		a.mu.Unlock()
+		if had {
+			a.notify("Cancelled. No change was made.")
+			return
+		}
 	}
 
 	cmd := strings.SplitN(parts[0], "@", 2)[0]
@@ -551,6 +586,9 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		reply(strings.Join(lines, "\n"))
 	case "/use":
 		if len(parts) < 3 {
+			if offerUseKeypad(ctx, a, userID) {
+				return
+			}
 			reply("Usage: /use <investigate|plan|implement|review|chat> <model number>")
 			return
 		}
@@ -613,6 +651,9 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		reply("Retrying the blocked phase. If it needs a model, a fresh Pi session will be launched; deterministic gates remain enforced.")
 	case "/fix":
 		if rest == "" {
+			if offerFixKeypad(ctx, a, userID) {
+				return
+			}
 			reply("Usage: /fix <your recovery instruction>")
 			return
 		}
@@ -886,6 +927,12 @@ func (a *App) callbackData(action string) string {
 func (a *App) HandleTelegramCallback(ctx context.Context, userID int64, data string) {
 	if a.cfg.AuthorizedUserID > 0 && userID != a.cfg.AuthorizedUserID {
 		a.notify("Access denied. Only authorized users can control this bot.")
+		return
+	}
+	// Interactive keypad flows (issue #129): "k:"-prefixed tokens advance a
+	// server-bound menu; everything else keeps the ALREADY_DONE routing.
+	if strings.HasPrefix(data, keypadCallbackPrefix) {
+		a.handleAppKeypad(ctx, userID, a.cfg.TelegramChatID, data)
 		return
 	}
 	reply := func(s string) { a.notify(s) }
