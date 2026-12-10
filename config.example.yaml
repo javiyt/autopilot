@@ -788,8 +788,13 @@ telegram_chat_id: 0
 #   skip_blocked: true          # paused/blocked projects yield the slot (default true)
 #
 # Notes: workers.max_parallel > 1 contradicts priority_drain (rejected at
-# load); preemption and max_active_projects are rejected outside it. Docs:
-# docs/multi-project.md ("Priority-drain scheduling").
+# load); preemption and max_active_projects are rejected outside it.
+# priority_drain is single-host: coordination.mode "distributed" with it is
+# rejected at load. The drain slot holder is tracked in a durable fenced
+# record at <state_dir>/exec_lease.json (owner project, issue/run, epoch,
+# stage, checkpoint, pending work, switch reason) — see
+# docs/multi-project.md ("Exclusive execution lease", issue #119).
+# Docs: docs/multi-project.md ("Priority-drain scheduling").
 #
 # ======================= MULTI-INSTANCE COORDINATION (issue #24) =======================
 #

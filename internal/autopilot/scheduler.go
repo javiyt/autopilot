@@ -155,6 +155,14 @@ func validateScheduler(cfg Config) error {
 	if len(cfg.Projects) == 0 {
 		return fmt.Errorf("scheduler.strategy %q requires a projects registry", SchedulerPriorityDrain)
 	}
+	if cfg.Coordination.Enabled() {
+		// Issue #119: the exclusive execution lease is single-host by design
+		// (the registry lock allows one supervisor per registry root). A
+		// multi-host topology is REFUSED instead of being guarded by local
+		// locks across machines; use coordination.mode: distributed (#24)
+		// without drain scheduling for multiple instances.
+		return fmt.Errorf("scheduler.strategy %q supports a single-host supervisor: coordination.mode %q (multi-instance) is not supported with drain scheduling (remove one of the two)", SchedulerPriorityDrain, "distributed")
+	}
 	if cfg.Scheduler.MaxActiveProjects != 0 && cfg.Scheduler.MaxActiveProjects != 1 {
 		return fmt.Errorf("scheduler.max_active_projects must be 1 with strategy %q (got %d)", SchedulerPriorityDrain, cfg.Scheduler.MaxActiveProjects)
 	}
