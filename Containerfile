@@ -25,7 +25,7 @@
 # so the Go toolchain runs natively while producing a target-arch static
 # binary. CGO is disabled so the binary runs on any matching linux arch,
 # including under QEMU for the arm64 CI smoke.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS go-build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
@@ -62,14 +62,16 @@ ARG UID=1000
 ARG GID=1000
 # External tool pins (all verified by sha256 at build — supply chain, AC-1/AC-4).
 # gh release: tag + per-arch tarball checksum (published by cli/cli).
-ARG GH_VERSION=v2.106.0
-ARG GH_SHA256_AMD64=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
-ARG GH_SHA256_ARM64=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67
-# Go toolchain pin (matches go.mod 1.27.4): per-arch tarball checksum (published
+ARG GH_VERSION=v2.106.1
+ARG GH_SHA256_AMD64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+ARG GH_SHA256_ARM64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
+# Go toolchain pin (image ships 1.27.5; the go.mod minimum stays 1.27.4
+# until a deliberate, documented bump — see docs/container-pins.md):
+# per-arch tarball checksum (published
 # by go.dev). Copied into PATH so Go check_commands run in-container (AC-8).
-ARG GO_VERSION=1.27.4
-ARG GO_SHA256_AMD64=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
-ARG GO_SHA256_ARM64=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+ARG GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
 # Exact Pi npm version (issue #14, AC-1): pinned, never @latest.
 ARG PI_VERSION=1.7.0
 
@@ -114,26 +116,25 @@ RUN set -eu && \
     /usr/local/go/bin/go version
 
 # --- Pi CLI (exact npm pin) --------------------------------------------------
-# Install the exact pinned Pi version into a local project (NOT `npm install
-# -g`): the project carries npm `overrides` entries pinning cross-spawn to
-# ^7.0.7 and minimatch to ^11.0.8. pi-coding-agent@1.7.0 depends (via pi-mcp)
-# on cross-spawn <7.0.7, which carries GHSA-ghv9-86vm-4v8m (command injection
-# on Windows), and pins minimatch 11.0.3, inside the vulnerable range
-# (7.4.0 - 11.0.7) of GHSA-cf2h-pxjq-68xw / GHSA-c859-jr93-m5j4 /
-# GHSA-hqmv-qgp3-jx75 (fixed in 11.0.8). No fixed pi-coding-agent exists
-# (1.7.0 is the latest pin), so the overrides are the only way to ship a
-# fail-on-critical-Trivy-clean, npm-audit-clean image (AC-9, issue #82
-# convention; issue #23 rework — the image.yml npm audit gate blocked PR #95
-# on these findings). The `pi` bin is symlinked onto /usr/local/bin so PATH
-# and container/smoke.sh keep working. --no-audit --no-fund keeps the build
-# quiet and network-light; the npm cache is cleaned afterwards so no registry
-# metadata (or credentials) is baked into a layer (AC-4).
+# Install the exact pinned Pi version from the TRACKED npm manifest
+# (container/pi-package.json, issue #151 — single source of truth shared
+# with the image npm audit gate, which audits this exact locked tree).
+# The manifest carries npm `overrides` pinning cross-spawn to ^7.0.7 and
+# minimatch to ^11.0.8 (GHSA-ghv9-86vm-4v8m; GHSA-cf2h-pxjq-68xw /
+# GHSA-c859-jr93-m5j4 / GHSA-hqmv-qgp3-jx75 — history in
+# docs/container-pins.md). The `pi` bin is symlinked onto /usr/local/bin
+# so PATH and container/smoke.sh keep working. --no-audit --no-fund keeps
+# the build quiet and network-light; the npm cache is cleaned afterwards
+# so no registry metadata (or credentials) is baked into a layer (AC-4).
+# CI enforces manifest == pins.yaml via `update-container-pins --check`.
+COPY container/pi-package.json /tmp/pi-package.json
 RUN set -eu && \
     mkdir -p /opt/pi && cd /opt/pi && \
-    printf '{"name":"pi-pinned","version":"1.0.0","private":true,"dependencies":{"@earendil-works/pi-coding-agent":"%s"},"overrides":{"cross-spawn":"^7.0.7","minimatch":"^11.0.8"}}\n' "${PI_VERSION}" > package.json && \
+    cp /tmp/pi-package.json ./package.json && \
     npm install --omit=dev --no-audit --no-fund && \
     ln -sf /opt/pi/node_modules/.bin/pi /usr/local/bin/pi && \
     npm cache clean --force && \
+    rm -f /tmp/pi-package.json && \
     cd / && \
     pi --version
 

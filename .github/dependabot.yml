@@ -37,8 +37,12 @@ updates:
     open-pull-requests-limit: 5
 
   # Docker / OCI images (Containerfile at the repository root, issue #14).
-  # The repository now ships a multi-arch controller image; Dependabot tracks
-  # the pinned base-image tags + the gh/Go release pins declared as ARGs.
+  # OWNERSHIP (issue #151): Dependabot owns ONLY the base-image FROM tags.
+  # The gh/Go release pins, their per-arch sha256 checksums and the Pi npm
+  # pin are NOT tracked here — Dependabot cannot update checksums or keep
+  # multi-arch hashes atomic. They are owned by cmd/update-container-pins
+  # (container/pins.yaml manifest, `--check` gate in image.yml, documented
+  # local `--update` workflow). Each dependency has exactly one updater.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

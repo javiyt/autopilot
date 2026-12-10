@@ -1,0 +1,15 @@
+version: 1
+syntax: docker/dockerfile:1
+gh_version: v2.106.1
+gh_sha256_amd64: 1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+gh_sha256_arm64: b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024
+go_version: 1.27.5
+go_sha256_amd64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+go_sha256_arm64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+go_builder_image: golang:1.27.5-bookworm
+runtime_image: node:26.13.1-trixie-slim
+pi_version: 1.7.0
+npm_overrides:
+    cross-spawn: ^7.0.7
+    minimatch: ^11.0.8
+trivy_version: 0.76.2
