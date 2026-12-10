@@ -413,3 +413,43 @@ func TestDrainAbsentPreservesLegacy(t *testing.T) {
 		t.Fatalf("legacy mode must start every runner: %v", order())
 	}
 }
+
+func TestDrainMonitorQueueProbeSkipsBlocked(t *testing.T) {
+	// alpha (higher priority) has a BLOCKED queue; beta is independent and
+	// runnable. With the queue probe wired, the slot goes to beta.
+	s, order := drainTestSupervisor(t, []string{"alpha", "beta"}, []string{"alpha", "beta"}, false)
+	s.queueProbe = func(ctx context.Context, id string) (ProbeResult, bool) {
+		if id == "alpha" {
+			return ProbeResult{ProjectID: id, State: QueueBlocked}, true
+		}
+		return ProbeResult{ProjectID: id, State: QueueRunnable}, true
+	}
+	startDrainSupervisor(t, s, "")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		if len(order()) >= 1 {
+			break
+		}
+	}
+	got := order()
+	if len(got) != 1 || got[0] != "beta" {
+		t.Fatalf("blocked alpha must yield to runnable beta: %v", got)
+	}
+	// A failing probe (ok=false) never blocks: alpha takes the slot.
+	s2, order2 := drainTestSupervisor(t, []string{"alpha", "beta"}, []string{"alpha", "beta"}, false)
+	s2.queueProbe = func(ctx context.Context, id string) (ProbeResult, bool) {
+		return ProbeResult{}, false
+	}
+	startDrainSupervisor(t, s2, "")
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		if len(order2()) >= 1 {
+			break
+		}
+	}
+	if got := order2(); len(got) != 1 || got[0] != "alpha" {
+		t.Fatalf("no-result probe must not block: %v", got)
+	}
+}

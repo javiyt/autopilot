@@ -103,6 +103,10 @@ type Supervisor struct {
 	drainPoll    SchedulerPoll
 	drainPreempt bool
 	drainSkipBlk bool
+	// queueProbe optionally classifies a project's queue before the drain
+	// slot is granted (issue #118). ok=false means "no result" and never
+	// blocks the slot (the claim gate fails closed on its own).
+	queueProbe func(ctx context.Context, projectID string) (ProbeResult, bool)
 	// launchWork is the runner-Work seam (tests inject a stub so drain
 	// scheduling needs no git/gh/pi). Nil = (*App).Work.
 	launchWork func(ctx context.Context, once bool, a *App) error
@@ -246,6 +250,13 @@ func newSupervisor(cfg Config, botToken string, newAppFn func(Config) (*App, err
 		s.drainPoll = cfg.Scheduler.Poll
 		s.drainPreempt = cfg.Scheduler.Preemption.Enabled
 		s.drainSkipBlk = cfg.Scheduler.drainSkipBlocked()
+		// Issue #118: classify each project's queue (bounded, cached,
+		// backoff-paced) before granting the drain slot. A blocked or
+		// unreachable project yields to an independent runnable one.
+		snap := NewProbeSnapshot()
+		s.queueProbe = func(ctx context.Context, id string) (ProbeResult, bool) {
+			return probeSupervisorProject(ctx, cfg, snap, id)
+		}
 	}
 	for _, id := range active {
 		if err := s.launchProject(id); err != nil {
@@ -643,6 +654,30 @@ func (s *Supervisor) drainMonitorTick(ctx context.Context, tick time.Duration) {
 			}
 			if next == "" {
 				next = s.drainPlanner.Candidate()
+			}
+			// Issue #118: a project whose queue is blocked (unresolved
+			// dependencies, exhausted retries) or unreachable does NOT take
+			// the slot — a blocked high-priority project cannot stall an
+			// independent runnable lower-priority one. The scan is bounded
+			// by the visited set; an exhausted pass resets so nobody is
+			// permanently skipped.
+			if s.queueProbe != nil {
+				visited := map[string]bool{}
+				for next != "" && !visited[next] {
+					visited[next] = true
+					res, ok := s.queueProbe(ctx, next)
+					if !ok || !BlocksDrainSlot(res) {
+						break
+					}
+					s.drainPlanner.MarkFailed(next)
+					s.drainPlanner.ResetSkipsIfExhausted()
+					if lastReleased != "" {
+						next = s.drainPlanner.NextAfter(lastReleased)
+						lastReleased = ""
+					} else {
+						next = s.drainPlanner.Candidate()
+					}
+				}
 			}
 			if next == "" {
 				// Idle polling: every project is skipped/exhausted — start a
