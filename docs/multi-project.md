@@ -575,3 +575,76 @@ combined with `coordination.mode: distributed` is **refused at config
 load**: a multi-host topology is rejected instead of being guarded by
 local locks across machines. Multi-instance deployments use
 `coordination.mode: distributed` (#24) without drain scheduling.
+
+## Runtime priority & scheduler management (issue #121)
+
+The operator can change repository priorities and the scheduler mode at
+runtime — through Telegram or the CLI — without a restart. Both surfaces
+write the SAME durable registry file (`registry.json`), so a setting
+survives a restart and the two surfaces never diverge. Scheduling stays
+deterministic Go: no LLM ever chooses a repository or a mode.
+
+### Durable settings
+
+- `RegistryEntry.priority_override` (per project, `-1000..1000`): the
+  runtime override wins over `projects[].priority` (config/runtime
+  definition) everywhere priority is resolved. `reset` clears it
+  explicitly — the configured priority applies again.
+- `RegistryFile.scheduler` (registry-wide): `""` (default) means
+  `scheduler.strategy` from config.yaml applies; `parallel` and
+  `priority_drain` override it. `default` (Telegram/CLI) clears it.
+- Both are persisted atomically through the existing registry write path;
+  invalid aliases, malformed/out-of-range priorities and unknown modes
+  fail WITHOUT partial changes.
+
+### Telegram commands
+
+- `/priority` — the effective drain order with each project's priority
+  and an `(override)` marker.
+- `/priority <id> <int|reset>` — set or clear the override. Reordering
+  affects FUTURE selection; the current holder is never preempted by a
+  reordering — `/nextproject` requests the explicit safe yield.
+- `/queue` — per-project queue classification: `runnable (n eligible)`,
+  `blocked (reason)`, `empty`, `unknown (reason)` or `unknown (not probed
+  yet)`, with probe freshness. Blocked and empty are ALWAYS distinct and
+  counts are only reported when the bounded probe (#118) produced them —
+  never guessed.
+- `/scheduler` — mode, drain order, active project (with its queue
+  state), next candidate and the last switch (reason, from → to, time).
+- `/scheduler <parallel|priority_drain|default>` — switch the mode live:
+  the durable override is persisted FIRST, then applied. Entering
+  exclusive mode cancels the extra workers at their next checkpoints
+  (bounded, durable state — the single-active invariant holds and the
+  execution lease records the `operator` checkpoint); leaving it stops the
+  watcher, releases the lease and restarts every registered runner.
+  `coordination.mode: distributed` refuses the switch to `priority_drain`
+  (same rule as config load).
+- `/nextproject` — an explicit safe yield from the current holder: the
+  worker stops at its next checkpoint (state kept, lease released at the
+  `issue_boundary` checkpoint on return) and the slot rotates to the
+  next drain candidate. In parallel mode there is no slot to rotate —
+  the command says so instead of acting.
+
+All commands run behind the same authorized-user gate as every other
+registry command (#22/#23): unauthorized callers get the single
+access-denied reply and nothing changes.
+
+### CLI parity
+
+- `projectRegistry priority [<id> <int|reset>]` — report or set/clear
+  overrides (`-json` supported).
+- `projectRegistry scheduler [<parallel|priority_drain|default>]` —
+  report or set the mode.
+
+The CLI takes the supervisor lock non-blockingly, so it runs while the
+supervisor is STOPPED: CLI changes apply on the next start. Use the
+Telegram commands for a live switch. Invalid input fails with a usage/
+validation error and changes nothing.
+
+### Switch notifications
+
+When the slot actually MOVES to another project, the operator gets one
+notification: the reason, the previous holder, the new holder's queue
+state (probe-known counts only) and the next candidate. Idle and
+unreachable states are polled silently — notifications fire only on real
+slot movements, so a quiet fleet never spams the chat.

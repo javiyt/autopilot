@@ -87,6 +87,11 @@ const (
 	ExecCheckpointShutdown         = "shutdown"
 	ExecCheckpointCrash            = "crash"
 	ExecCheckpointRestartReconcile = "restart_reconcile"
+	// ExecCheckpointOperator (issue #121): the operator switched the scheduler
+	// mode out of exclusive drain (e.g. /scheduler parallel). Every mutating
+	// worker has been requested to stop at its next checkpoint; the release
+	// happens only after they returned.
+	ExecCheckpointOperator = "operator"
 )
 
 // Documented durable external waits. A lease released with one of these is
@@ -95,10 +100,10 @@ const (
 // GitHub before continuing or merging).
 const (
 	ExecWaitNone   = ""
-	ExecWaitCI     = "ci"         // durable CI run in flight
-	ExecWaitManual = "manual"     // manual approval / operator gate
-	ExecWaitReview = "review"     // external review wait
-	ExecWaitBudget = "budget"     // shared budget exhausted
+	ExecWaitCI     = "ci"     // durable CI run in flight
+	ExecWaitManual = "manual" // manual approval / operator gate
+	ExecWaitReview = "review" // external review wait
+	ExecWaitBudget = "budget" // shared budget exhausted
 )
 
 // validExecWait reports whether wait is a documented external wait.
@@ -115,7 +120,8 @@ func validExecWait(wait string) bool {
 func validExecCheckpoint(checkpoint string) bool {
 	switch checkpoint {
 	case ExecCheckpointIssueBoundary, ExecCheckpointDrained, ExecCheckpointBlocked,
-		ExecCheckpointShutdown, ExecCheckpointCrash, ExecCheckpointRestartReconcile:
+		ExecCheckpointShutdown, ExecCheckpointCrash, ExecCheckpointRestartReconcile,
+		ExecCheckpointOperator:
 		return true
 	}
 	return false

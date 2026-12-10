@@ -229,6 +229,139 @@ projects:
 	}
 }
 
+// TestProjectRegistryPrioritySchedulerCLI (issue #121): the CLI drives the
+// SAME durable priority overrides and scheduler-mode override the Supervisor
+// reads — persisted atomically in registry.json, validation parity (unknown
+// ids / malformed values / invalid modes fail without writing), reset clears,
+// config.yaml never rewritten.
+func TestProjectRegistryPrioritySchedulerCLI(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlText := `state_dir: ./state
+allowed_models:
+  - qwen2.5:7b
+telegram_chat_id: 12345
+models:
+  investigate: {provider: ollama, id: qwen2.5:7b, thinking: low}
+  plan: {provider: ollama, id: qwen2.5:7b, thinking: medium}
+  implement: {provider: ollama, id: qwen2.5:7b, thinking: off}
+  review: {provider: ollama, id: qwen2.5:7b, thinking: low}
+  chat: {provider: ollama, id: qwen2.5:7b, thinking: low}
+projects:
+  - id: alpha
+    repo: owner/alpha
+  - id: beta
+    repo: owner/beta
+    priority: 7
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := autopilot.ReadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgBefore, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(cfg.StateDir, "registry.json")
+
+	// Report on a fresh registry: no file is created, config priorities show.
+	if err := runProjectRegistry(cfg, []string{"priority"}, false); err != nil {
+		t.Fatalf("priority report: %v", err)
+	}
+	if _, err := os.Stat(regPath); !os.IsNotExist(err) {
+		t.Fatal("the priority report must not create registry.json")
+	}
+	if err := runProjectRegistry(cfg, []string{"scheduler"}, false); err != nil {
+		t.Fatalf("scheduler report: %v", err)
+	}
+
+	// Set a runtime override: persisted in registry.json AND readable through
+	// a reload (the Supervisor's view).
+	if err := runProjectRegistry(cfg, []string{"priority", "beta", "-5"}, false); err != nil {
+		t.Fatalf("priority set: %v", err)
+	}
+	f := cliRegistryFile(t, regPath)
+	if f.Scheduler != "" {
+		t.Fatalf("priority op must not touch the scheduler override: %q", f.Scheduler)
+	}
+	reg, err := autopilot.LoadRegistry(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := reg.Priority("beta"); !ok || p != -5 {
+		t.Fatalf("reloaded override = %d,%v; want -5,true", p, ok)
+	}
+
+	// Validation parity: unknown id, malformed and out-of-range values fail
+	// without changing anything.
+	if err := runProjectRegistry(cfg, []string{"priority", "delta", "1"}, false); err == nil {
+		t.Fatal("unknown id must fail")
+	}
+	if err := runProjectRegistry(cfg, []string{"priority", "alpha", "12abc"}, false); err == nil {
+		t.Fatal("malformed priority must fail")
+	}
+	if err := runProjectRegistry(cfg, []string{"priority", "alpha", "1001"}, false); err == nil {
+		t.Fatal("out-of-range priority must fail")
+	}
+	if p, _ := reg.Priority("beta"); p != -5 {
+		t.Fatalf("failed writes must not change anything (got %d)", p)
+	}
+
+	// Explicit reset clears the override.
+	if err := runProjectRegistry(cfg, []string{"priority", "beta", "reset"}, false); err != nil {
+		t.Fatalf("priority reset: %v", err)
+	}
+	reg2, err := autopilot.LoadRegistry(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg2.Priority("beta"); ok {
+		t.Fatal("reset must clear the override")
+	}
+
+	// Scheduler mode: invalid never writes; valid persists and survives a
+	// reload; "default" resets.
+	if err := runProjectRegistry(cfg, []string{"scheduler", "bogus"}, false); err == nil {
+		t.Fatal("invalid mode must fail")
+	}
+	f = cliRegistryFile(t, regPath)
+	if f.Scheduler != "" {
+		t.Fatalf("invalid mode must not write: %q", f.Scheduler)
+	}
+	if err := runProjectRegistry(cfg, []string{"scheduler", "priority_drain"}, false); err != nil {
+		t.Fatalf("scheduler set: %v", err)
+	}
+	reg3, err := autopilot.LoadRegistry(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg3.SchedulerMode() != "priority_drain" {
+		t.Fatalf("reloaded mode = %q; want priority_drain", reg3.SchedulerMode())
+	}
+	if err := runProjectRegistry(cfg, []string{"scheduler", "default"}, false); err != nil {
+		t.Fatalf("scheduler reset: %v", err)
+	}
+	reg4, err := autopilot.LoadRegistry(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg4.SchedulerMode() != "" {
+		t.Fatalf("default must reset the override: %q", reg4.SchedulerMode())
+	}
+
+	// config.yaml is never rewritten by the new ops either.
+	cfgAfter, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cfgBefore) != string(cfgAfter) {
+		t.Fatal("config.yaml must never be rewritten by priority/scheduler ops")
+	}
+}
+
 // researchCLIBaseYAML is a minimal valid supervisor config (the same shape
 // as webresearch_test.go's baseResearchYAML) without the web_research block;
 // the research CLI tests append the block under test.
