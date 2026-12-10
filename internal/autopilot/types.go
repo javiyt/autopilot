@@ -203,6 +203,12 @@ type Config struct {
 	// built-in overflow recovery, with storm guards, economic tradeoff and
 	// a full compaction ledger. Default off: byte-identical behavior.
 	CompactionPolicy CompactionPolicyConfig `yaml:"compaction_policy,omitempty"`
+	// PrefixCache opts IN to prefix-cache stability (issue #142): stable
+	// prompt parts first, dynamic content appended after a canonical marker,
+	// plus digest-only prefix fingerprinting and a prefcache ledger. No
+	// warm-up requests are ever sent. Default off: legacy handoff-first
+	// prompt order, byte-identical.
+	PrefixCache PrefixCacheConfig `yaml:"prefix_cache,omitempty"`
 	// ContextArtifacts opts IN to structured context artifacts (issue
 	// #140): versioned, schema-validated, deterministic handoff context for
 	// fresh Pi sessions — bounded summaries plus retrievable evidence
@@ -531,6 +537,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidateCompactionPolicy(cfg); err != nil {
+		return cfg, err
+	}
+	if err := ValidatePrefixCache(cfg.PrefixCache); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {
