@@ -158,13 +158,16 @@ func TestControl121PriorityCommand(t *testing.T) {
 	s.drainPlanner = newDrainPlanner(DrainOrder([]string{"alpha", "beta", "gamma"}, s.priorityFor), time.Hour, true)
 	ctx := context.Background()
 
-	// Bare /priority: the effective order.
+	// Bare /priority: the effective order — since issue #129 the bare form
+	// opens the interactive priority selector, whose menu text carries the
+	// same drain-order report the textual bare form used to send.
+	rec := withKeypadAPI(t)
+	t.Cleanup(func() { resetKeypadsForTest()() })
 	if !s.routeRegistryCommand(ctx, 0, "/priority") {
 		t.Fatal("/priority must be routed")
 	}
-	msgs := sink.waitForExact(1, notifyWaitTimeout)
-	if !strings.Contains(msgs[0], "Drain order: alpha(prio 0)") || !strings.Contains(msgs[0], "beta(prio 0)") {
-		t.Fatalf("report = %q", msgs[0])
+	if len(rec.menus()) == 0 || !strings.Contains(rec.lastText(), "Drain order: alpha(prio 0)") || !strings.Contains(rec.lastText(), "beta(prio 0)") {
+		t.Fatalf("menu report = %q", rec.lastText())
 	}
 
 	// priority-drain order is ASCENDING (lower integer = higher priority), so a
@@ -297,26 +300,27 @@ func TestControl121SchedulerReport(t *testing.T) {
 	s.lastSwitch = schedulerSwitch{At: time.Now().UTC(), From: "beta", To: "alpha", Reason: "drain switch"}
 	s.mu.Unlock()
 
+	// Since issue #129 the bare /scheduler opens the interactive mode menu,
+	// whose text carries the SAME report the textual form used to send.
+	rec := withKeypadAPI(t)
+	t.Cleanup(func() { resetKeypadsForTest()() })
 	if !s.routeRegistryCommand(context.Background(), 0, "/scheduler") {
 		t.Fatal("/scheduler must be routed")
 	}
-	msgs := sink.waitForExact(1, notifyWaitTimeout)
+	report := rec.lastText()
 	for _, want := range []string{"Scheduler: priority_drain", "order: alpha", "active: alpha", "next candidate: beta", "last switch: drain switch"} {
-		if !strings.Contains(msgs[0], want) {
-			t.Fatalf("scheduler report %q missing %q", msgs[0], want)
+		if !strings.Contains(report, want) {
+			t.Fatalf("scheduler report %q missing %q", report, want)
 		}
 	}
 
 	// Parallel mode reports plainly.
-	sink2 := newCaptureSink()
 	s2, _ := control121Supervisor(t, "alpha")
-	withCapturedTelegram(t, sink2)
 	if !s2.routeRegistryCommand(context.Background(), 0, "/scheduler") {
 		t.Fatal("/scheduler must be routed")
 	}
-	msgs2 := sink2.waitForExact(1, notifyWaitTimeout)
-	if !strings.Contains(msgs2[0], "Scheduler: parallel") {
-		t.Fatalf("parallel report = %q", msgs2[0])
+	if report2 := rec.lastText(); !strings.Contains(report2, "Scheduler: parallel") {
+		t.Fatalf("parallel report = %q", report2)
 	}
 }
 

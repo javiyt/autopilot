@@ -17,15 +17,20 @@ import (
 )
 
 type App struct {
-	cfg          Config
-	checkout     string
-	statePath    string
-	state        State
-	mu           sync.Mutex
-	telegram     *Telegram
-	chatMu       sync.Mutex
-	stageRunning atomic.Bool
-	lockFile     *os.File
+	cfg       Config
+	checkout  string
+	statePath string
+	state     State
+	mu        sync.Mutex
+	telegram  *Telegram
+	chatMu    sync.Mutex
+	// keypadPrompt is the pending /fix inline-keyboard prompt (issue #129):
+	// the next plain message from the bound operator is consumed verbatim as
+	// the recovery instruction; /cancel or expiry aborts it.
+	keypadPrompt      *keypadInteraction
+	keypadPromptToken string
+	stageRunning      atomic.Bool
+	lockFile          *os.File
 	// ctx is the immutable per-project identity/config snapshot (issue #19,
 	// AC-7). It is a value: a runner never mutates a shared Config to switch
 	// repositories. multiMode marks a runner owned by a Supervisor (fail-close

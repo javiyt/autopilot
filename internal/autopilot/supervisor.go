@@ -1583,55 +1583,7 @@ func (s *Supervisor) drainModeActive() bool {
 func (s *Supervisor) registryScheduler(rest string) {
 	arg := strings.TrimSpace(rest)
 	if arg == "" {
-		order := s.drainOrderSnapshot()
-		s.mu.Lock()
-		active := ""
-		for id, h := range s.runnerHandles {
-			if h.started {
-				active = id
-				break
-			}
-		}
-		var next string
-		if s.drainPlanner != nil {
-			if active != "" {
-				next = s.drainPlanner.NextAfter(active)
-			}
-			if next == "" {
-				next = s.drainPlanner.Candidate()
-			}
-		}
-		sw := s.lastSwitch
-		mode := "parallel"
-		if s.drainPlanner != nil {
-			mode = "priority_drain"
-		}
-		s.mu.Unlock()
-		line := "Scheduler: " + mode
-		if len(order) > 0 {
-			line += " | order: " + strings.Join(order, " > ")
-		}
-		if active != "" {
-			line += " | active: " + active
-			if res, ok := s.queueInfo(active); ok {
-				line += " [" + string(res.State)
-				if res.State == QueueRunnable {
-					line += fmt.Sprintf(", %d eligible", len(res.Runnable))
-				}
-				line += "]"
-			}
-		}
-		if next != "" {
-			line += " | next candidate: " + next
-		}
-		if !sw.At.IsZero() {
-			line += " | last switch: " + sw.Reason
-			if sw.From != "" {
-				line = fmt.Sprintf("%s (%s → %s)", line, sw.From, sw.To)
-			}
-			line += " at " + sw.At.Format(time.RFC3339)
-		}
-		s.notify(line)
+		s.notify(s.schedulerReportLine())
 		return
 	}
 	if arg == "default" {
@@ -1646,6 +1598,62 @@ func (s *Supervisor) registryScheduler(rest string) {
 		mode = "default"
 	}
 	s.notify(fmt.Sprintf("Scheduler mode set to %q (persisted; survives restart). Drain/parallel transition happens at safe checkpoints — no issue is lost.", mode))
+}
+
+// schedulerReportLine builds the "/scheduler" status report. It is shared by
+// the textual command and the issue #129 interactive menu, so both always
+// carry the SAME information (mode, order, active project, next candidate and
+// last switch).
+func (s *Supervisor) schedulerReportLine() string {
+	order := s.drainOrderSnapshot()
+	s.mu.Lock()
+	active := ""
+	for id, h := range s.runnerHandles {
+		if h.started {
+			active = id
+			break
+		}
+	}
+	var next string
+	if s.drainPlanner != nil {
+		if active != "" {
+			next = s.drainPlanner.NextAfter(active)
+		}
+		if next == "" {
+			next = s.drainPlanner.Candidate()
+		}
+	}
+	sw := s.lastSwitch
+	mode := "parallel"
+	if s.drainPlanner != nil {
+		mode = "priority_drain"
+	}
+	s.mu.Unlock()
+	line := "Scheduler: " + mode
+	if len(order) > 0 {
+		line += " | order: " + strings.Join(order, " > ")
+	}
+	if active != "" {
+		line += " | active: " + active
+		if res, ok := s.queueInfo(active); ok {
+			line += " [" + string(res.State)
+			if res.State == QueueRunnable {
+				line += fmt.Sprintf(", %d eligible", len(res.Runnable))
+			}
+			line += "]"
+		}
+	}
+	if next != "" {
+		line += " | next candidate: " + next
+	}
+	if !sw.At.IsZero() {
+		line += " | last switch: " + sw.Reason
+		if sw.From != "" {
+			line = fmt.Sprintf("%s (%s → %s)", line, sw.From, sw.To)
+		}
+		line += " at " + sw.At.Format(time.RFC3339)
+	}
+	return line
 }
 
 // registrySchedulerModeLocked describes the effective scheduler mode.
@@ -1836,7 +1844,7 @@ func (s *Supervisor) poll(ctx context.Context) {
 			// Inline-keyboard callbacks (ALREADY_DONE decision buttons): route by
 			// the project id embedded in the button's callback_data (no free text
 			// to strip), then answer so the client spinner clears.
-			if u.CallbackQuery.ID != "" && u.CallbackQuery.From.UserID != 0 {
+			if u.CallbackQuery.ID != "" && u.CallbackQuery.From.UserID != 0 && s.telegram.ownsChat(u.CallbackQuery.Message.Chat.ID) {
 				s.routeCallback(ctx, u.CallbackQuery.From.UserID, u.CallbackQuery.Data)
 				acCtx, acCancel := context.WithTimeout(ctx, 10*time.Second)
 				_ = s.telegram.AnswerCallback(acCtx, u.CallbackQuery.ID)
@@ -1945,6 +1953,13 @@ func (s *Supervisor) routeCallback(ctx context.Context, userID int64, data strin
 		s.notify("Access denied. Only authorized users can control this bot.")
 		return
 	}
+	// Interactive keypad flows (issue #129): "k:"-prefixed tokens advance a
+	// server-bound registry menu; the legacy "<project id>|<action>" routing
+	// is untouched for everything else.
+	if strings.HasPrefix(data, keypadCallbackPrefix) {
+		s.handleSupervisorKeypad(ctx, userID, s.cfg.TelegramChatID, data)
+		return
+	}
 	projID, action := "", data
 	if i := strings.Index(data, "|"); i >= 0 {
 		projID, action = data[:i], data[i+1:]
@@ -1997,6 +2012,8 @@ func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, tex
 		s.notify(s.projectListing())
 		return true
 	case "/select":
+		// Bare /select keeps its issue #22 reporting contract; the selector
+		// menu is offered by the state-changing commands below.
 		s.selectProject(userID, rest)
 		return true
 	case "/help":
@@ -2013,10 +2030,20 @@ func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, tex
 			s.pauseAll(userID)
 			return true
 		}
+		// Issue #129: a cursorless bare /pause (the ambiguous case the
+		// issue-22 guard used to reject) opens the project selector; with a
+		// /select cursor or a single project the textual routing is exact
+		// and stays byte-compatible.
+		if rest == "" && s.selectedID(userID) == "" && s.offerSupervisorKeypad(ctx, cmd, userID) {
+			return true
+		}
 		return false
 	case "/resume":
 		if rest == "all" {
 			s.resumeAll()
+			return true
+		}
+		if rest == "" && s.selectedID(userID) == "" && s.offerSupervisorKeypad(ctx, cmd, userID) {
 			return true
 		}
 		return false
@@ -2041,9 +2068,15 @@ func (s *Supervisor) routeRegistryCommand(ctx context.Context, userID int64, tex
 		s.registryInspect(rest)
 		return true
 	case "/priority":
+		if rest == "" && s.offerSupervisorKeypad(ctx, cmd, userID) {
+			return true
+		}
 		s.registryPriority(rest)
 		return true
 	case "/scheduler":
+		if rest == "" && s.offerSupervisorKeypad(ctx, cmd, userID) {
+			return true
+		}
 		s.registryScheduler(rest)
 		return true
 	case "/queue":
