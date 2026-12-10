@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "complexity": "high",
+  "risk": "medium",
+  "complexity_dimensions": {
+    "scope_coupling": "high",
+    "architectural_novelty": "medium",
+    "external_unknowns": "medium",
+    "testability": "medium",
+    "migration_compat": "high"
+  },
+  "risk_dimensions": {
+    "auth_security": "low",
+    "data_loss": "medium",
+    "public_contracts": "medium",
+    "concurrency": "low",
+    "production_deployment": "medium",
+    "financial_controls": "low"
+  },
+  "evidence": [
+    "Issue requires extracting the supervisor state machine into a shared package",
+    "Six packages reference the current layout; state.json layout changes",
+    "Existing migration tests cover the old layout"
+  ],
+  "uncertainty": "The issue does not say whether the public Registry API must stay stable.",
+  "required_capabilities": ["local verification", "migration compatibility check"],
+  "estimated_scope": "6 packages, state layout migration, ~800 lines"
+}

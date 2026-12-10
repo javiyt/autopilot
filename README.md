@@ -414,6 +414,10 @@ as the source of truth for behavior:
 - **[Hybrid inference](docs/hybrid-inference.md)** — opt-in cloud provider
   configuration: provider catalog, double cloud gate, per-project auth and
   local-first candidate routing (issue #106, default off).
+- **[Complexity & risk assessments](docs/complexity-assessment.md)** — the
+  versioned, bounded-enum contract for task complexity and risk (issue #123):
+  anchored dimensions, deterministic unknown-high-risk floors, distinct
+  triage/planner artifacts and the worked examples.
 
 ## Linux Installation
 

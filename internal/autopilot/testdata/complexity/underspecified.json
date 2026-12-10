@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "complexity": "unknown",
+  "risk": "unknown",
+  "complexity_dimensions": {
+    "scope_coupling": "unknown",
+    "architectural_novelty": "unknown",
+    "external_unknowns": "unknown",
+    "testability": "unknown",
+    "migration_compat": "unknown"
+  },
+  "risk_dimensions": {
+    "auth_security": "unknown",
+    "data_loss": "unknown",
+    "public_contracts": "unknown",
+    "concurrency": "unknown",
+    "production_deployment": "unknown",
+    "financial_controls": "unknown"
+  },
+  "evidence": ["Issue body is one sentence with no reproduction or target"],
+  "uncertainty": "Target, expected behavior and blast radius are all unspecified.",
+  "required_capabilities": [],
+  "estimated_scope": "Unestimable from the issue text"
+}
