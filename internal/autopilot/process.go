@@ -293,6 +293,14 @@ func RunPi(parent context.Context, cfg Config, cwd, role, provider, model, think
 	if !readOnly {
 		tools = "read,grep,find,ls,bash,edit,write"
 	}
+	// Phase tool policy (issue #138, opt-in): intersect the caller's
+	// allowlist with the declarative phase tool set — safe by construction:
+	// a read-only caller is never widened, a known role keeps its current
+	// effective set, unknown roles keep the legacy list. Default off:
+	// untouched.
+	if cfg.PromptOptimization.Enabled {
+		tools = ResolvePhaseTools(role, tools)
+	}
 	// Extension entries and data-only directives for roles granted an
 	// extension tool (issue #7 web_search, issue #49 web_research). A plain
 	// --tools list replaces the whole selection, so extra tools a loaded
