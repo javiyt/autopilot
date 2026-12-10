@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,10 @@ type Telegram struct {
 	token  string
 	chatID int64
 	client *http.Client
+	// menuSyncAttempts bounds native command-menu synchronization: transient
+	// failures retry a few times across poll passes, then give up quietly —
+	// synchronization NEVER blocks or stops autonomous development (#128).
+	menuSyncAttempts atomic.Int32
 }
 
 func NewTelegram(token string, chatID int64) *Telegram {
@@ -33,6 +38,19 @@ func (t *Telegram) Redact(s string) string { return strings.ReplaceAll(s, t.toke
 // telegramAPIBase is the default Telegram Bot API root. It is a package-level
 // seam (like telegramSend) so tests can point Poll at a local fake API.
 var telegramAPIBase = "https://api.telegram.org"
+
+// telegramAPIError carries the machine-readable failure shape (status and
+// Retry-After) for bounded-retry decisions; the message format is unchanged
+// so existing redaction and log contracts hold.
+type telegramAPIError struct {
+	Status     int
+	RetryAfter time.Duration
+	body       string
+}
+
+func (e *telegramAPIError) Error() string {
+	return fmt.Sprintf("telegram HTTP %d: %s", e.Status, truncate(e.body, 500))
+}
 
 func (t *Telegram) request(ctx context.Context, method string, payload any, dest any) error {
 	data, err := json.Marshal(payload)
@@ -55,7 +73,17 @@ func (t *Telegram) request(ctx context.Context, method string, payload any, dest
 		return err
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("telegram HTTP %d: %s", response.StatusCode, truncate(string(body), 500))
+		apiErr := &telegramAPIError{Status: response.StatusCode, body: string(body)}
+		// Telegram rate limits (HTTP 429) carry parameters.retry_after.
+		var envelope struct {
+			Parameters struct {
+				RetryAfter int `json:"retry_after"`
+			} `json:"parameters"`
+		}
+		if json.Unmarshal(body, &envelope) == nil && envelope.Parameters.RetryAfter > 0 {
+			apiErr.RetryAfter = time.Duration(envelope.Parameters.RetryAfter) * time.Second
+		}
+		return apiErr
 	}
 	var envelope struct {
 		OK          bool            `json:"ok"`
@@ -200,6 +228,140 @@ func (t *Telegram) AnswerCallback(ctx context.Context, callbackQueryID string) e
 	return t.request(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": callbackQueryID}, nil)
 }
 
+// --- Native command menu synchronization (issue #128) ---
+
+// commandSyncBackoff bounds synchronization retries (issue #128): bounded
+// attempts with exponential backoff, overridden in tests. Rate-limited calls
+// additionally honor the API's Retry-After hint (capped).
+var commandSyncBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
+const commandSyncMaxWait = 30 * time.Second
+
+// retryTelegram applies the bounded backoff policy to one Bot API call:
+// 429 (honoring Retry-After) and 5xx are retried; every other failure
+// returns immediately. Synchronization failures stay non-fatal: callers log
+// and continue.
+func (t *Telegram) retryTelegram(ctx context.Context, fn func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		var apiErr *telegramAPIError
+		if !errors.As(err, &apiErr) || attempt >= len(commandSyncBackoff) {
+			return err
+		}
+		if apiErr.Status != http.StatusTooManyRequests && apiErr.Status < 500 {
+			return err // 4xx (except 429) never succeeds on retry
+		}
+		wait := commandSyncBackoff[attempt]
+		if apiErr.Status == http.StatusTooManyRequests && apiErr.RetryAfter > 0 {
+			wait = apiErr.RetryAfter
+		}
+		if wait > commandSyncMaxWait {
+			wait = commandSyncMaxWait
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
+// defaultBotCommandScope is a Telegram BotCommandScope (default scope; the
+// registry targets the configured chat, so per-chat scopes are unnecessary).
+func defaultBotCommandScope() map[string]any {
+	return map[string]any{"type": "default"}
+}
+
+// GetMyCommands reads the currently registered menu (drift detection).
+func (t *Telegram) GetMyCommands(ctx context.Context, language string) ([]BotCommand, error) {
+	var commands []BotCommand
+	payload := map[string]any{"scope": defaultBotCommandScope()}
+	if language != "" {
+		payload["language_code"] = language
+	}
+	err := t.request(ctx, "getMyCommands", payload, &commands)
+	return commands, err
+}
+
+// SetMyCommands replaces the menu for the scope: registration is
+// idempotent and obsolete commands disappear with the replacement.
+func (t *Telegram) SetMyCommands(ctx context.Context, commands []BotCommand, language string) error {
+	payload := map[string]any{"commands": commands, "scope": defaultBotCommandScope()}
+	if language != "" {
+		payload["language_code"] = language
+	}
+	return t.request(ctx, "setMyCommands", payload, nil)
+}
+
+// commandMenusEqual compares menus as name->description maps: order and
+// duplicates carry no meaning to Telegram, so equality is content equality.
+func commandMenusEqual(a, b []BotCommand) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	am := map[string]string{}
+	for _, c := range a {
+		am[c.Command] = c.Description
+	}
+	for _, c := range b {
+		if am[c.Command] != c.Description {
+			return false
+		}
+		delete(am, c.Command)
+	}
+	return len(am) == 0
+}
+
+// SyncCommandMenu synchronizes the native command menu: getMyCommands
+// detects configuration drift, and setMyCommands replaces the menu ONLY
+// when it differs — repeated synchronization is a no-op (idempotent). It
+// performs bounded retries for rate limits/transient failures and returns an
+// error for logging; it NEVER panics and NEVER blocks development work.
+func (t *Telegram) SyncCommandMenu(ctx context.Context, a *App, admin bool) error {
+	language := a.cfg.TelegramCommandsLanguage
+	desired := CommandMenu(a, admin)
+	return t.retryTelegram(ctx, func() error {
+		current, err := t.GetMyCommands(ctx, language)
+		if err != nil {
+			// Drift detection failed; register anyway (setMyCommands is a
+			// full replacement, so the result is correct regardless).
+			return t.SetMyCommands(ctx, desired, language)
+		}
+		if commandMenusEqual(current, desired) {
+			return nil
+		}
+		return t.SetMyCommands(ctx, desired, language)
+	})
+}
+
+// SyncCommandMenuOnce attempts menu synchronization from a poll loop, at
+// most a bounded number of passes and never twice after success. Only the
+// poll-lease HOLDER reaches this path (both poll loops gate on the lease
+// first), so multiple controllers can never overwrite each other's menu.
+func (t *Telegram) SyncCommandMenuOnce(ctx context.Context, a *App, admin bool) {
+	if a.cfg.TelegramCommandsDisabled {
+		return // opt-out: never touch the menu
+	}
+	max := int32(len(commandSyncBackoff) + 1)
+	if t.menuSyncAttempts.Load() >= max {
+		return
+	}
+	if t.menuSyncAttempts.Add(1) > max {
+		return
+	}
+	if err := t.SyncCommandMenu(ctx, a, admin); err != nil {
+		log.Printf("Telegram command menu sync: %s", t.Redact(err.Error()))
+		return
+	}
+	t.menuSyncAttempts.Store(max)
+}
+
 type telegramUpdate struct {
 	UpdateID int64 `json:"update_id"`
 	Message  struct {
@@ -239,6 +401,13 @@ func (t *Telegram) Poll(ctx context.Context, app *App) {
 			case <-time.After(app.coordWaitInterval()):
 			}
 			continue
+		}
+		// Native command menu (issue #128): the poll-lease HOLDER registers
+		// the menu once (bounded attempts). Multi-project bots are owned by
+		// the Supervisor, whose own poll loop syncs the registry-wide menu;
+		// a standalone controller registers exactly what it can execute.
+		if !app.cfg.TelegramCommandsDisabled {
+			t.SyncCommandMenuOnce(ctx, app, false)
 		}
 		offset := app.snapshot().TelegramOffset
 		pollCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -352,11 +521,10 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		reply(fmt.Sprintf("Starting manual work on repo=%s, milestone=%s. The next issue(s) with label=%q will be processed.", repo, milestone, a.cfg.Label))
 	case "/help":
-		help := "Commands:\n/begin <repo> [milestone]: start manual work on specific repo/milestone\n/status: current issue\n/mainhealth: post-merge CI watchdog status (issue #75); /mainhealth resume overrides an incident (recorded)\n/models: available models\n/use <investigate|plan|verify|implement|review|chat|triage> <number>: change model\n/chat: pause and enter read-only diagnostic chat (subsequent text is a question)\n/ask <question>: one read-only answer\n/exit: exit chat mode\n/fix <prompt>: send recovery instruction and retry blocked issue\n/retry: retry blocked phase\n/close: close the current issue with an investigation comment (only after an investigation reports the work is ALREADY DONE)\n/reinvestigate [model number]: investigate an already-done issue again (bare: same model; <number>: a different model)\n/pause, /resume: pause/resume between stages\n/skip: skip current blocked issue\n/usage, /budget, /providers: usage, cloud budget and inference health reports (issue #114)\n/metrics [issue number|all]: read-only complexity/risk outcome metrics per issue (issue #127)\n/cloud on|off: allow/deny cloud inference for this project (privacy override; never widens configured scope)"
-		if a.multiMode {
-			help += "\nMulti-project: append the project id as the last word (e.g. /pause alpha). Registry commands: /projects, /status all, /select <id>, /pause all, /resume all, /add <alias> <owner/repo>, /stop <id>, /start <id>, /remove <id> [purge], /inspect <id>."
-		}
-		reply(help)
+		// Help is generated from the authoritative command registry
+		// (issue #128): the single-project contract stays byte-identical and
+		// the registry-wide line can never drift from implemented handlers.
+		reply(a.HelpText())
 	case "/status":
 		reply(a.Status())
 	case "/mainhealth":
