@@ -55,6 +55,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  triage: plan the issue queue once and print the order without executing")
 	fmt.Fprintln(os.Stderr, "  status: show durable state without contacting Pi or GitHub")
 	fmt.Fprintln(os.Stderr, "  metrics [issue]: print read-only complexity/risk outcome metrics (issue #127) as JSON; no argument exports every issue with durable records; no inference, no writes")
+	fmt.Fprintln(os.Stderr, "  tool-benchmark: print the offline bounded-tool-output benchmark (issue #139); no network, no inference")
+	fmt.Fprintln(os.Stderr, "  tool-output get|meta: retrieve stored tool-output artifacts on demand (issue #139): --scope --name [--from --to --filter]; read-only and size bounded")
 	fmt.Fprintln(os.Stderr, "  prompt-benchmark: print the offline prompt/tool fixed-overhead benchmark (issue #138); no config, no network, no inference")
 	fmt.Fprintln(os.Stderr, "  context-audit: print an offline context-growth and token-hotspot report (issue #135) from usage.jsonl + session logs; read-only, counts only (no prompts/arguments), no inference (-attribution also prints the issue #136 token attribution report)")
 	fmt.Fprintln(os.Stderr, "  doctor: check local binaries and registered Pi models; with web_research.enabled also probes web provider connectivity/auth/schema and Pi registration (unavailable = failure, degraded = WARNING) (--brief: PATH-only, no auth/endpoints/model, fully offline)")
@@ -572,6 +574,54 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Println(out)
+		return
+	}
+
+	if action == "tool-benchmark" {
+		// Bounded tool-output benchmark (issue #139): offline, deterministic
+		// cumulative-context comparison. No network, no inference.
+		fmt.Print(autopilot.FormatToolOutputBenchmark())
+		return
+	}
+
+	if action == "tool-output" {
+		// On-demand retrieval of a stored tool-output artifact
+		// (issue #139): `tool-output get|meta --scope S --name N` with
+		// optional --from/--to line range and --filter. Read-only, size
+		// bounded, path-contained.
+		rest := flags.Args()
+		if len(rest) == 0 {
+			log.Fatal("usage: pi-autopilot tool-output get|meta --config config.yaml --scope SCOPE --name NAME [--from N --to M --filter TEXT]")
+		}
+		sub := rest[0]
+		scope := flags.String("scope", "", "artifact scope (single path segment, e.g. issue-123)")
+		name := flags.String("name", "", "artifact name")
+		from := flags.Int("from", 0, "first line (1-based, inclusive)")
+		to := flags.Int("to", 0, "last line (inclusive; 0 = end)")
+		filter := flags.String("filter", "", "keep only lines containing this text")
+		cfg, cerr := autopilot.ReadConfig(*configPath)
+		if cerr != nil {
+			log.Fatal(cerr)
+		}
+		if sub == "meta" {
+			meta, merr := autopilot.ToolOutputMeta(cfg, *scope, *name)
+			if merr != nil {
+				log.Fatal(merr)
+			}
+			fmt.Printf("source=%s digest=sha256:%s bytes=%d lines=%d exit=%d created=%s capped=%t\n",
+				meta.Source, meta.Digest, meta.Bytes, meta.Lines, meta.ExitCode, meta.CreatedAt, meta.Capped)
+			return
+		}
+		if sub != "get" {
+			log.Fatalf("unknown tool-output subcommand %q (want get|meta)", sub)
+		}
+		out, gerr := autopilot.FetchToolOutputArtifact(cfg, autopilot.FetchToolOutputRequest{
+			Scope: *scope, Name: *name, FromLine: *from, ToLine: *to, Filter: *filter,
+		})
+		if gerr != nil {
+			log.Fatal(gerr)
+		}
+		fmt.Print(out)
 		return
 	}
 

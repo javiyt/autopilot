@@ -447,6 +447,13 @@ as the source of truth for behavior:
   reasoning reserves is a fail-safe admission boundary — oversized requests
   are refused before transmission, never sent. `pi-autopilot doctor`
   prints the effective resolved profile per role.
+- **[Bounded tool output](docs/bounded-tool-output.md)** — opt-in
+  `tool_output_bounds` (issue #139): the supervisor's prompt-embedded
+  command outputs become deterministic bounded summaries (exact exit codes,
+  failure lines, digests, omission notices, repeat-dedup) while the full
+  redacted output persists in scoped artifacts with paginated/filtered
+  retrieval (`pi-autopilot tool-output get|meta`); benchmark offline with
+  `pi-autopilot tool-benchmark`. Default off — byte-identical behavior.
 - **[Telegram command registration](docs/telegram-commands.md)** — every
   supported command is registered automatically with Telegram's native
   command menu (`setMyCommands`, issue #128): one authoritative registry

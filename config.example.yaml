@@ -659,6 +659,22 @@ telegram_chat_id: 0
 # prompt_optimization:
 #   enabled: false
 #   version: 1   # only 1 is supported; other versions are rejected
+
+# Opt IN to bounded tool output with on-demand artifact retrieval
+# (issue #139). Default off: prompt-embedded command outputs stay exactly
+# as today. When enabled, the supervisor's OWN command outputs embedded in
+# prompts (e.g. the implement stage's git status) become deterministic
+# bounded summaries — exact exit codes, failure lines, digests, omission
+# notices — while the FULL redacted output persists in
+# <state>/artifacts/<scope>/tooloutput/ with paginated/filtered retrieval:
+#     pi-autopilot tool-output get --scope issue-123 --name <file> --from 1 --to 200 --filter FAIL
+#     pi-autopilot tool-output meta --scope issue-123 --name <file>
+# Pi-internal tool results are not interceptable at this boundary (--no-
+# extensions); their volume stays measurable via token_attribution (#136).
+# Benchmark the effect offline first: pi-autopilot tool-benchmark
+# tool_output_bounds:
+#   enabled: false
+#   version: 1   # only 1 is supported; other versions are rejected
 # telegram_commands_language: ""      # optional BCP 47 language code
 
 # Service secret file (issue #10): `pi-autopilot service install` writes the

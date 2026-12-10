@@ -198,8 +198,15 @@ type Config struct {
 	// off: today's prompts and tool allowlists are byte-identical, and the
 	// legacy templates stay available for rollback.
 	PromptOptimization PromptOptimizationConfig `yaml:"prompt_optimization,omitempty"`
-	ManualRepo         string                   `yaml:"manual_repo,omitempty"`
-	ManualMilestone    string                   `yaml:"manual_milestone,omitempty"`
+	// ToolOutputBounds opts IN to bounded tool-output summaries with
+	// on-demand artifact retrieval (issue #139): prompt-embedded command
+	// outputs become deterministic bounded summaries (exit codes, failure
+	// lines, digests and omission notices preserved) while the FULL
+	// redacted output persists in scoped artifacts. Default off:
+	// byte-identical behavior.
+	ToolOutputBounds ToolOutputBoundsConfig `yaml:"tool_output_bounds,omitempty"`
+	ManualRepo       string                 `yaml:"manual_repo,omitempty"`
+	ManualMilestone  string                 `yaml:"manual_milestone,omitempty"`
 	// RequiredCheckGraceMinutes bounds how long unreported required checks
 	// (issue #42) may be tolerated after CI start before remediation acts.
 	RequiredCheckGraceMinutes int `yaml:"required_check_grace_minutes"`
@@ -504,6 +511,9 @@ func ReadConfig(path string) (Config, error) {
 		return cfg, err
 	}
 	if err := ValidatePromptOptimization(cfg); err != nil {
+		return cfg, err
+	}
+	if err := ValidateToolOutputBounds(cfg); err != nil {
 		return cfg, err
 	}
 	if err := validateRemoteChecks(cfg.RemoteChecks); err != nil {
