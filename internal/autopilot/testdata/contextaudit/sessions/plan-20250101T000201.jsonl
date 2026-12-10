@@ -1,0 +1,1 @@
+{"type": "message_end", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "working"}], "usage": {"input_tokens": 6000, "output_tokens": 400, "cached_input_tokens": 0}}}

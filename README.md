@@ -421,6 +421,13 @@ as the source of truth for behavior:
   tier routing that consumes them (issue #126, default off) — plus the
   read-only complexity outcome metrics (`/metrics`, `pi-autopilot metrics`)
   that tie assessments to observed delivery (issue #127).
+- **[Context-growth audit](docs/context-growth-audit.md)** — a reproducible,
+  offline baseline of Pi token consumption (issue #135): `pi-autopilot
+  context-audit` ranks per-stage input hotspots, measures context growth per
+  session and flags repeated-read churn from the durable telemetry
+  (`usage.jsonl` + raw session logs) — read-only, counts only (no prompts,
+  arguments or repo content), no inference spend; the fixture-corpus
+  baseline is pinned by `TestContextAuditCorpus`.
 - **[Telegram command registration](docs/telegram-commands.md)** — every
   supported command is registered automatically with Telegram's native
   command menu (`setMyCommands`, issue #128): one authoritative registry

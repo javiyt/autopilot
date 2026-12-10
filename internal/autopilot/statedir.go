@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // Container state_dir resolution (issue #150).
@@ -268,4 +271,28 @@ func ensureStateDirWritable(dir string) error {
 		return fmt.Errorf("container state_dir %s is not writable: removing probe %s: %w", dir, probe, err)
 	}
 	return nil
+}
+
+// ReadAuditStateDir extracts ONLY state_dir from a config YAML (issue #135).
+// The context-growth audit is read-only telemetry analysis and must remain
+// runnable with a partially configured or deliberately incomplete config:
+// it reads the file without full runtime validation (models, Telegram,
+// allowed_models are irrelevant to an audit). Env references get the same
+// minimal ${VAR:-default}/${VAR} expansion the runtime applies. Never writes.
+func ReadAuditStateDir(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var probe struct {
+		StateDir string `yaml:"state_dir"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	dir := expandEnv(strings.TrimSpace(probe.StateDir))
+	if dir == "" {
+		return "", fmt.Errorf("%s: state_dir is required for context-audit", path)
+	}
+	return dir, nil
 }

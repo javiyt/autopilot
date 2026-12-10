@@ -1,0 +1,2 @@
+{"type": "message_end", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "working"}, {"type": "toolCall", "name": "read", "arguments": {"path": "/repo/README.md"}}], "usage": {"input_tokens": 8000, "output_tokens": 300, "cached_input_tokens": 6000}}}
+{"type": "message_end", "message": {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "note"}], "usage": null}}
