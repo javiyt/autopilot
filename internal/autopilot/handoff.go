@@ -190,11 +190,22 @@ func (a *App) handoffContext(s State) string {
 		}
 		context += "  Ratings are preliminary and informational — the investigation/planning stages produce the authoritative assessment.\n"
 	}
-	if ca, ok := a.LatestComplexityAssessment(s.Issue.Number, ComplexitySourcePlan); ok {
-		context += fmt.Sprintf("Final implementation assessment (planner, schema v%d): complexity=%s risk=%s\n", ca.SchemaVersion, ca.Complexity, ca.Risk)
-		if len(ca.Evidence) > 0 {
-			context += "  evidence: " + strings.Join(ca.Evidence, "; ") + "\n"
+	if pa, ok := a.LatestPlanAssessment(s.Issue.Number); ok {
+		context += fmt.Sprintf("Final implementation assessment (planner, schema v%d): complexity=%s risk=%s triage reassessment=%s\n", pa.SchemaVersion, pa.Complexity, pa.Risk, pa.TriageReassessment)
+		if pa.ComputedDelta != "" {
+			context += "  delta vs triage: " + pa.ComputedDelta + "\n"
 		}
+		if len(pa.RelevantModules) > 0 {
+			context += "  relevant modules: " + strings.Join(pa.RelevantModules, ", ") + "\n"
+		}
+		if len(pa.Evidence) > 0 {
+			context += "  evidence: " + strings.Join(pa.Evidence, "; ") + "\n"
+		}
+		if strings.TrimSpace(pa.ReassessmentRationale) != "" {
+			context += "  reassessment rationale: " + pa.ReassessmentRationale + "\n"
+		}
+	} else if ca, ok := a.LatestComplexityAssessment(s.Issue.Number, ComplexitySourcePlan); ok {
+		context += fmt.Sprintf("Final implementation assessment (planner, schema v%d): complexity=%s risk=%s\n", ca.SchemaVersion, ca.Complexity, ca.Risk)
 	}
 	// Web research evidence (issue #63): the completed phase's bounded
 	// source records (query/URL, provider, retrieval timestamp, digest,

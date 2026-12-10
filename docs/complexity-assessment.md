@@ -135,6 +135,41 @@ its answer. **No extra model round trip is spent on classification:**
   model tiers once adaptive routing (#126) is explicitly enabled. With
   fixed-model configuration nothing changes.
 
+## Planner-finalized assessment (#125)
+
+After the repository has been inspected, the PLANNER owns the
+authoritative classification for implementation and review routing:
+
+- The planning prompt requires a fenced ```assessment block with strict
+  JSON: the #123 contract plus the plan-scoped evidence —
+  `relevant_modules`, `dependency_edges`, `contract_changes`,
+  `migration_needs`, `test_strategy`, `unknowns` — and a mandatory
+  `triage_reassessment` verdict (`upgrade`, `downgrade` or `unchanged`)
+  with an evidence-backed `reassessment_rationale` whenever the verdict is
+  not `unchanged`. Both upgrades and justified downgrades are recorded;
+  invented precise token counts and provider/model IDs are refused.
+- **Deterministic safety policy stays on top**: the supervisor re-applies
+  the #123 floors, so the model can never override a risk floor or turn an
+  unknown/invalid classification into a low rating. A missing or invalid
+  assessment block is logged and stays unknown — the routing policy
+  decides whether to wait or use a stronger allowed tier (#126). The plan
+  itself always proceeds; review and CI requirements are never relaxed.
+- **Base binding**: `RecordPlanAssessment` stamps the issue number, run
+  ID, source phase and the base SHA resolved from the issue worktree, and
+  deterministically computes the delta against the triage assessment
+  (`computed_delta`) — never model-authored. History is retained: every
+  recording appends an immutable `attempts/plan/<ts>.complexity.json`
+  copy before moving the canonical `complexity-plan.json`.
+- **Staleness**: `PlanAssessmentFreshness` reports stale when the record
+  is missing, invalid, unbound or the base moved since planning. The
+  implement phase appends the warning to the session prompt so a stale
+  plan is never reused blindly.
+- Fresh implementation/review sessions receive the validated plan and
+  assessment through the handoff context (ratings, triage verdict, delta,
+  relevant modules, evidence, rationale).
+- No new configuration keys: #125 adds no knobs; the adaptive routing
+  consumption of these ratings remains opt-in via #126.
+
 ## Worked examples (fixtures in `internal/autopilot/testdata/complexity/`)
 
 | Fixture | Outcome | Lesson |
