@@ -493,6 +493,13 @@ as the source of truth for behavior:
   framed as a target — never a gate. Replay-only offline; real trials
   opt-in and budgeted. Report with
   `pi-autopilot delivery-benchmark`. Default off.
+- **[Per-project local_verify setup](docs/local-verify-setup.md)** —
+  opt-in per-project `local_verify` block (issue #153): operator-declared
+  bootstrap/setup commands provision isolated toolchains under each
+  project's persistent state dir (no controller-image change, no `act`);
+  content-addressed caching keyed by recipe + env + lockfiles + arch;
+  credential-free constructed check environments; setup failure BLOCKS
+  with diagnostics — never a silent skip. Legacy configs unchanged.
 - **[Structured context artifacts](docs/context-artifacts.md)** — opt-in
   `context_artifacts` (issue #140): versioned, schema-validated,
   deterministic handoff artifacts replace concatenated transcripts for

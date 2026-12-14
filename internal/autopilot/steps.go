@@ -622,6 +622,12 @@ func (a *App) step(ctx context.Context, s State) error {
 			return errors.New("local verification has no checks: nothing is configured in check_commands, no discoverable entrypoint was resolved, the verify model returned no parsable commands, and the plan emitted no checks block")
 		}
 		secrets := collectCheckSecrets(a.cfg, telegramTokenOf(a))
+		// Issue #153: provision the project's isolated toolchain before any
+		// check runs. A setup failure fails the phase with diagnostics; checks
+		// never run on an unprovisioned environment.
+		if err := a.EnsureLocalVerify(ctx, issue.Number); err != nil {
+			return err
+		}
 		checkTimeout := 30 * time.Minute
 		// Every executed check's evidence records the exact HEAD SHA (issue #9,
 		// AC-2) so native and remote results stay bound to the exact commit.
@@ -671,7 +677,7 @@ func (a *App) step(ctx context.Context, s State) error {
 			if err != nil {
 				return err
 			}
-			res := runCheck(ctx, a.checkout, check, checkTimeout)
+			res := runCheckEnv(ctx, a.checkout, check, checkTimeout, a.VerifyEnv())
 			releaseLocal()
 			logName := fmt.Sprintf("checks/local-%s-%d.log", started.Format("20060102T150405.000000000"), i+1)
 			full := checkEvidence(check, checkSources[i], arch, headSHA, started.Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339), res.ExitCode, res.TimedOut, res.Blocked, res.Cause) + "output:\n" + res.Output + "\n"

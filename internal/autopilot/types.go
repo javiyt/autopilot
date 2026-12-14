@@ -156,7 +156,13 @@ type Config struct {
 	// existing config with only check_commands parses unchanged. Each value is
 	// enum-validated at load time (safeTargetName-style guard): a bad value
 	// rejects the whole config rather than becoming a silent skip.
-	CheckArch         []string                `yaml:"check_arch"`
+	CheckArch []string `yaml:"check_arch"`
+	// LocalVerify is the GLOBAL default local_verify block (issue #153):
+	// per-project bootstrap/setup of isolated toolchains under the project's
+	// persistent state dir, with cached fingerprints and isolated envs.
+	// Absent = legacy behavior (byte-identical). A project's own local_verify
+	// block overrides the global block wholesale.
+	LocalVerify       *LocalVerifyBlock       `yaml:"local_verify,omitempty"`
 	RemoteChecks      RemoteChecks            `yaml:"remote_checks"`
 	CIRerunPatterns   []string                `yaml:"ci_rerun_patterns"`
 	ProjectNumber     int                     `yaml:"project_number"`
@@ -827,6 +833,13 @@ func (c Config) ExpandEnvironmentVariables() Config {
 	}
 	cfg.WebResearch = wb
 
+	// Global local_verify block (issue #153): same expansion pass.
+	if cfg.LocalVerify != nil {
+		gv := *cfg.LocalVerify
+		expandLocalVerifyBlock(&gv)
+		cfg.LocalVerify = &gv
+	}
+
 	// Expand project fields (issue #18)
 	for i, p := range cfg.Projects {
 		p.ID = expandEnv(p.ID)
@@ -854,6 +867,13 @@ func (c Config) ExpandEnvironmentVariables() Config {
 				profile.Fallback = &fb
 			}
 			p.Models[role] = profile
+		}
+		// Per-project local_verify expansion (issue #153): every operator
+		// string is env-expanded like the rest of the config.
+		if p.LocalVerify != nil {
+			lv := *p.LocalVerify
+			expandLocalVerifyBlock(&lv)
+			p.LocalVerify = &lv
 		}
 		// Per-project web_research override (issue #65): same expansion as
 		// the global block (rawAPIKey is preserved for webResearchEnv).

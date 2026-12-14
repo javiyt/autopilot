@@ -215,11 +215,17 @@ func (a *App) collectInvestigation(ctx context.Context, issue Issue) (string, er
 	baselineChecks := mergeChecks(a.cfg.CheckCommands, resolvedBaseline, raceDetectorAvailable())
 	baseline := make([]BaselineCheck, 0, len(baselineChecks))
 	secrets := collectCheckSecrets(a.cfg, telegramTokenOf(a))
+	// Issue #153: the baseline covers exactly the set local_verify will
+	// execute, so the isolated toolchain is provisioned before it too; the
+	// setup cache makes the local_verify-phase call a reuse.
+	if err := a.EnsureLocalVerify(ctx, issue.Number); err != nil {
+		return "", err
+	}
 	var baselineReport strings.Builder
 	baselineReport.WriteString("# Baseline local checks (before implementation; no LLM)\n\n")
 	for i, cmd := range baselineChecks {
 		started := time.Now().UTC()
-		res := runCheck(ctx, a.checkout, cmd, 30*time.Minute)
+		res := runCheckEnv(ctx, a.checkout, cmd, 30*time.Minute, a.VerifyEnv())
 		logName := fmt.Sprintf("checks/baseline-%d-%s.log", i+1, started.Format("20060102T150405.000000000"))
 		result := fmt.Sprintf("Command: %s\nStarted: %s\nExit code: %d\n", cmd, started.Format(time.RFC3339), res.ExitCode)
 		if res.TimedOut {
