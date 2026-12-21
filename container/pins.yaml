@@ -7,7 +7,7 @@ go_version: 1.27.5
 go_sha256_amd64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 go_sha256_arm64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
 go_builder_image: golang:1.27.5-bookworm
-runtime_image: node:26.14.0-trixie-slim
+runtime_image: node:26.15.0-trixie-slim
 pi_version: 1.7.0
 npm_overrides:
     cross-spawn: ^7.0.7
