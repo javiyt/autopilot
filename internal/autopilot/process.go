@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,7 +39,7 @@ func commandWithEnv(ctx context.Context, dir string, env []string, name string, 
 	c.Stdout = stdout
 	c.Stderr = stderr
 	if err := c.Run(); err != nil {
-		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, truncate(stderr.String(), 1200))
+		return stdout.String(), commandErrorText(name, args, err, stderr.String())
 	}
 	return stdout.String(), nil
 }
@@ -56,7 +57,7 @@ func commandCapped(ctx context.Context, dir, name string, limit int, args ...str
 	c.Stderr = stderr
 	runErr := c.Run()
 	if runErr != nil {
-		return stdout.String(), stdout.hit, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), runErr, truncate(stderr.String(), 1200))
+		return stdout.String(), stdout.hit, commandErrorText(name, args, runErr, stderr.String())
 	}
 	return stdout.String(), stdout.hit, nil
 }
@@ -97,6 +98,43 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "... [truncated]"
+}
+
+// maxArgInlineBytes is the per-argument threshold above which the failure
+// formatter elides the argument instead of inlining it (issue #205): the
+// publish stage passes multi-kilobyte model-generated bodies as single argv
+// elements, and inlining them buried the actionable stderr of the failure.
+const maxArgInlineBytes = 256
+
+// maxErrorStderrBytes caps the stderr carried in a failed-command error.
+// The old 1200-byte cap existed to protect against stdout floods, not
+// stderr; issue #205 raised it so a real tool diagnosis (gh GraphQL errors,
+// git fatal messages) survives into last_error, service logs and Telegram.
+const maxErrorStderrBytes = 8192
+
+// elideCommand renders a command line for error messages: any argument
+// longer than maxArgInlineBytes is replaced with an "<arg: N bytes>"
+// summary so huge payloads (PR bodies, file contents) never dominate the
+// recorded error.
+func elideCommand(name string, args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if len(a) > maxArgInlineBytes {
+			parts[i] = "<arg: " + strconv.Itoa(len(a)) + " bytes>"
+		} else {
+			parts[i] = a
+		}
+	}
+	return name + " " + strings.Join(parts, " ")
+}
+
+// commandErrorText formats a failed command error with the tool's stderr
+// FIRST and the elided command line last (issue #205). The supervisor
+// truncates last_error to ~1.8KB, so the old ordering (full argv, then
+// stderr) cut the only actionable part — the tool's stderr — before it was
+// ever stored. Shape: "name: exit status N: <stderr> | cmd: name <elided args>".
+func commandErrorText(name string, args []string, runErr error, stderr string) error {
+	return fmt.Errorf("%s: %w: %s | cmd: %s", name, runErr, truncate(stderr, maxErrorStderrBytes), elideCommand(name, args))
 }
 
 var memoryErrors = regexp.MustCompile(`(?i)(out.of.memory|\boom\b|memory pressure|cannot allocate memory|metal allocation|kv.cache|context.length|context.window|context.size|too.many.tokens|maximum.context|token.limit|failed.to.compact|compaction.failed|prefill.guard|exceeds.*context|length.*exceeded)`)
