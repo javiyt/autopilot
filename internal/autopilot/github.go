@@ -137,6 +137,22 @@ func (a *App) prepareIssueBranch(ctx context.Context, issue Issue) error {
 		if err != nil {
 			return err
 		}
+		// Record the fork point (issue #206): after an upstream history rewrite
+		// this SHA is the only deterministic way to replay the issue's own
+		// commits onto the rewritten base (git rebase --onto). Best effort:
+		// a missing record degrades to the early actionable error, never to a
+		// wrong rebase.
+		if fork, forkErr := command(ctx, a.checkout, "git", "rev-parse", "origin/"+base); forkErr == nil {
+			if fork = strings.TrimSpace(fork); fork != "" {
+				if err := a.update(func(st *State) {
+					if st.BranchBaseSHA == "" {
+						st.BranchBaseSHA = fork
+					}
+				}); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	// The base can move while this issue's earlier rounds ran, and publishing
 	// against a stale base produces a merge-ineligible PR head. Keep the
@@ -242,7 +258,21 @@ func (a *App) rebaseIssueBranch(ctx context.Context) (string, error) {
 		return "", err
 	}
 	before = strings.TrimSpace(before)
-	if _, err = command(ctx, a.checkout, "git", append(gitServiceIdentity, "rebase", "origin/"+base)...); err != nil {
+	// Unrelated histories (issue #206): after an upstream history rewrite the
+	// branch shares no commits with origin/<base>. A plain rebase would replay
+	// the ENTIRE stale base history on top of the new base; the fork point
+	// recorded at branch creation replays only the issue's own commits.
+	rebaseArgs := []string{"rebase", "origin/" + base}
+	ontoUsed := false
+	fork := strings.TrimSpace(a.snapshot().BranchBaseSHA)
+	if _, err := command(ctx, a.checkout, "git", "merge-base", "HEAD", "origin/"+base); err != nil {
+		if fork == "" {
+			return "", fmt.Errorf("branch has no history in common with origin/%s after an upstream history rewrite and the fork point was not recorded; re-create the issue branch from origin/%s", base, base)
+		}
+		rebaseArgs = []string{"rebase", "--onto", "origin/" + base, fork}
+		ontoUsed = true
+	}
+	if _, err = command(ctx, a.checkout, "git", append(gitServiceIdentity, rebaseArgs...)...); err != nil {
 		conflicted, _ := command(ctx, a.checkout, "git", "diff", "--name-only", "--diff-filter=U")
 		if files := strings.Fields(conflicted); len(files) > 0 {
 			// Content conflict: leave the conflicted rebase state in place so
@@ -256,6 +286,9 @@ func (a *App) rebaseIssueBranch(ctx context.Context) (string, error) {
 	after, err := command(ctx, a.checkout, "git", "rev-parse", "HEAD")
 	if err != nil {
 		return "", err
+	}
+	if ontoUsed {
+		return fmt.Sprintf("replayed the issue commits %s -> %s onto origin/%s from fork %s (unrelated histories)", before, strings.TrimSpace(after), base, fork), nil
 	}
 	return fmt.Sprintf("rebased %s -> %s onto origin/%s", before, strings.TrimSpace(after), base), nil
 }
@@ -455,6 +488,41 @@ func (a *App) closeComment(s State) string {
 // whatever the host happens to configure: they must read as autopilot work.
 var gitServiceIdentity = []string{"-c", "user.name=pi-autopilot", "-c", "user.email=pi-autopilot@localhost"}
 
+// rebaselineError is the publish-side signal (issue #206) that origin/<base>
+// moved in a way publication cannot paper over: an upstream history rewrite
+// that left the issue branch without shared history, or a base-only
+// fingerprint move. The publish step consumes one bounded re-verification
+// round and returns to local_verify, mirroring the merge-step base sync; no
+// manual state.json surgery is ever required.
+type rebaselineError struct {
+	Reason string // short human-readable cause
+	Note   string // evidence of the re-baseline already performed
+}
+
+func (e *rebaselineError) Error() string { return e.Reason }
+
+// rebaselineUnrelatedHistory replays the issue's own commits onto the
+// rewritten origin/<base> after publish discovered the issue branch shares no
+// history with it (issue #206). rebaseIssueBranch dispatches to the
+// fork-point rebase --onto variant; a content conflict goes through the same
+// implementation-LLM resolution as the merge-step base sync (#44). The caller
+// turns success into a bounded re-verification round.
+func (a *App) rebaselineUnrelatedHistory(ctx context.Context, s State, base string) (string, error) {
+	note, err := a.rebaseIssueBranch(ctx)
+	var conflict *RebaseConflictError
+	if err != nil && !errors.As(err, &conflict) {
+		a.recoverInterruptedRebase(ctx)
+		return "", err
+	}
+	if err != nil {
+		if _, err := a.resolveRebaseConflict(ctx, s, conflict); err != nil {
+			return "", fmt.Errorf("re-baseline conflict resolution failed after an upstream history rewrite: %w", err)
+		}
+		note = "the rebase conflict was resolved by the implementation LLM"
+	}
+	return note, nil
+}
+
 func (a *App) publish(ctx context.Context, s State, issue Issue) (int, error) {
 	// Coordination fence (issue #24 AC-3): publish commits, pushes and
 	// creates/edits the PR — every one is a GitHub mutation. The lease must be
@@ -464,19 +532,52 @@ func (a *App) publish(ctx context.Context, s State, issue Issue) (int, error) {
 		return 0, err
 	}
 	branch := branchFor(issue.Number)
-	existingPR, err := a.prForBranch(ctx, branch)
-	if err != nil {
-		return 0, err
-	}
 	current, err := command(ctx, a.checkout, "git", "branch", "--show-current")
 	if err != nil || strings.TrimSpace(current) != branch {
 		return 0, errors.New("not on the expected issue branch")
+	}
+	base := a.snapshot().BaseBranch
+	if base == "" {
+		return 0, errors.New("base branch was not established")
+	}
+	// Stale-base pre-check (issue #206): fetch so origin/<base> is current,
+	// then require the issue branch to share history with it. After an
+	// upstream history rewrite the branch shares no commits; pushing it anyway
+	// makes gh pr create fail opaquely with a GraphQL "no history in common"
+	// error. Re-baseline from the recorded fork point instead and consume a
+	// bounded re-verification round.
+	if _, err := command(ctx, a.checkout, "git", "fetch", "origin"); err != nil {
+		return 0, err
+	}
+	if _, err := command(ctx, a.checkout, "git", "merge-base", "HEAD", "origin/"+base); err != nil {
+		note, rebErr := a.rebaselineUnrelatedHistory(ctx, s, base)
+		if rebErr != nil {
+			return 0, rebErr
+		}
+		return 0, &rebaselineError{Reason: "issue branch has no history in common with origin/" + base + " after an upstream history rewrite", Note: note}
 	}
 	fingerprint, err := a.diffFingerprint(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if fingerprint != a.snapshot().ReviewedFingerprint || fingerprint == "" {
+	snap := a.snapshot()
+	if fingerprint != snap.ReviewedFingerprint || fingerprint == "" {
+		// Base-only move (issue #206): the reviewed content is unchanged but
+		// origin/<base> moved, so the stored fingerprint can never match
+		// again. Consume a re-verification round instead of blocking
+		// publication forever; real content drift keeps the blocking gate.
+		if snap.ReviewedFingerprint != "" && snap.ReviewedBaseSHA != "" && len(snap.ReviewedPaths) > 0 {
+			if curBase, err := command(ctx, a.checkout, "git", "rev-parse", "origin/"+base); err != nil {
+				return 0, err
+			} else if content, err := a.contentFingerprintFor(ctx, snap.ReviewedPaths); err != nil {
+				return 0, err
+			} else if strings.TrimSpace(curBase) != snap.ReviewedBaseSHA && content == snap.ReviewedContentFingerprint {
+				return 0, &rebaselineError{
+					Reason: "origin/" + base + " moved while the reviewed content was unchanged",
+					Note:   fmt.Sprintf("reviewed against base %s; origin/%s is now %s; content fingerprint unchanged", truncate(snap.ReviewedBaseSHA, 12), base, truncate(curBase, 12)),
+				}
+			}
+		}
 		return 0, errors.New("source differs from independently reviewed content; return to local verification and review")
 	}
 	status, err := command(ctx, a.checkout, "git", "status", "--porcelain")
@@ -494,13 +595,13 @@ func (a *App) publish(ctx context.Context, s State, issue Issue) (int, error) {
 		}
 	}
 	// An empty issue is not a successful implementation.
-	base := a.snapshot().BaseBranch
-	if base == "" {
-		return 0, errors.New("base branch was not established")
-	}
 	changes, err := command(ctx, a.checkout, "git", "rev-list", "--count", "origin/"+base+"..HEAD")
 	if err != nil || strings.TrimSpace(changes) == "0" {
 		return 0, errors.New("no commits found for issue; PR creation refused")
+	}
+	existingPR, err := a.prForBranch(ctx, branch)
+	if err != nil {
+		return 0, err
 	}
 	if err := a.pushIssueBranch(ctx, branch); err != nil {
 		return 0, err
