@@ -918,6 +918,15 @@ func (a *App) step(ctx context.Context, s State) error {
 		if s.PRNumber <= 0 {
 			return errors.New("CI requires a published PR")
 		}
+		// A manual merge while this stage was blocked must reconcile instead
+		// of failing with "PR must be open and non-draft" (issue #207).
+		done, err := a.reconcileMergedPR(ctx, s, "ci")
+		if err != nil {
+			return err
+		}
+		if done {
+			return a.transition("report")
+		}
 		p, err := a.verifyPublishedPR(ctx, s)
 		if err != nil {
 			return err
@@ -943,6 +952,31 @@ func (a *App) step(ctx context.Context, s State) error {
 			}
 			if action == remediationWaiting || action == remediationDispatched || action == remediationHealed {
 				return wait(ctx, time.Duration(a.cfg.PollSeconds)*time.Second)
+			}
+		}
+		if checks.None {
+			// Zero checks ever reported (issue #207): distinguish "repo has no
+			// PR-triggered CI" (proceed per ci_policy) from "checks expected but
+			// missing" (strict wait below, then an actionable failure).
+			ok, err := a.zeroChecksAllowed(ctx)
+			if err != nil {
+				return err
+			}
+			if ok {
+				note := "PR has no checks at all (0 reported); repo defines no PR-triggered workflow; proceeding per ci_policy=skip_if_none"
+				report += "\nZero-checks policy: " + note + "\n"
+				if err := a.storeArtifact(issue.Number, "ci-current.md", report); err != nil {
+					return err
+				}
+				next := "report"
+				if s.MergePolicy == "auto" {
+					next = "merge"
+				}
+				if err := a.recordHandoff(ctx, s, "ci", next, report); err != nil {
+					return err
+				}
+				a.notify(fmt.Sprintf("Issue #%d: %s", issue.Number, note))
+				return a.transition(next)
 			}
 		}
 		if checks.Failed {
@@ -995,6 +1029,9 @@ func (a *App) step(ctx context.Context, s State) error {
 						return err
 					}
 					return wait(ctx, time.Duration(a.cfg.PollSeconds)*time.Second)
+				}
+				if checks.None {
+					return errors.New("PR has no checks at all (0 reported) while ci_policy=require; either the repo defines no PR-triggered CI (set ci_policy: skip_if_none to proceed) or a triggered workflow never reported on this PR (trigger/hang bug)")
 				}
 				if note != "" {
 					return fmt.Errorf("CI pending/missing beyond the configured wait; no green inference from absent/skipped jobs (%s)", note)
@@ -1125,8 +1162,23 @@ func (a *App) step(ctx context.Context, s State) error {
 		if err != nil {
 			return err
 		}
+		zeroNote := ""
 		if !checks.Success || checks.Pending || checks.Failed {
-			return errors.New("CI has not passed for current PR head")
+			if checks.None {
+				// Zero checks reached the merge gate via ci_policy=skip_if_none
+				// (issue #207): the ci stage already recorded the zero-checks
+				// condition; re-confirm the policy here.
+				ok, err := a.zeroChecksAllowed(ctx)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errors.New("CI has not passed for current PR head")
+				}
+				zeroNote = "Zero checks at merge gate: proceeded per ci_policy=skip_if_none.\n"
+			} else {
+				return errors.New("CI has not passed for current PR head")
+			}
 		}
 		if err := a.merge(ctx, s.PRNumber); err != nil {
 			return err
@@ -1147,7 +1199,7 @@ func (a *App) step(ctx context.Context, s State) error {
 		if err := a.registerMainHealthMerge(ctx, s, merged.MergeCommit.OID); err != nil {
 			return err
 		}
-		report := fmt.Sprintf("# Merge\n\nPR #%d\nValidated head: %s\nReview: %s\nMerge state before: %s\nMerged at: %s\nMerge commit: %s\n", s.PRNumber, p.HeadRefOid, p.ReviewDecision, p.MergeStateStatus, merged.MergedAt.Format(time.RFC3339), merged.MergeCommit.OID)
+		report := fmt.Sprintf("# Merge\n\nPR #%d\nValidated head: %s\nReview: %s\nMerge state before: %s\n%sMerged at: %s\nMerge commit: %s\n", s.PRNumber, p.HeadRefOid, p.ReviewDecision, p.MergeStateStatus, zeroNote, merged.MergedAt.Format(time.RFC3339), merged.MergeCommit.OID)
 		if err := a.recordHandoff(ctx, s, "merge", "report", report); err != nil {
 			return err
 		}
