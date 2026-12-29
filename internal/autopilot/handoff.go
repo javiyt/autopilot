@@ -74,6 +74,15 @@ func (a *App) recordHandoff(ctx context.Context, s State, from, next, report str
 	if strings.TrimSpace(report) == "" {
 		return fmt.Errorf("cannot hand off an empty report")
 	}
+	// Recovery audit (issue #208): when this stage failed before passing,
+	// record which attempt produced the passing verdict so a post-hoc audit
+	// can tell "passed first try" from "passed after a memory-killed (or
+	// otherwise failed) attempt", and notify the recovery so the operator is
+	// never left seeing only the next stage's first event.
+	if n := s.Attempts[from]; n > 0 {
+		report = fmt.Sprintf("%s\n\nRecovery audit: this stage failed %d time(s) before this passing attempt; the passing verdict is attempt %d.\n", report, n, n+1)
+		a.notify(fmt.Sprintf("Issue #%d: %s re-ran and passed on attempt %d after %d failed attempt(s).", s.Issue.Number, from, n+1, n))
+	}
 	// Each successful attempt is immutable. The short canonical copy is just a
 	// latest-view convenience; handoffs point to the attempt, never to its alias.
 	timestamp := time.Now().UTC().Format("20060102T150405.000000000")

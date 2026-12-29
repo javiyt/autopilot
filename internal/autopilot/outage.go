@@ -92,12 +92,28 @@ func oomBackoff(n int) time.Duration {
 // code-fix retry semantics no matter what generic words they contain: "idle
 // timeout" matches the transient timeout regex but is not a connectivity
 // event, and loop/gate/stopReason failures are task failures, not outages.
+// They only apply when RunPi did NOT tag the failure with an explicit kind
+// (issue #208): a provider memory-guard/OOM rejection arrives through
+// stopReason=error carrying RunPi's own "(memory/context)" tag, and the
+// deterministic prefix must not override the provider-side classification.
 var executionMarkers = []string{
 	"idle timeout",
 	"repetition loop detected",
 	"no final assistant text",
 	"assistant message reported a failure",
 	"pass limit reached",
+}
+
+// explicitFailureKind returns the kind RunPi tagged the failure with at the
+// session boundary (the "(memory/context)"-style parenthetical every RunPi
+// error carries), and whether such a tag exists (issue #208).
+func explicitFailureKind(text string) (string, bool) {
+	for _, kind := range []string{"execution", "connection/transient", "memory/context", "process-killed (possible OOM)"} {
+		if strings.Contains(text, "("+kind+")") {
+			return kind, true
+		}
+	}
+	return "", false
 }
 
 // ClassifyStageError is the single source of truth for which failure class a
@@ -122,6 +138,22 @@ func ClassifyStageError(err error, preflight *RemoteCheckResult) FailureClass {
 	}
 	if err == nil {
 		return FailureExecution
+	}
+	// Rule 3 (issue #208): RunPi's explicit session-boundary kind wins over
+	// the deterministic prefix markers. A provider memory-guard/OOM rejection
+	// surfaces through stopReason=error and therefore carries the prefix
+	// "assistant message reported a failure"; without this ordering the marker
+	// would route it to the code-fix retry path, burning attempts on immediate
+	// auto-retry of an infra failure whose pressure usually persists.
+	if kind, ok := explicitFailureKind(err.Error()); ok {
+		switch kind {
+		case "memory/context", "process-killed (possible OOM)":
+			return FailureOOM
+		case "connection/transient":
+			return FailureRemoteOutage
+		default:
+			return FailureExecution
+		}
 	}
 	if msg := err.Error(); msg != "" {
 		for _, marker := range executionMarkers {
@@ -150,10 +182,8 @@ func failureKindOf(err error) string {
 	// length truncation, issue #22). Recognize it here so the text is never
 	// re-derived through ClassifyFailure: the truncation message contains
 	// "token limit", which the memory/context regex would match.
-	for _, kind := range []string{"execution", "connection/transient", "memory/context", "process-killed (possible OOM)"} {
-		if strings.Contains(text, "("+kind+")") {
-			return kind
-		}
+	if kind, ok := explicitFailureKind(text); ok {
+		return kind
 	}
 	return ClassifyFailure(text)
 }

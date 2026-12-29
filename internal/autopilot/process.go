@@ -137,7 +137,7 @@ func commandErrorText(name string, args []string, runErr error, stderr string) e
 	return fmt.Errorf("%s: %w: %s | cmd: %s", name, runErr, truncate(stderr, maxErrorStderrBytes), elideCommand(name, args))
 }
 
-var memoryErrors = regexp.MustCompile(`(?i)(out.of.memory|\boom\b|memory pressure|cannot allocate memory|metal allocation|kv.cache|context.length|context.window|context.size|too.many.tokens|maximum.context|token.limit|failed.to.compact|compaction.failed|prefill.guard|exceeds.*context|length.*exceeded)`)
+var memoryErrors = regexp.MustCompile(`(?i)(out.of.memory|\boom\b|memory pressure|memory.guard|prefill.would|prefill.limit|cannot allocate memory|metal allocation|kv.cache|context.length|context.window|context.size|too.many.tokens|maximum.context|token.limit|failed.to.compact|compaction.failed|prefill.guard|exceeds.*context|length.*exceeded)`)
 
 // ClassifyFailure inspects failure text and returns a failure kind. This
 // regex is the seam to extend when a new Pi/provider error signature for a

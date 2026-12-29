@@ -1037,6 +1037,15 @@ func (a *App) handleStepFailure(ctx context.Context, s State, phase string, err 
 // OOMCount and returns the retry delay (0 once the phase is blocked). The
 // block message is distinct from the code-fix retry block: the operator
 // should lower provider load or pick a smaller model, then /retry.
+//
+// Documented decision (issue #208): there is NO autopilot-side prefill-budget
+// early-abort. Estimating prefill headroom requires the inference server's
+// resident footprint (oMLX rejects the prompt itself when the batch does not
+// fit), which the supervisor cannot observe reliably; a guess would abort
+// healthy sessions. The supervisor's contract for the late-rejection path is
+// instead: infra classification (ClassifyStageError honours RunPi's kind),
+// bounded OOM backoff here, and a blocked-with-message phase that only the
+// operator releases (/retry).
 func (a *App) handleOOMFailure(phase string, err error) time.Duration {
 	_ = a.update(func(s *State) {
 		s.OOMCount++
