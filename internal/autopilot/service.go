@@ -51,6 +51,35 @@ var serviceExec = command
 // single byte is written and before any daemon call.
 var servicePreCheck = Doctor
 
+// launchdDomain is the domain-detection seam (issue #204): production
+// detects the real launchd domain from the console owner, tests pin it so the
+// exact daemon sequences can be asserted without a GUI session.
+var launchdDomain = detectLaunchdDomain
+
+// consoleOwnerUID is the stat seam behind launchdDomain detection: it returns
+// the uid that owns /dev/console. Tests swap it to simulate headless hosts.
+var consoleOwnerUID = func() (int, error) {
+	var st syscall.Stat_t
+	if err := syscall.Lstat("/dev/console", &st); err != nil {
+		return 0, err
+	}
+	return int(st.Uid), nil
+}
+
+// detectLaunchdDomain mirrors brew services' domain detection (issue #204):
+// launchctl's gui/<uid> domain only exists when a GUI session owns the
+// console, so on a headless SSH host the job must load in the per-user
+// background domain user/<uid>. /dev/console is owned by the console user in
+// a GUI session and by root when nobody is logged in. A stat failure falls
+// back to gui/<uid> (the historical behaviour).
+func detectLaunchdDomain() string {
+	uid := os.Getuid()
+	if owner, err := consoleOwnerUID(); err == nil && owner != uid {
+		return "user/" + strconv.Itoa(uid)
+	}
+	return "gui/" + strconv.Itoa(uid)
+}
+
 func serviceBin() (string, error) {
 	bin, err := os.Executable()
 	if err != nil {
@@ -74,6 +103,7 @@ type serviceInstallPlan struct {
 	unitBody          string // rendered plist / unit text
 	runnerPath        string // darwin only
 	runnerBody        string // darwin only
+	launchdDomain     string // darwin only: detected gui/<uid> or user/<uid>
 	envFile           string // owner-only secret env file
 	secretDisposition string // "create" | "update"
 }
@@ -124,6 +154,7 @@ func planServiceInstall(cfg Config, token string, goos string) (serviceInstallPl
 	case "darwin":
 		p.unitPath = filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
 		p.runnerPath = filepath.Join(cfg.StateDir, serviceRunner)
+		p.launchdDomain = launchdDomain()
 		p.unitBody = renderLaunchAgentPlist(cfgPath, p.runnerPath, os.Getenv("PATH"), p.logs)
 		p.runnerBody = renderServiceRunner(bin, cfgPath, p.envFile)
 	case "linux":
@@ -247,7 +278,7 @@ func renderInstallDryRun(p serviceInstallPlan) string {
 		fmt.Fprintf(&b, "runner: %s (mode 0700)\n", p.runnerPath)
 		b.WriteString("--- runner ---\n" + p.runnerBody)
 		b.WriteString("--- plist ---\n" + p.unitBody)
-		b.WriteString("daemon actions that would run:\n  launchctl bootout gui/<uid>/" + serviceLabel + " (ignored if not loaded)\n  launchctl bootstrap gui/<uid>/" + p.unitPath + " (fallback: launchctl load -w)\n")
+		b.WriteString("daemon actions that would run:\n  launchctl bootout " + p.launchdDomain + "/" + serviceLabel + " (ignored if not loaded)\n  launchctl enable " + p.launchdDomain + "/" + serviceLabel + " (no-op when already enabled)\n  launchctl bootstrap " + p.launchdDomain + "/" + p.unitPath + " (fallback: launchctl load -w)\n")
 	} else {
 		b.WriteString("--- systemd unit ---\n" + p.unitBody)
 		b.WriteString("daemon actions that would run:\n  systemctl --user daemon-reload\n  systemctl --user enable " + serviceUnit + "\n  systemctl --user restart " + serviceUnit + "\n")
@@ -265,14 +296,15 @@ func ServiceUninstallDryRun(cfg Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return renderUninstallDryRun(runtime.GOOS, home, cfg.StateDir), nil
+	return renderUninstallDryRun(runtime.GOOS, home, cfg.StateDir, launchdDomain()), nil
 }
 
 // renderUninstallDryRun is the pure uninstall dry-run report builder: it
 // reports what exists and what would be removed for a given goos, never
-// printing secret-file content. Parameterized on goos so both templates can be
-// reported from any host (platform-independent tests).
-func renderUninstallDryRun(goos, home, stateDir string) string {
+// printing secret-file content. Parameterized on goos and the launchd domain
+// so both templates can be reported from any host (platform-independent
+// tests).
+func renderUninstallDryRun(goos, home, stateDir, domain string) string {
 	var b strings.Builder
 	b.WriteString("DRY RUN: no files are removed and no daemon is touched.\n")
 	b.WriteString("platform: " + platformLabel() + "\n")
@@ -285,7 +317,7 @@ func renderUninstallDryRun(goos, home, stateDir string) string {
 	if goos == "darwin" {
 		unit := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
 		fmt.Fprintf(&b, "LaunchAgent %s: %s\n", unit, exists(unit))
-		b.WriteString("daemon actions that would run:\n  launchctl bootout gui/<uid>/" + serviceLabel + "\n  launchctl unload -w <plist>\n")
+		b.WriteString("daemon actions that would run:\n  launchctl bootout " + domain + "/" + serviceLabel + "\n  launchctl unload -w <plist>\n")
 	} else {
 		unit := filepath.Join(home, ".config", "systemd", "user", serviceUnit)
 		fmt.Fprintf(&b, "systemd user unit %s: %s\n", unit, exists(unit))
@@ -451,6 +483,14 @@ func renderLaunchAgentPlist(cfgPath, runnerPath, pathEnv, logsDir string) string
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>Aqua</string>
+		<string>Background</string>
+		<string>LoginWindow</string>
+		<string>StandardIO</string>
+		<string>System</string>
+	</array>
 	<key>StandardOutPath</key>
 	<string>` + filepath.Join(logsDir, "service.out.log") + `</string>
 	<key>StandardErrorPath</key>
@@ -495,17 +535,20 @@ func startLaunchAgent() error {
 		return err
 	}
 	path := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
-	uid := strconv.Itoa(os.Getuid())
+	domain := launchdDomain()
 	ctx := context.Background()
 	// Idempotent (re)start: bootstrap fails on an already-loaded agent and the
 	// old `load -w` fallback is a silent no-op, so without booting out first an
 	// upgrade would keep the stale binary running. bootout errors are ignored —
-	// "not loaded" on a fresh install is exactly the expected case.
-	_, _ = serviceExec(ctx, "", "launchctl", "bootout", "gui/"+uid+"/"+serviceLabel)
+	// "not loaded" on a fresh install is exactly the expected case. enable is a
+	// no-op on an enabled job but rescues a job a previous disable left off
+	// (bootstrap fails with error 5 on disabled jobs).
+	_, _ = serviceExec(ctx, "", "launchctl", "bootout", domain+"/"+serviceLabel)
+	_, _ = serviceExec(ctx, "", "launchctl", "enable", domain+"/"+serviceLabel)
 	// Modern bootstrap first; older launchctl only knows load.
-	if _, err := serviceExec(ctx, "", "launchctl", "bootstrap", "gui/"+uid, path); err != nil {
+	if _, err := serviceExec(ctx, "", "launchctl", "bootstrap", domain, path); err != nil {
 		if _, err := serviceExec(ctx, "", "launchctl", "load", "-w", path); err != nil {
-			return fmt.Errorf("LaunchAgent written to %s but launchctl could not start it: %v (try: launchctl bootstrap gui/%s %s)", path, err, uid, path)
+			return fmt.Errorf("LaunchAgent written to %s but launchctl could not start it: %v (try: launchctl bootstrap %s %s)", path, err, domain, path)
 		}
 	}
 	return nil
@@ -537,17 +580,87 @@ func startSystemdUser() (string, error) {
 	return note, nil
 }
 
+// startLaunchAgentService runs the start sequence in the given launchd domain
+// (issue #204): enable (no-op when already enabled, required after a disable),
+// then bootstrap the plist. Bootstrap also fails when the job is already
+// loaded — that is a successful "already running", verified via launchctl
+// print, not an error. Parameterized on the domain so tests can drive the
+// headless user/<uid> path from any host.
+func startLaunchAgentService(domain string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
+	ctx := context.Background()
+	_, _ = serviceExec(ctx, "", "launchctl", "enable", domain+"/"+serviceLabel)
+	if _, err := serviceExec(ctx, "", "launchctl", "bootstrap", domain, path); err != nil {
+		if _, perr := serviceExec(ctx, "", "launchctl", "print", domain+"/"+serviceLabel); perr == nil {
+			return "service already running", nil
+		}
+		return "", fmt.Errorf("launchctl bootstrap %s %s: %w (is the LaunchAgent installed? pi-autopilot service install)", domain, path, err)
+	}
+	return "service started", nil
+}
+
+// stopLaunchAgentService unloads the job in the given domain via bootout,
+// which works regardless of KeepAlive (launchctl stop would be undone
+// immediately by launchd's KeepAlive restart). A job that was not loaded is
+// a successful no-op, verified via launchctl print.
+func stopLaunchAgentService(domain string) (string, error) {
+	ctx := context.Background()
+	if _, err := serviceExec(ctx, "", "launchctl", "bootout", domain+"/"+serviceLabel); err != nil {
+		if _, perr := serviceExec(ctx, "", "launchctl", "print", domain+"/"+serviceLabel); perr != nil {
+			return "service was not running", nil
+		}
+		return "", fmt.Errorf("launchctl bootout %s/%s: %w", domain, serviceLabel, err)
+	}
+	return "service stopped", nil
+}
+
+// restartLaunchAgentService runs bootout + bootstrap in the given domain
+// (issue #204), replacing the old kickstart -k which required an already
+// loaded job in a domain that does not exist on headless hosts.
+func restartLaunchAgentService(domain string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
+	ctx := context.Background()
+	_, _ = serviceExec(ctx, "", "launchctl", "bootout", domain+"/"+serviceLabel)
+	_, _ = serviceExec(ctx, "", "launchctl", "enable", domain+"/"+serviceLabel)
+	if _, err := serviceExec(ctx, "", "launchctl", "bootstrap", domain, path); err != nil {
+		return "", fmt.Errorf("launchctl bootstrap %s %s: %w (is the LaunchAgent installed? pi-autopilot service install)", domain, path, err)
+	}
+	return "service restarted", nil
+}
+
+// statusLaunchAgentService reports the job state from launchctl print in the
+// given domain (works over plain SSH in both gui/<uid> and user/<uid>).
+func statusLaunchAgentService(domain string) (string, error) {
+	ctx := context.Background()
+	out, err := serviceExec(ctx, "", "launchctl", "print", domain+"/"+serviceLabel)
+	if err != nil {
+		return "LaunchAgent " + serviceLabel + " is not loaded in " + domain + ". Install it with: pi-autopilot service install", nil
+	}
+	state := "unknown"
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "state = "); ok {
+			state = strings.TrimSpace(v)
+		}
+	}
+	return "LaunchAgent " + serviceLabel + " is loaded in " + domain + " (state: " + state + ")", nil
+}
+
 // ServiceRestart restarts the running service with platform-native semantics:
-// launchctl kickstart -k on macOS, systemctl --user restart on Linux.
+// bootout + bootstrap in the detected launchd domain on macOS, systemctl
+// --user restart on Linux.
 func ServiceRestart() (string, error) {
 	ctx := context.Background()
 	switch runtime.GOOS {
 	case "darwin":
-		uid := strconv.Itoa(os.Getuid())
-		if _, err := serviceExec(ctx, "", "launchctl", "kickstart", "-k", "gui/"+uid+"/"+serviceLabel); err != nil {
-			return "", fmt.Errorf("launchctl kickstart: %w (is the LaunchAgent installed? pi-autopilot service install)", err)
-		}
-		return "service restarted", nil
+		return restartLaunchAgentService(launchdDomain())
 	case "linux":
 		if _, err := serviceExec(ctx, "", "systemctl", "--user", "restart", serviceUnit); err != nil {
 			return "", fmt.Errorf("systemctl --user restart: %w (installed? pi-autopilot service install)", err)
@@ -571,8 +684,17 @@ func ServiceUninstall(cfg Config) (string, error) {
 			return "", err
 		}
 		path := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
-		uid := strconv.Itoa(os.Getuid())
-		_, _ = serviceExec(ctx, "", "launchctl", "bootout", "gui/"+uid+"/"+serviceLabel)
+		// Bootout in the detected domain (issue #204); a job loaded in the
+		// other domain is booted out too so uninstall never leaves the
+		// supervisor running over a deleted runner script.
+		domain := launchdDomain()
+		other := "gui/" + strconv.Itoa(os.Getuid())
+		if domain == other {
+			other = "user/" + strconv.Itoa(os.Getuid())
+		}
+		for _, d := range []string{domain, other} {
+			_, _ = serviceExec(ctx, "", "launchctl", "bootout", d+"/"+serviceLabel)
+		}
 		_, _ = serviceExec(ctx, "", "launchctl", "unload", "-w", path)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return "", err
@@ -636,11 +758,7 @@ func ServiceStart() (string, error) {
 	ctx := context.Background()
 	switch runtime.GOOS {
 	case "darwin":
-		uid := strconv.Itoa(os.Getuid())
-		if _, err := serviceExec(ctx, "", "launchctl", "kickstart", "-k", "gui/"+uid+"/"+serviceLabel); err != nil {
-			return "", fmt.Errorf("launchctl kickstart: %w (is the LaunchAgent installed? pi-autopilot service install)", err)
-		}
-		return "service started", nil
+		return startLaunchAgentService(launchdDomain())
 	case "linux":
 		if _, err := serviceExec(ctx, "", "systemctl", "--user", "start", serviceUnit); err != nil {
 			return "", fmt.Errorf("systemctl --user start: %w (installed? pi-autopilot service install)", err)
@@ -655,10 +773,7 @@ func ServiceStop() (string, error) {
 	ctx := context.Background()
 	switch runtime.GOOS {
 	case "darwin":
-		if _, err := serviceExec(ctx, "", "launchctl", "stop", serviceLabel); err != nil {
-			return "", fmt.Errorf("launchctl stop: %w", err)
-		}
-		return "service stopped", nil
+		return stopLaunchAgentService(launchdDomain())
 	case "linux":
 		if _, err := serviceExec(ctx, "", "systemctl", "--user", "stop", serviceUnit); err != nil {
 			return "", fmt.Errorf("systemctl --user stop: %w (installed? pi-autopilot service install)", err)
@@ -673,16 +788,7 @@ func ServiceStatus() (string, error) {
 	ctx := context.Background()
 	switch runtime.GOOS {
 	case "darwin":
-		out, err := serviceExec(ctx, "", "launchctl", "list")
-		if err != nil {
-			return "", err
-		}
-		for _, line := range strings.Split(out, "\n") {
-			if strings.Contains(line, serviceLabel) {
-				return "LaunchAgent " + serviceLabel + " is loaded:\n" + line, nil
-			}
-		}
-		return "LaunchAgent " + serviceLabel + " is not loaded. Install it with: pi-autopilot service install", nil
+		return statusLaunchAgentService(launchdDomain())
 	case "linux":
 		out, err := serviceExec(ctx, "", "systemctl", "--user", "show", "-p", "ActiveState,SubState,MainPID", serviceUnit)
 		if err != nil {

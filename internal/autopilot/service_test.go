@@ -421,6 +421,17 @@ func serviceSeams(t *testing.T, exec func(ctx context.Context, dir, name string,
 // okPreCheck is a faked passing doctor gate.
 func okPreCheck(ctx context.Context, cfg Config) (string, error) { return "platform: test", nil }
 
+// stubLaunchdDomain pins the launchdDomain seam so a test can assert the exact
+// daemon sequences for a chosen domain (gui/<uid> on a GUI host, user/<uid> on
+// a headless SSH host) without depending on who owns /dev/console on the CI
+// runner. Restored on cleanup.
+func stubLaunchdDomain(t *testing.T, domain string) {
+	t.Helper()
+	old := launchdDomain
+	launchdDomain = func() string { return domain }
+	t.Cleanup(func() { launchdDomain = old })
+}
+
 // failingPreCheck is a faked failing doctor gate.
 func failingPreCheck(ctx context.Context, cfg Config) (string, error) {
 	return "", fmt.Errorf("pi: not-found")
@@ -504,6 +515,10 @@ func TestServiceInstallFreshInstall(t *testing.T) {
 		t.Run(goos, func(t *testing.T) {
 			rec := &execRecorder{}
 			serviceSeams(t, rec.run, okPreCheck)
+			// Pin the domain so the assertion is host-independent: the GUI
+			// sequence must be what install issues when a GUI session owns
+			// the console (issue #204 detection is tested separately).
+			stubLaunchdDomain(t, "gui/"+strconv.Itoa(os.Getuid()))
 			home := t.TempDir()
 			t.Setenv("HOME", home)
 			stateDir := t.TempDir()
@@ -820,7 +835,7 @@ func TestServiceUninstallDryRunReportsOnly(t *testing.T) {
 	// Drive the pure renderer with goos=linux so the linux template is
 	// exercised from any host (the public ServiceUninstallDryRun is
 	// runtime-GOOS-bound).
-	out := renderUninstallDryRun("linux", home, stateDir)
+	out := renderUninstallDryRun("linux", home, stateDir, "gui/501")
 	if strings.Contains(out, sentinelToken) {
 		t.Fatalf("uninstall dry-run must not print the secret: %s", out)
 	}
@@ -876,7 +891,8 @@ func TestServiceRestart(t *testing.T) {
 	rec := &execRecorder{}
 	serviceSeams(t, rec.run, nil)
 	// ServiceRestart uses runtime.GOOS; on the linux CI host it must issue
-	// `systemctl --user restart`. On a darwin host it would issue kickstart.
+	// `systemctl --user restart`. On a darwin host it issues bootout +
+	// bootstrap in the detected domain (issue #204 replaced kickstart -k).
 	if runtime.GOOS == "linux" {
 		if _, err := ServiceRestart(); err != nil {
 			t.Fatal(err)
@@ -885,11 +901,185 @@ func TestServiceRestart(t *testing.T) {
 			t.Fatalf("expected systemctl --user restart, got: %v", rec.names())
 		}
 	} else if runtime.GOOS == "darwin" {
+		stubLaunchdDomain(t, "gui/"+strconv.Itoa(os.Getuid()))
 		if _, err := ServiceRestart(); err != nil {
 			t.Fatal(err)
 		}
-		if !rec.has("launchctl kickstart -k gui/" + strconv.Itoa(os.Getuid()) + "/" + serviceLabel) {
-			t.Fatalf("expected launchctl kickstart -k, got: %v", rec.names())
+		uid := "gui/" + strconv.Itoa(os.Getuid())
+		if !rec.has("launchctl bootout " + uid + "/" + serviceLabel) {
+			t.Fatalf("expected launchctl bootout, got: %v", rec.names())
+		}
+		bootstraps := []string{}
+		for _, name := range rec.names() {
+			if strings.HasPrefix(name, "launchctl bootstrap "+uid) {
+				bootstraps = append(bootstraps, name)
+			}
+		}
+		b, s := rec.index("launchctl bootout "+uid+"/"+serviceLabel), -1
+		if len(bootstraps) > 0 {
+			s = rec.index(bootstraps[0])
+		}
+		if b == -1 || s == -1 || b > s {
+			t.Fatalf("bootout must precede bootstrap: %v", rec.names())
+		}
+		for _, name := range rec.names() {
+			if strings.Contains(name, "kickstart") {
+				t.Fatalf("restart must not use kickstart (headless hosts have no gui domain): %v", rec.names())
+			}
 		}
 	}
+}
+
+// ---------------- Issue #204: headless SSH macOS sessions
+
+// TestDetectLaunchdDomain asserts the brew-services-style domain detection:
+// gui/<uid> when the console is owned by the current user (GUI session),
+// user/<uid> when it is owned by someone else (headless SSH), and the gui
+// fallback when /dev/console cannot be stat'ed.
+func TestDetectLaunchdDomain(t *testing.T) {
+	old := consoleOwnerUID
+	t.Cleanup(func() { consoleOwnerUID = old })
+	uid := os.Getuid()
+	for _, tc := range []struct {
+		name  string
+		owner int
+		err   error
+		want  string
+	}{
+		{"console owned by current user", uid, nil, "gui/" + strconv.Itoa(uid)},
+		{"console owned by root (headless)", 0, nil, "user/" + strconv.Itoa(uid)},
+		{"console unstatable falls back to gui", 0, fmt.Errorf("no console"), "gui/" + strconv.Itoa(uid)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			consoleOwnerUID = func() (int, error) { return tc.owner, tc.err }
+			if got := detectLaunchdDomain(); got != tc.want {
+				t.Fatalf("detectLaunchdDomain() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLaunchAgentPlistsLimitLoadToSessionType asserts the rendered plist
+// carries LimitLoadToSessionType so the job can load in the background user
+// domain on a headless host without manual plist editing.
+func TestLaunchAgentPlistsLimitLoadToSessionType(t *testing.T) {
+	plist := renderLaunchAgentPlist("/home/me/config.yaml", "/home/me/run.sh", "/usr/bin:/bin", "/home/me/logs")
+	if !strings.Contains(plist, "<key>LimitLoadToSessionType</key>") {
+		t.Fatalf("plist must set LimitLoadToSessionType: %s", plist)
+	}
+	for _, session := range []string{"Aqua", "Background", "LoginWindow", "StandardIO", "System"} {
+		if !strings.Contains(plist, "<string>"+session+"</string>") {
+			t.Fatalf("plist must allow the %s session type: %s", session, plist)
+		}
+	}
+}
+
+// TestServiceInstallHeadlessUserDomain installs the darwin template with the
+// domain pinned to the headless user/<uid> domain and asserts every daemon
+// call targets that domain — no gui/<uid> anywhere.
+func TestServiceInstallHeadlessUserDomain(t *testing.T) {
+	rec := &execRecorder{}
+	serviceSeams(t, rec.run, okPreCheck)
+	stubLaunchdDomain(t, "user/"+strconv.Itoa(os.Getuid()))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	stateDir := t.TempDir()
+	cfg := serviceTestConfig(t, stateDir)
+
+	if _, err := installServiceForTest(cfg, sentinelToken, "darwin"); err != nil {
+		t.Fatal(err)
+	}
+	domain := "user/" + strconv.Itoa(os.Getuid())
+	plist := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
+	if !rec.has("launchctl bootstrap " + domain + " " + plist) {
+		t.Fatalf("headless install must bootstrap the user domain, got: %v", rec.names())
+	}
+	if b, s := rec.index("launchctl bootout "+domain+"/"+serviceLabel), rec.index("launchctl bootstrap "+domain+" "+plist); b == -1 || s == -1 || b > s {
+		t.Fatalf("bootout must precede bootstrap: %v", rec.names())
+	}
+	for _, name := range rec.names() {
+		if strings.Contains(name, "gui/") {
+			t.Fatalf("headless install must not target the gui domain: %v", rec.names())
+		}
+	}
+}
+
+// TestLaunchAgentStartStopStatusSequences drives the parameterized darwin
+// helpers directly (no runtime.GOOS dependency) so the headless start/stop/
+// status sequences are asserted on any host.
+func TestLaunchAgentStartStopStatusSequences(t *testing.T) {
+	const domain = "user/501"
+	t.Run("start bootstraps after enable", func(t *testing.T) {
+		rec := &execRecorder{}
+		serviceSeams(t, rec.run, nil)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		plist := filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist")
+		msg, err := startLaunchAgentService(domain)
+		if err != nil || msg != "service started" {
+			t.Fatalf("start = (%q, %v)", msg, err)
+		}
+		if e, b := rec.index("launchctl enable "+domain+"/"+serviceLabel), rec.index("launchctl bootstrap "+domain+" "+plist); e == -1 || b == -1 || e > b {
+			t.Fatalf("enable must precede bootstrap: %v", rec.names())
+		}
+	})
+	t.Run("stop boots out (KeepAlive-proof)", func(t *testing.T) {
+		rec := &execRecorder{}
+		serviceSeams(t, rec.run, nil)
+		msg, err := stopLaunchAgentService(domain)
+		if err != nil || msg != "service stopped" {
+			t.Fatalf("stop = (%q, %v)", msg, err)
+		}
+		if !rec.has("launchctl bootout " + domain + "/" + serviceLabel) {
+			t.Fatalf("stop must bootout, got: %v", rec.names())
+		}
+		for _, name := range rec.names() {
+			if strings.Contains(name, "launchctl stop") {
+				t.Fatalf("launchctl stop is undone by KeepAlive, must not be used: %v", rec.names())
+			}
+		}
+	})
+	t.Run("status reads launchctl print", func(t *testing.T) {
+		rec := &statePrinter{state: "state = running"}
+		serviceSeams(t, rec.run, nil)
+		msg, err := statusLaunchAgentService(domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "loaded in "+domain) || !strings.Contains(msg, "state: running") {
+			t.Fatalf("status must report the domain + state, got: %q", msg)
+		}
+		if !rec.has("launchctl print " + domain + "/" + serviceLabel) {
+			t.Fatalf("status must print the job, got: %v", rec.names())
+		}
+	})
+	t.Run("status reports unloaded job", func(t *testing.T) {
+		serviceSeams(t, func(ctx context.Context, dir, name string, args ...string) (string, error) {
+			return "", fmt.Errorf("Could not find service")
+		}, nil)
+		msg, err := statusLaunchAgentService(domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "not loaded") {
+			t.Fatalf("unloaded job must report not-loaded, got: %q", msg)
+		}
+	})
+}
+
+// statePrinter is an execRecorder that returns a canned launchctl print body.
+type statePrinter struct {
+	execRecorder
+	state string
+}
+
+func (s *statePrinter) run(ctx context.Context, dir, name string, args ...string) (string, error) {
+	out, err := s.execRecorder.run(ctx, dir, name, args...)
+	if err != nil {
+		return out, err
+	}
+	if len(args) > 0 && args[0] == "print" {
+		return s.state + "\n", nil
+	}
+	return out, nil
 }
