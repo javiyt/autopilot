@@ -810,7 +810,14 @@ func (a *App) step(ctx context.Context, s State) error {
 			if err != nil || after != fingerprint {
 				return errors.New("diff changed while independent review was in progress")
 			}
-			if err := a.update(func(st *State) { st.ReviewedFingerprint = fingerprint }); err != nil {
+			// Decompose the reviewed fingerprint (issue #206): the base SHA and
+			// the content-only hash let publish tell a base-only move from real
+			// content drift.
+			baseSHA, content, paths, err := a.fingerprintParts(ctx)
+			if err != nil {
+				return err
+			}
+			if err := a.update(func(st *State) { st.ReviewedFingerprint = fingerprint; st.ReviewedBaseSHA = baseSHA; st.ReviewedContentFingerprint = content; st.ReviewedPaths = paths }); err != nil {
 				return err
 			}
 			if err := a.recordHandoff(ctx, s, "review", "publish", "REVIEWED FINGERPRINT: "+fingerprint+"\n"+review); err != nil {
@@ -846,6 +853,33 @@ func (a *App) step(ctx context.Context, s State) error {
 			return err
 		}
 		pr, err := a.publish(ctx, s, issue)
+		var reb *rebaselineError
+		if errors.As(err, &reb) {
+			// Issue #206: origin/<base> moved in a way publication cannot paper
+			// over (upstream history rewrite, or a base-only fingerprint move).
+			// Consume one bounded re-verification round, mirroring the
+			// merge-step base sync: local checks -> independent review ->
+			// publication, so no manual state.json surgery is ever required.
+			if s.BaseSyncRounds >= a.cfg.MaxBaseSyncRounds {
+				return fmt.Errorf("%s; still blocked after %d re-verification rounds; resolve the base move manually or with /fix", reb.Reason, s.BaseSyncRounds)
+			}
+			if err := a.update(func(st *State) {
+				st.BaseSyncRounds++
+				st.ReviewedFingerprint = ""
+				st.ReviewedBaseSHA = ""
+				st.ReviewedContentFingerprint = ""
+				st.ReviewedPaths = nil
+			}); err != nil {
+				return err
+			}
+			s = a.snapshot()
+			report := fmt.Sprintf("# Publish: re-verification round after base rewrite\n\nCause: %s\n%s\nRound %d/%d. Re-running local checks, independent review and publication on the re-baselined head.\n", reb.Reason, reb.Note, s.BaseSyncRounds, a.cfg.MaxBaseSyncRounds)
+			if err := a.recordHandoff(ctx, s, "publish", "local_verify", report); err != nil {
+				return err
+			}
+			a.notify(fmt.Sprintf("Issue #%d: %s; re-baselined the branch and re-running verification (round %d/%d).", issue.Number, reb.Reason, s.BaseSyncRounds, a.cfg.MaxBaseSyncRounds))
+			return a.transition("local_verify")
+		}
 		if err != nil {
 			return err
 		}

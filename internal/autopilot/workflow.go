@@ -278,21 +278,37 @@ type BaselineCheck struct {
 // including unstaged, staged and untracked content. Unlike HEAD, this hash
 // remains meaningful before source changes are committed.
 func (a *App) diffFingerprint(ctx context.Context) (string, error) {
+	baseSHA, content, _, err := a.fingerprintParts(ctx)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte("base=" + baseSHA + "\n" + content))
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// fingerprintParts returns the components of the diff fingerprint
+// (issue #206): the current origin/<base> SHA, a content-only hash over the
+// changed paths and their content, and the ordered changed path set. The
+// reviewed evidence stores all three so publish can re-hash exactly the
+// reviewed paths against a moved base and tell a base-only move (a supported
+// re-verification round) from real content drift (a blocking gate).
+func (a *App) fingerprintParts(ctx context.Context) (string, string, []string, error) {
 	base := a.snapshot().BaseBranch
 	if base == "" {
-		return "", errors.New("missing default base branch")
+		return "", "", nil, errors.New("missing default base branch")
 	}
 	baseSHA, err := command(ctx, a.checkout, "git", "rev-parse", "origin/"+base)
 	if err != nil {
-		return "", err
+		return "", "", nil, err
 	}
 	tracked, err := command(ctx, a.checkout, "git", "diff", "--name-only", "--no-renames", "origin/"+base)
 	if err != nil {
-		return "", err
+		return "", "", nil, err
 	}
 	untracked, err := command(ctx, a.checkout, "git", "ls-files", "--others", "--exclude-standard")
 	if err != nil {
-		return "", err
+		return "", "", nil, err
 	}
 	names := map[string]bool{}
 	for _, list := range []string{tracked, untracked} {
@@ -308,8 +324,19 @@ func (a *App) diffFingerprint(ctx context.Context) (string, error) {
 		ordered = append(ordered, name)
 	}
 	sort.Strings(ordered)
+	content, err := a.contentFingerprintFor(ctx, ordered)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return strings.TrimSpace(baseSHA), content, ordered, nil
+}
+
+// contentFingerprintFor hashes the given changed paths with the per-file
+// scheme of the diff fingerprint (issue #206), so the reviewed content can be
+// re-verified against a moved base without the moved base's own files
+// polluting the comparison.
+func (a *App) contentFingerprintFor(ctx context.Context, ordered []string) (string, error) {
 	hash := sha256.New()
-	_, _ = hash.Write([]byte("base=" + strings.TrimSpace(baseSHA) + "\n"))
 	for _, name := range ordered {
 		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") || strings.Contains(name, "\x00") {
 			return "", fmt.Errorf("unsafe changed path %q", name)

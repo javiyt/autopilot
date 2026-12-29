@@ -1188,7 +1188,24 @@ type State struct {
 	TriagedComplexity    map[int]ComplexityAssessment `json:"triaged_complexity,omitempty"`
 	BaseBranch           string                       `json:"base_branch,omitempty"`
 	ReviewedFingerprint  string                       `json:"reviewed_fingerprint,omitempty"`
-	PublishedFingerprint string                       `json:"published_fingerprint,omitempty"`
+	// ReviewedBaseSHA and ReviewedContentFingerprint decompose the reviewed
+	// fingerprint (issue #206): the origin/<base> SHA and the content-only
+	// hash the reviewed fingerprint was computed over. publish uses them to
+	// tell a base-only move (a supported re-verification round) from real
+	// content drift (a blocking gate). Additive: old state files load without
+	// the fields and degrade to the pre-#206 gate behavior.
+	ReviewedBaseSHA             string   `json:"reviewed_base_sha,omitempty"`
+	ReviewedContentFingerprint  string   `json:"reviewed_content_fingerprint,omitempty"`
+	// ReviewedPaths is the changed path set the reviewed fingerprint covers;
+	// publish re-hashes exactly these paths against a moved base (issue #206).
+	ReviewedPaths               []string `json:"reviewed_paths,omitempty"`
+	// BranchBaseSHA is the origin/<base> SHA the issue branch was created
+	// from (the fork point). After an upstream history rewrite the branch
+	// shares no history with origin/<base>; the recorded fork lets the
+	// supervisor replay only the issue's own commits onto the rewritten base
+	// (git rebase --onto). Additive field.
+	BranchBaseSHA         string `json:"branch_base_sha,omitempty"`
+	PublishedFingerprint  string                       `json:"published_fingerprint,omitempty"`
 	PublishedSHA         string                       `json:"published_sha,omitempty"`
 	CIStartedAt          time.Time                    `json:"ci_started_at,omitempty"`
 	StageRuns            map[string]int               `json:"stage_runs,omitempty"`
