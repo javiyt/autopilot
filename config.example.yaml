@@ -78,6 +78,13 @@ max_base_sync_rounds: 3
 # Wait time for CI completion (minutes)
 ci_wait_minutes: 30
 
+# CI policy for PRs with zero reported checks (issue #207):
+#   require     = strict wait/remediation/fail (default, previous behavior)
+#   skip_if_none = proceed to merge/report when the repo defines no
+#                  PR-triggered workflow (zero checks is a repo property,
+#                  not a per-PR trigger/hang bug)
+ci_policy: require
+
 # Merge policy: false = manual (leave PR open), true = auto (squash merge)
 # Once started, this policy is immutable for the issue
 auto_merge: false

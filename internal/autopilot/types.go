@@ -147,6 +147,10 @@ type Config struct {
 	MaxLocalFixes       int      `yaml:"max_local_fixes"`
 	MaxBaseSyncRounds   int      `yaml:"max_base_sync_rounds"`
 	CIWaitMinutes       int      `yaml:"ci_wait_minutes"`
+	// CIPolicy governs PRs with zero reported checks (issue #207):
+	// "require" (default) keeps today's strict wait/remediation/fail, while
+	// "skip_if_none" proceeds when the repo defines no PR-triggered workflow.
+	CIPolicy            string   `yaml:"ci_policy"`
 	AutoMerge           bool     `yaml:"auto_merge"`
 	CheckCommand        string   `yaml:"check_command"`
 	CheckCommands       []string `yaml:"check_commands"`
@@ -529,6 +533,13 @@ func ReadConfig(path string) (Config, error) {
 	}
 	if cfg.CIWaitMinutes <= 0 {
 		cfg.CIWaitMinutes = 30
+	}
+	switch cfg.CIPolicy {
+	case "", "require":
+		cfg.CIPolicy = "require"
+	case "skip_if_none":
+	default:
+		return cfg, fmt.Errorf("ci_policy must be require or skip_if_none")
 	}
 	if cfg.RequiredCheckGraceMinutes <= 0 {
 		cfg.RequiredCheckGraceMinutes = 5

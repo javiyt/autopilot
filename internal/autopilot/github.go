@@ -2,14 +2,17 @@ package autopilot
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func (a *App) ghArgs(args ...string) ([]string, error) {
@@ -680,6 +683,10 @@ type CheckSummary struct {
 	Pending      bool
 	Failed       bool
 	Success      bool
+	// None marks "zero checks ever reported" (issue #207): distinct from
+	// pending (checks expected but not finished yet) and from a reported
+	// state. The ci gate treats the three differently per ci_policy.
+	None         bool
 	Details      string
 	FailedLinks  []string
 	PendingLinks []string
@@ -733,9 +740,108 @@ func (a *App) ciStatus(ctx context.Context, pr int) (CheckSummary, error) {
 	}
 	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "no checks reported") ||
 		strings.Contains(strings.ToLower(err.Error()), "no checks found")) {
-		return CheckSummary{Pending: true}, nil
+		// Zero checks ever reported (issue #207): NOT pending. Pending means
+		// GitHub still runs checks; None means nothing ever reported and the
+		// ci gate decides via ci_policy.
+		return CheckSummary{None: true}, nil
 	}
 	return CheckSummary{}, err
+}
+
+// prTriggerBlockRe matches block-style and list-style pull_request triggers
+// in workflow YAML (issue #207).
+var prTriggerBlockRe = regexp.MustCompile(`(?m)^\s*(-\s*)?pull_request(_target)?\b`)
+
+// prTriggerFlowRe matches flow-style triggers, e.g. `on: [pull_request, pushed]`.
+var prTriggerFlowRe = regexp.MustCompile(`on:\s*\[[^\]]*\bpull_request(_target)?\b[^\]]*\]`)
+
+// hasPRTriggeredCI reports whether the repo defines any active workflow with
+// a pull_request-family trigger (issue #207). Active workflows are scanned
+// (bounded) by fetching their YAML; any API failure or unreadable workflow is
+// conservative (true) so the zero-checks strict path stays strict.
+func (a *App) hasPRTriggeredCI(ctx context.Context) (bool, error) {
+	out, err := a.gh(ctx, "api", "repos/"+a.cfg.Repo+"/actions/workflows")
+	if err != nil {
+		return true, nil
+	}
+	var list struct {
+		Workflows []struct {
+			Path  string `json:"path"`
+			State string `json:"state"`
+		} `json:"workflows"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return true, nil
+	}
+	scanned := 0
+	for _, w := range list.Workflows {
+		if w.State != "active" || scanned >= 8 || strings.TrimSpace(w.Path) == "" {
+			continue
+		}
+		scanned++
+		doc, err := a.gh(ctx, "api", "repos/"+a.cfg.Repo+"/contents/"+w.Path)
+		if err != nil {
+			return true, nil
+		}
+		var f struct {
+			Content  string `json:"content"`
+			Encoding string `json:"encoding"`
+		}
+		if err := json.Unmarshal([]byte(doc), &f); err != nil {
+			return true, nil
+		}
+		body, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(f.Content, "\n", ""))
+		if err != nil {
+			return true, nil
+		}
+		if prTriggerBlockRe.Match(body) || prTriggerFlowRe.Match(body) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// zeroChecksAllowed reports whether a PR with zero reported checks may
+// proceed (issue #207): only ci_policy=skip_if_none proceeds, and only when
+// the repo defines no PR-triggered workflow — zero checks there is a repo
+// property, not a per-PR trigger/hang bug.
+func (a *App) zeroChecksAllowed(ctx context.Context) (bool, error) {
+	if a.cfg.CIPolicy != "skip_if_none" {
+		return false, nil
+	}
+	has, err := a.hasPRTriggeredCI(ctx)
+	if err != nil {
+		return false, err
+	}
+	return !has, nil
+}
+
+// reconcileMergedPR advances the queue when GitHub already holds the squash
+// merge (e.g. a manual merge while the stage was blocked, issue #207): the
+// same identity/commit evidence check and main-health registration as the
+// merge-step reconciliation, then a handoff to report instead of failing the
+// stage with "PR must be open and non-draft".
+func (a *App) reconcileMergedPR(ctx context.Context, s State, from string) (bool, error) {
+	gate, err := a.getPRGate(ctx, s.PRNumber)
+	if err != nil {
+		return false, err
+	}
+	if gate.State != "MERGED" {
+		return false, nil
+	}
+	if gate.MergedAt == nil || gate.MergeCommit == nil || gate.MergeCommit.OID == "" ||
+		gate.HeadRefOid != s.PublishedSHA || gate.BaseRefName != s.BaseBranch {
+		return false, errors.New("a merged PR was found but identity/commit evidence differs")
+	}
+	if err := a.registerMainHealthMerge(ctx, s, gate.MergeCommit.OID); err != nil {
+		return false, err
+	}
+	report := fmt.Sprintf("# %s (reconciled: PR already merged)\n\nPR #%d\nPublished head: %s\nMerged at: %s\nMerge commit: %s\n", from, s.PRNumber, gate.HeadRefOid, gate.MergedAt.Format(time.RFC3339), gate.MergeCommit.OID)
+	if err := a.recordHandoff(ctx, s, from, "report", report); err != nil {
+		return false, err
+	}
+	a.notify(fmt.Sprintf("Issue #%d: PR #%d was already merged on GitHub; reconciled to report.", s.Issue.Number, s.PRNumber))
+	return true, nil
 }
 
 func (a *App) prState(ctx context.Context, pr int) (string, error) {
