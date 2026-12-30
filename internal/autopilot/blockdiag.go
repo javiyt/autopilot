@@ -141,7 +141,7 @@ func (a *App) diagnoseBlock(ctx context.Context, phase string, err error, attemp
 		var answer string
 		var derr error
 		if a.chatSession != nil {
-			answer, derr = a.chatSession(dctx, prompt)
+			answer, derr = a.chatSession(dctx, prompt, true)
 		} else {
 			// Production path: the read-only chat-role session (/use chat).
 			cur := a.snapshot()

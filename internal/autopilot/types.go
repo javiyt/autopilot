@@ -176,6 +176,13 @@ type Config struct {
 	// follow-up questions. Default off: the blocked notification is
 	// byte-identical to the legacy behavior.
 	BlockDiagnosis BlockDiagnosisConfig `yaml:"block_diagnosis,omitempty"`
+	// ChatAgent opts the interactive Telegram chat sessions into agent mode
+	// (issue #218): the chat-role session runs write-capable inside the
+	// per-issue worktree instead of read-only, so the operator can resolve a
+	// block from anywhere through the chat. Default off: the chat session,
+	// prompts and state stay byte-identical to the read-only behavior. The
+	// automatic blocked-stage diagnosis stays read-only regardless.
+	ChatAgent      ChatAgentConfig      `yaml:"chat_agent,omitempty"`
 	RemoteChecks   RemoteChecks         `yaml:"remote_checks"`
 	CIRerunPatterns   []string                `yaml:"ci_rerun_patterns"`
 	ProjectNumber     int                     `yaml:"project_number"`
@@ -1417,6 +1424,12 @@ type BlockDiagnosisConfig struct {
 	// stage name rejects the whole config at load time, so a typo can never
 	// silently disable the diagnosis.
 	Stages []string `yaml:"stages"`
+}
+
+// ChatAgentConfig is the opt-in for the agent chat mode (issue #218).
+type ChatAgentConfig struct {
+	// Enabled turns the feature on.
+	Enabled bool `yaml:"enabled"`
 }
 
 // validateBlockDiagnosis enforces the load-time rules for the block
