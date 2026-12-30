@@ -47,6 +47,14 @@ type LocalVerifySetupStep struct {
 	// already cached per fingerprint; the field exists so operators can flag
 	// steps whose cost only applies once per cache key.
 	OncePerCacheKey bool `yaml:"once_per_cache_key"`
+	// AlwaysRun marks the step as a liveness/bootstrap step (issue #220): it
+	// runs on EVERY attempt even when the cached setup record is reused, so
+	// an idempotent environment bootstrap (boot the Android emulator when no
+	// device is connected, `docker compose up -d`, wait-for-device) keeps the
+	// checks healthy across host reboots. One-shot installs stay cached per
+	// fingerprint. The flag participates in the fingerprint, and a failing
+	// liveness step blocks with the #153 semantics.
+	AlwaysRun bool `yaml:"always"`
 }
 
 // LocalVerifyBlock is the per-project (or global default) local_verify section.
@@ -215,8 +223,11 @@ type SetupInput struct {
 
 // SetupOutcome reports what the setup phase did.
 type SetupOutcome struct {
-	Performed   bool
-	Reused      bool
+	Performed bool
+	Reused    bool
+	// AlwaysRan reports the issue #220 liveness re-run: the cached one-shot
+	// setup record was reused while the always steps executed again.
+	AlwaysRan   bool
 	Fingerprint string
 	Record      LocalVerifySetupRecord
 	Env         []string
@@ -238,7 +249,7 @@ func LocalVerifySetupFingerprint(in SetupInput) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "v%d|id=%s|exec=%s\n", LocalVerifyVersion, in.ProjectID, in.Block.Executor)
 	for _, step := range in.Block.Setup {
-		fmt.Fprintf(h, "setup|once=%t|%s\n", step.OncePerCacheKey, step.Run)
+		fmt.Fprintf(h, "setup|once=%t|always=%t|%s\n", step.OncePerCacheKey, step.AlwaysRun, step.Run)
 	}
 	for _, key := range sortedMapKeys(in.Block.Env) {
 		fmt.Fprintf(h, "env|%s=%s\n", key, in.Block.Env[key])
@@ -313,7 +324,11 @@ func RunLocalVerifySetup(ctx context.Context, in SetupInput) (SetupOutcome, erro
 	out.Env = VerifyEnvironment(in.StateDir, in.Block)
 
 	recordPath := filepath.Join(in.StateDir, "localverify.json")
-	if !in.Block.ForceRefresh {
+	always, alwaysNum := alwaysSetupSteps(in.Block.Setup)
+	// Issue #220: with liveness steps the fast path is skipped so the liveness
+	// re-run happens under the per-project lock (a cached record alone is not
+	// enough: the environment may be dead after a host reboot).
+	if !in.Block.ForceRefresh && len(always) == 0 {
 		if rec, err := loadLocalVerifyRecord(recordPath); err == nil && rec.Version == LocalVerifyVersion && rec.Fingerprint == fp {
 			out.Reused = true
 			out.Record = rec
@@ -333,6 +348,9 @@ func RunLocalVerifySetup(ctx context.Context, in SetupInput) (SetupOutcome, erro
 	// force_refresh bypasses reuse in BOTH checks above.
 	if !in.Block.ForceRefresh {
 		if rec, err := loadLocalVerifyRecord(recordPath); err == nil && rec.Version == LocalVerifyVersion && rec.Fingerprint == fp {
+			if len(always) > 0 {
+				return runAlwaysSetupSteps(ctx, in, always, alwaysNum, fp, rec, out)
+			}
 			out.Reused = true
 			out.Record = rec
 			out.LogPath = "localverify-setup.log"
@@ -352,33 +370,12 @@ func RunLocalVerifySetup(ctx context.Context, in SetupInput) (SetupOutcome, erro
 	log.WriteString("# local_verify setup (issue #153)\n")
 	fmt.Fprintf(&log, "fingerprint: %s\nruntime: %s/%s\nenv_dir: %s\n\n", fp, runtime.GOOS, runtime.GOARCH, envDir)
 
-	for i, step := range in.Block.Setup {
-		started := time.Now().UTC()
-		res := runCheckEnv(ctx, in.Checkout, step.Run, 30*time.Minute, out.Env)
-		redacted := redactSecrets(res.Output, in.Secrets)
-		stepRec := LocalVerifySetupStepRecord{
-			Run:          step.Run,
-			ExitCode:     res.ExitCode,
-			DurationMS:   time.Since(started).Milliseconds(),
-			OutputDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(redacted))),
-		}
-		rec.Steps = append(rec.Steps, stepRec)
-		fmt.Fprintf(&log, "## setup[%d] `%s`\nexit=%d duration=%dms output_sha256=%s\n%s\n\n",
-			i+1, step.Run, stepRec.ExitCode, stepRec.DurationMS, stepRec.OutputDigest, redacted)
-		if stepRec.ExitCode != 0 {
-			cause := "command failed"
-			if res.TimedOut {
-				cause = "timed out after 30m"
-			}
-			// Persist the diagnostics before failing: the artifact trail
-			// explains the BLOCK without exposing secrets.
-			if in.LogWriter != nil {
-				_ = in.LogWriter("localverify-setup.log", redactSecrets(log.String(), in.Secrets))
-			}
-			return out, fmt.Errorf("local_verify setup BLOCKED: step %d (`%s`) %s (exit %d); toolchain unavailable or installer failed — checks are blocked until setup succeeds",
-				i+1, step.Run, cause, stepRec.ExitCode)
-		}
+	fullNum := setupNumbering(len(in.Block.Setup))
+	steps, err := runSetupSteps(ctx, in, in.Block.Setup, fullNum, &log, out.Env)
+	if err != nil {
+		return out, err
 	}
+	rec.Steps = steps
 
 	rec.CompletedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := saveLocalVerifyRecord(recordPath, rec); err != nil {
@@ -392,6 +389,92 @@ func RunLocalVerifySetup(ctx context.Context, in SetupInput) (SetupOutcome, erro
 	}
 	out.Performed = true
 	out.Record = rec
+	return out, nil
+}
+
+// alwaysSetupSteps returns the always (liveness) steps of a setup recipe
+// together with their original 1-based positions, so the liveness log and the
+// BLOCK message keep pointing at the recipe slot the operator wrote (issue
+// #220).
+func alwaysSetupSteps(steps []LocalVerifySetupStep) ([]LocalVerifySetupStep, []int) {
+	var picked []LocalVerifySetupStep
+	var numbering []int
+	for i, s := range steps {
+		if s.AlwaysRun {
+			picked = append(picked, s)
+			numbering = append(numbering, i+1)
+		}
+	}
+	return picked, numbering
+}
+
+// setupNumbering builds the 1-based positions of a full setup recipe.
+func setupNumbering(n int) []int {
+	nums := make([]int, n)
+	for i := range nums {
+		nums[i] = i + 1
+	}
+	return nums
+}
+
+// runSetupSteps executes setup steps in order in the isolated environment,
+// appending one redacted log section per step (numbering carries the original
+// 1-based positions for the log and the BLOCK message). On the first failure
+// it persists the log artifact and returns the #153 BLOCK error; writing the
+// cache record stays the caller's responsibility.
+func runSetupSteps(ctx context.Context, in SetupInput, steps []LocalVerifySetupStep, numbering []int, log *strings.Builder, env []string) ([]LocalVerifySetupStepRecord, error) {
+	var recs []LocalVerifySetupStepRecord
+	for i, step := range steps {
+		started := time.Now().UTC()
+		res := runCheckEnv(ctx, in.Checkout, step.Run, 30*time.Minute, env)
+		redacted := redactSecrets(res.Output, in.Secrets)
+		stepRec := LocalVerifySetupStepRecord{
+			Run:          step.Run,
+			ExitCode:     res.ExitCode,
+			DurationMS:   time.Since(started).Milliseconds(),
+			OutputDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(redacted))),
+		}
+		recs = append(recs, stepRec)
+		fmt.Fprintf(log, "## setup[%d] `%s`\nexit=%d duration=%dms output_sha256=%s\n%s\n\n",
+			numbering[i], step.Run, stepRec.ExitCode, stepRec.DurationMS, stepRec.OutputDigest, redacted)
+		if stepRec.ExitCode != 0 {
+			cause := "command failed"
+			if res.TimedOut {
+				cause = "timed out after 30m"
+			}
+			// Persist the diagnostics before failing: the artifact trail
+			// explains the BLOCK without exposing secrets.
+			if in.LogWriter != nil {
+				_ = in.LogWriter("localverify-setup.log", redactSecrets(log.String(), in.Secrets))
+			}
+			return recs, fmt.Errorf("local_verify setup BLOCKED: step %d (`%s`) %s (exit %d); toolchain unavailable or installer failed — checks are blocked until setup succeeds",
+				numbering[i], step.Run, cause, stepRec.ExitCode)
+		}
+	}
+	return recs, nil
+}
+
+// runAlwaysSetupSteps re-runs the always (liveness) steps against a cached
+// setup record (issue #220). The record is not modified — the one-shot
+// installs stay cached — and only the redacted liveness log is persisted. A
+// failing liveness step blocks with the #153 semantics: the checks never run
+// against a dead environment.
+func runAlwaysSetupSteps(ctx context.Context, in SetupInput, steps []LocalVerifySetupStep, numbering []int, fp string, rec LocalVerifySetupRecord, out SetupOutcome) (SetupOutcome, error) {
+	var log strings.Builder
+	log.WriteString("# local_verify setup liveness re-run (issue #220)\n")
+	fmt.Fprintf(&log, "fingerprint: %s\n\n", fp)
+	if _, err := runSetupSteps(ctx, in, steps, numbering, &log, out.Env); err != nil {
+		return out, err
+	}
+	out.Reused = true
+	out.AlwaysRan = true
+	out.Record = rec
+	out.LogPath = "localverify-setup.log"
+	if in.LogWriter != nil {
+		if err := in.LogWriter(out.LogPath, redactSecrets(log.String(), in.Secrets)); err != nil {
+			return out, fmt.Errorf("local_verify setup: %w", err)
+		}
+	}
 	return out, nil
 }
 
@@ -469,6 +552,8 @@ func (a *App) EnsureLocalVerify(ctx context.Context, issueNumber int) error {
 	}
 	if out.Performed {
 		log.Printf("local_verify setup completed for project %s (fingerprint %s)", a.cfg.SelectedProjectID, out.Fingerprint[:12])
+	} else if out.AlwaysRan {
+		log.Printf("local_verify liveness steps re-run on cached setup for project %s (fingerprint %s)", a.cfg.SelectedProjectID, out.Fingerprint[:12])
 	} else if out.Reused {
 		log.Printf("local_verify setup reused from cache for project %s (fingerprint %s)", a.cfg.SelectedProjectID, out.Fingerprint[:12])
 	}
