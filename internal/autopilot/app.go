@@ -24,10 +24,10 @@ type App struct {
 	mu        sync.Mutex
 	telegram  *Telegram
 	chatMu    sync.Mutex
-	// runBlockDiagnosis is the block-diagnosis session seam (blockdiag.go):
+	// chatSession is the chat-role session seam (telegram ask + blockdiag.go):
 	// nil = the production read-only chat-role session; tests inject a fake
-	// so the diagnosis path needs no Pi binary.
-	runBlockDiagnosis func(ctx context.Context, prompt string) (string, error)
+	// so the diagnosis and /chat paths need no Pi binary.
+	chatSession func(ctx context.Context, prompt string) (string, error)
 	// keypadPrompt is the pending /fix inline-keyboard prompt (issue #129):
 	// the next plain message from the bound operator is consumed verbatim as
 	// the recovery instruction; /cancel or expiry aborts it.

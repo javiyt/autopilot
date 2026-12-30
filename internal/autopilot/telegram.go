@@ -616,6 +616,13 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		reply("Resumed. A blocked phase still needs /retry or /fix.")
 	case "/chat":
 		_ = a.update(func(s *State) { s.Paused, s.ChatMode = true, true })
+		if rest != "" {
+			// Inline question: answer it immediately instead of silently
+			// dropping the text (the operator expects "/chat <question>" to
+			// reach the chat model). Bare /chat keeps the legacy mode toggle.
+			a.ask(ctx, rest)
+			return
+		}
 		reply("Diagnostic chat enabled. Once the current Pi stage has finished, send plain text to discuss the failure with your chosen chat model. Use /use chat <number>, /fix <prompt>, or /exit.")
 	case "/exit":
 		_ = a.update(func(s *State) { s.ChatMode = false })
@@ -822,7 +829,13 @@ func (a *App) ask(ctx context.Context, question string) {
 		summary := a.readArtifact(s.Issue.Number, "plan.md")
 		history := strings.Join(s.ChatHistory, "\n")
 		prompt := "You are a READ-ONLY recovery assistant for a software engineering task. Do not edit or execute code. You may read files in the checkout to give accurate answers. Discuss diagnosis and suggest a concise recovery prompt for /fix if useful. Issue: " + s.Issue.URL + "\nPhase: " + s.Phase + "\nLast error: " + s.LastError + "\nPlan: " + truncate(summary, 6000) + "\nPrevious diagnostic chat:\n" + truncate(history, 6000) + "\nUser: " + question
-		answer, err := a.runStage(chatCtx, s, "chat", prompt, true)
+		var answer string
+		var err error
+		if a.chatSession != nil {
+			answer, err = a.chatSession(chatCtx, prompt)
+		} else {
+			answer, err = a.runStage(chatCtx, s, "chat", prompt, true)
+		}
 		if err != nil {
 			a.notify("Diagnostic chat failed: " + truncate(err.Error(), 600))
 			return

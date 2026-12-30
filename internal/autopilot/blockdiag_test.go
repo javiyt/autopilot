@@ -61,7 +61,7 @@ func blockedLocalVerifyApp(t *testing.T) (*App, chan string) {
 		t.Fatal(err)
 	}
 	promptCh := make(chan string, 4)
-	a.runBlockDiagnosis = func(_ context.Context, prompt string) (string, error) {
+	a.chatSession = func(_ context.Context, prompt string) (string, error) {
 		promptCh <- prompt
 		return "1. CLASSIFICATION: INFRASTRUCTURE\n2. EXPLANATION: the toolchain is missing.\n3. NEXT STEPS: fix the toolchain, then /retry.\n4. MISSING EVIDENCE: none.", nil
 	}
@@ -109,7 +109,7 @@ func TestFailBlockedDiagnosisDisabled(t *testing.T) {
 	a.state.Phase = "local_verify"
 	a.state.Attempts = map[string]int{"local_verify": cfg.MaxStageRetries - 1}
 	called := false
-	a.runBlockDiagnosis = func(context.Context, string) (string, error) {
+	a.chatSession = func(context.Context, string) (string, error) {
 		called = true
 		return "", nil
 	}
@@ -145,7 +145,7 @@ func TestFailBlockedDiagnosisStageFilter(t *testing.T) {
 // blocks recovery — the state stays blocked and no chat state is written.
 func TestFailBlockedDiagnosisSessionFailure(t *testing.T) {
 	a, promptCh := blockedLocalVerifyApp(t)
-	a.runBlockDiagnosis = func(_ context.Context, prompt string) (string, error) {
+	a.chatSession = func(_ context.Context, prompt string) (string, error) {
 		promptCh <- prompt
 		return "", errors.New("chat model unreachable")
 	}

@@ -835,6 +835,8 @@ Bot: Retrying implement with a new Pi session.
 
 `/begin <repo> [milestone]` (alias `/start`), `/reset`, `/status`, `/models`, `/use <investigate|plan|verify|implement|review|chat|triage> <n>`, `/chat`, `/ask <question>`, `/exit`, `/fix <prompt>`, `/retry`, `/pause`, `/resume`, `/skip` and `/mainhealth` (`/mainhealth resume` for the operator override). The bot only accepts messages from the chosen `telegram_chat_id`.
 
+`/chat` also accepts an inline question — `/chat <question>` enables the diagnostic chat and answers the question immediately with the chat model. A bare `/chat` enables the mode and the subsequent plain text is the question; `/ask <question>` is a one-off answer without changing the mode.
+
 ### Configuration in config.yaml
 
 ```yaml
