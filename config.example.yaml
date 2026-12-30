@@ -75,6 +75,24 @@ max_local_fixes: 3
 # moved base after publication) before blocking for manual resolution
 max_base_sync_rounds: 3
 
+# Automatic block diagnosis: when a stage exhausts max_stage_retries, the
+# failure is handed to the read-only chat model, which classifies it
+# (CODE bug / INFRASTRUCTURE / CONFIGURATION / UNKNOWN), explains what
+# happened using the durable evidence trail (canonical stage report, setup
+# logs, CI reports) and sends the operator a plain-language diagnosis with
+# concrete next steps. The diagnostic chat is then left open, so the
+# operator can keep discussing the failure with plain text (no /chat
+# needed), /exit closes it and /retry re-runs the stage once the cause is
+# fixed. A failed diagnosis never blocks recovery: the operator is pointed
+# at /chat. The session uses the "chat" role model (/use chat <number>) and
+# is READ-ONLY: it never edits code or weakens a deterministic gate.
+# Default off: the blocked notification is byte-identical without it.
+#block_diagnosis:
+#  enabled: true
+#  # Optional allowlist of phases to diagnose (e.g. [local_verify, ci]).
+#  # Empty = every stage that can block. Unknown names reject the config.
+#  stages: []
+
 # Wait time for CI completion (minutes)
 ci_wait_minutes: 30
 

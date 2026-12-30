@@ -24,6 +24,10 @@ type App struct {
 	mu        sync.Mutex
 	telegram  *Telegram
 	chatMu    sync.Mutex
+	// runBlockDiagnosis is the block-diagnosis session seam (blockdiag.go):
+	// nil = the production read-only chat-role session; tests inject a fake
+	// so the diagnosis path needs no Pi binary.
+	runBlockDiagnosis func(ctx context.Context, prompt string) (string, error)
 	// keypadPrompt is the pending /fix inline-keyboard prompt (issue #129):
 	// the next plain message from the bound operator is consumed verbatim as
 	// the recovery instruction; /cancel or expiry aborts it.
@@ -608,7 +612,7 @@ func (a *App) Work(ctx context.Context, once bool) error {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				a.fail("triage", err)
+				a.fail(ctx, "triage", err)
 				_ = wait(ctx, 10*time.Second)
 				continue
 			}
@@ -666,7 +670,7 @@ func (a *App) Work(ctx context.Context, once bool) error {
 			if a.staleStep(s, s.Phase) {
 				log.Printf("stale ensureCheckout failure ignored, state superseded mid-step: %v", err)
 			} else {
-				a.fail(s.Phase, err)
+				a.fail(ctx, s.Phase, err)
 			}
 			_ = wait(ctx, 10*time.Second)
 			continue
@@ -1016,7 +1020,7 @@ func (a *App) handleStepFailure(ctx context.Context, s State, phase string, err 
 	case FailureRemoteOutage:
 		s := a.snapshot()
 		if preflight == nil && !probeableProfile(a.modelFor(s, phase)) {
-			a.fail(phase, err)
+			a.fail(ctx, phase, err)
 			_ = wait(ctx, stageRetryDelay)
 			return nil
 		}
@@ -1027,7 +1031,7 @@ func (a *App) handleStepFailure(ctx context.Context, s State, phase string, err 
 		}
 		return nil
 	default:
-		a.fail(phase, err)
+		a.fail(ctx, phase, err)
 		_ = wait(ctx, stageRetryDelay)
 		return nil
 	}
@@ -1319,7 +1323,13 @@ func (a *App) staleStep(s State, phase string) bool {
 // BEFORE the counter update so a concurrent /begin reset cannot swap the
 // issue identity under the message: it always names the issue and attempt
 // count of the run that actually failed.
-func (a *App) fail(phase string, err error) {
+//
+// When the stage blocks and the automatic block diagnosis is enabled
+// (block_diagnosis.enabled), the failure is also handed to the read-only
+// chat model, which explains the block to the operator and opens the
+// diagnostic chat (blockdiag.go). The handoff is fire-and-forget: the block
+// notification never waits for the diagnosis.
+func (a *App) fail(ctx context.Context, phase string, err error) {
 	before := a.snapshot()
 	attempt := before.Attempts[phase] + 1
 	blocked := attempt >= a.cfg.MaxStageRetries
@@ -1331,8 +1341,16 @@ func (a *App) fail(phase string, err error) {
 		}
 	})
 	if blocked {
-		a.notify(fmt.Sprintf("⛔ Blocked on issue #%d, stage %s after %d attempts.\nError: %s\n\nSend /models, /use <role> <model>, /chat or /fix <prompt> to recover.",
-			before.Issue.Number, phase, attempt, truncate(err.Error(), 900)))
+		diagnose := a.blockDiagnosisAllowed(phase) && before.Issue.Number != 0
+		msg := fmt.Sprintf("⛔ Blocked on issue #%d, stage %s after %d attempts.\nError: %s\n\nSend /models, /use <role> <model>, /chat or /fix <prompt> to recover.",
+			before.Issue.Number, phase, attempt, truncate(err.Error(), 900))
+		if diagnose {
+			msg += "\n\n🩺 Generating an automatic diagnosis with the chat model; it will arrive shortly and the diagnostic chat stays open."
+		}
+		a.notify(msg)
+		if diagnose {
+			a.diagnoseBlock(ctx, phase, err, attempt, before.Issue.Number, before.RunID)
+		}
 		return
 	}
 	retryKind := "Retrying the deterministic operation, preserving all evidence."

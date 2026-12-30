@@ -356,6 +356,12 @@ func validateInferenceAndWorkers(cfg Config) error {
 		return err
 	}
 
+	// Automatic block diagnosis opt-in: stage names are validated in both
+	// modes so a typo can never silently disable the diagnosis.
+	if err := validateBlockDiagnosis(cfg); err != nil {
+		return err
+	}
+
 	return nil
 }
 

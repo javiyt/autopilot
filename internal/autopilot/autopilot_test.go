@@ -965,7 +965,7 @@ func TestFailUsesPreUpdateSnapshot(t *testing.T) {
 	a.state.RunID = "run-1"
 	a.state.Phase = "investigate"
 	a.state.Attempts = map[string]int{"investigate": 2}
-	a.fail("investigate", errors.New("boom"))
+	a.fail(context.Background(), "investigate", errors.New("boom"))
 	s := a.snapshot()
 	if s.Phase != "blocked" || s.BlockedPhase != "investigate" {
 		t.Fatalf("state = phase %q blocked %q, want blocked on investigate", s.Phase, s.BlockedPhase)
