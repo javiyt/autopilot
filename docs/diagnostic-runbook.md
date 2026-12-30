@@ -191,6 +191,13 @@ When a stage blocks, the Telegram notification names:
 
 The full report is in `state_dir/artifacts/N/attempts/<stage>/`.
 
+With `block_diagnosis.enabled` (see `config.example.yaml`), a blocked stage is
+also handed to the read-only chat model automatically: a `🩺 Blocked stage
+diagnosis` message classifies the failure (CODE / INFRASTRUCTURE /
+CONFIGURATION / UNKNOWN), explains it from the evidence trail and lists the
+operator next steps. The diagnostic chat stays open afterwards — plain text
+keeps the discussion going (`/exit` closes it).
+
 ### 4.2 `local_verify` blocked (checks failed)
 
 **Symptom**: `local_verify` reports failed checks. The report is in
@@ -235,6 +242,32 @@ the operator action. **Manual unblock**:
 
 **Check**: Read the review report in `state_dir/artifacts/N/attempts/review/`.
 The Pi reviewer's feedback is the source of truth for what to fix.
+
+### 4.5 Automatic block diagnosis (`block_diagnosis`)
+
+**Symptom**: after a block, a `🩺 Blocked stage diagnosis (...)` message
+arrives with a CLASSIFICATION / EXPLANATION / NEXT STEPS / MISSING EVIDENCE
+structure, and the diagnostic chat is open (plain text is answered by the
+chat model).
+
+**Check**:
+```bash
+cat state_dir/state.json | jq -r '.chat_history[]'   # the diagnosis entry
+grep -n "block_diagnosis" config.yaml                # enabled? stage allowlist?
+```
+
+**Remediation**:
+- The diagnosis is a READ-ONLY analyst session (chat role, `/use chat <number>`):
+  it explains and proposes, never edits code or weakens a gate. Its answer is
+  appended to `chat_history`, so every follow-up chat carries the context.
+- Classification CODE: rework the change through the workflow (the gate must
+  be satisfied, never bypassed).
+- Classification INFRASTRUCTURE / CONFIGURATION: fix the host, toolchain or
+  YAML, then `/retry`.
+- If the diagnosis session itself failed (model outage), the operator is
+  pointed at `/chat` for a manual diagnosis; the blocked state is untouched.
+- The feature is opt-in (`block_diagnosis.enabled`); with it off, the block
+  message is byte-identical to the legacy behavior.
 
 **Remediation**: Address the review feedback in the code, then `/retry`.
 

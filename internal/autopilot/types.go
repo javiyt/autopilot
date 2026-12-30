@@ -167,7 +167,16 @@ type Config struct {
 	// Absent = legacy behavior (byte-identical). A project's own local_verify
 	// block overrides the global block wholesale.
 	LocalVerify       *LocalVerifyBlock       `yaml:"local_verify,omitempty"`
-	RemoteChecks      RemoteChecks            `yaml:"remote_checks"`
+	// BlockDiagnosis opts IN to the automatic LLM diagnosis of blocked
+	// stages: when a stage exhausts max_stage_retries, a read-only chat
+	// model session analyzes the durable failure evidence (canonical report,
+	// setup logs, CI reports) and sends the operator a plain-language
+	// explanation — CODE bug vs INFRASTRUCTURE vs CONFIGURATION — with
+	// concrete next steps; the diagnostic chat is then left open for
+	// follow-up questions. Default off: the blocked notification is
+	// byte-identical to the legacy behavior.
+	BlockDiagnosis BlockDiagnosisConfig `yaml:"block_diagnosis,omitempty"`
+	RemoteChecks   RemoteChecks         `yaml:"remote_checks"`
 	CIRerunPatterns   []string                `yaml:"ci_rerun_patterns"`
 	ProjectNumber     int                     `yaml:"project_number"`
 	ProjectOwner      string                  `yaml:"project_owner"`
@@ -1393,6 +1402,38 @@ type ModelEscalation struct {
 	// failures/review rounds (0 = 2). Context exhaustion always triggers
 	// after one episode.
 	MinFailures int `yaml:"min_failures"`
+}
+
+// BlockDiagnosisConfig is the opt-in automatic block diagnosis: a blocked
+// stage is handed to the chat model, which classifies the failure
+// (code/infrastructure/configuration/unknown), explains it to the operator
+// and opens the diagnostic chat for follow-up. Disabled by default: zero
+// value => byte-identical blocked notifications.
+type BlockDiagnosisConfig struct {
+	// Enabled turns the feature on.
+	Enabled bool `yaml:"enabled"`
+	// Stages restricts the diagnosis to these pipeline phases (for example
+	// [local_verify, ci]). Empty = every stage that can block. An unknown
+	// stage name rejects the whole config at load time, so a typo can never
+	// silently disable the diagnosis.
+	Stages []string `yaml:"stages"`
+}
+
+// validateBlockDiagnosis enforces the load-time rules for the block
+// diagnosis opt-in: every configured stage must be a real pipeline stage
+// (triage included). Validated even when the feature is disabled so a typo
+// can never silently disable the diagnosis when it is switched on.
+func validateBlockDiagnosis(cfg Config) error {
+	known := map[string]bool{"triage": true}
+	for _, stage := range deliveryStages {
+		known[stage] = true
+	}
+	for _, stage := range cfg.BlockDiagnosis.Stages {
+		if !known[stage] {
+			return fmt.Errorf("block_diagnosis.stages: unknown stage %q (valid: triage, %s)", stage, strings.Join(deliveryStages, ", "))
+		}
+	}
+	return nil
 }
 
 // ReportsConfig configures the opt-in reporting features (issue #114).

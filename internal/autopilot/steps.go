@@ -748,6 +748,12 @@ func (a *App) step(ctx context.Context, s State) error {
 				return errors.New("a required check also failed before implementation; baseline blocker needs explicit investigation, not a false success")
 			}
 			if s.LocalFixes >= a.cfg.MaxLocalFixes {
+				// Persist the report before failing: it is the evidence trail the
+				// automatic block diagnosis (block_diagnosis) and a manual /chat
+				// read to tell a code failure from an infrastructure one.
+				if err := a.storeArtifact(issue.Number, "local-checks.md", report.String()); err != nil {
+					return err
+				}
 				return errors.New("local checks failed after the configured correction limit")
 			}
 			if err := a.update(func(st *State) { st.LocalFixes++; st.ReviewedFingerprint = "" }); err != nil {
