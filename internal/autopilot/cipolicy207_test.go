@@ -19,10 +19,24 @@ import (
 // stubGH207 installs a gh binary at the front of PATH that answers the calls the
 // ci stage makes: pr view/workflows/contents come from env-driven fixtures;
 // pr checks always reports zero checks; anything else fails.
+//
+// The stub mirrors one real-gh behavior precisely: `gh api` has no --repo flag
+// and exits 1 on it ("unknown flag: --repo"). A permissive substring match on
+// the whole argv let a ghArgs regression re-append --repo to api calls and still
+// pass the suite, while production failed conservatively (skip_if_none never
+// proceeded). The guard below keeps that class of bug red.
 func stubGH207(t *testing.T, prView, workflows, content string) {
 	t.Helper()
 	dir := t.TempDir()
 	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"api\" ]; then\n" +
+		"  for arg in \"$@\"; do\n" +
+		"    if [ \"$arg\" = \"--repo\" ]; then\n" +
+		"      echo \"gh: unknown flag: --repo\" >&2\n" +
+		"      exit 1\n" +
+		"    fi\n" +
+		"  done\n" +
+		"fi\n" +
 		"case \"$*\" in\n" +
 		"  *\"pr view\"*) printf '%s' \"$GH_PR_VIEW\" ;;\n" +
 		"  *\"pr checks\"*) echo \"no checks reported\" >&2; exit 8 ;;\n" +

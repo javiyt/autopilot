@@ -346,8 +346,14 @@ func TestCloudAdmissionRolloverAndRecovery(t *testing.T) {
 	}
 	// Rollover: rewrite the settled total under a PREVIOUS period key — the
 	// billing period rolled over, so the new period starts empty.
+	// Derive the previous period from the FIRST of the current month: a
+	// day-31 AddDate(0,-1,0) normalizes into the current month (Nov 31 ->
+	// Dec 1), which would collide with the period under test on 5 days of
+	// the year (Mar/May/Jul/Oct/Dec 31) and fail the rollover assertion.
 	doc, _ := l.read()
-	prev := time.Now().AddDate(0, -1, 0).UTC().Format("2006-01")
+	now := time.Now().UTC()
+	first := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	prev := first.AddDate(0, -1, 0).Format("2006-01")
 	doc.PeriodTotals["qwencloud"] = map[string]int64{prev: 100_000}
 	doc.DailyTotals = map[string]map[string]int64{}
 	writeDocForTest(t, l, doc)

@@ -61,3 +61,19 @@ func TestGhArgsRequiresConfiguredRepo(t *testing.T) {
 		t.Fatal("expected an error for an empty configured repository")
 	}
 }
+
+// Regression guard: real `gh api` has no --repo flag and exits 1 on it
+// ("unknown flag: --repo"). ghArgs must pass api calls through untouched —
+// appending the flag made hasPRTriggeredCI fail conservatively and silently
+// disabled ci_policy=skip_if_none in production.
+func TestGhArgsApiSubcommandGetsNoRepoFlag(t *testing.T) {
+	a := ghArgFixture(t)
+	got, err := a.ghArgs("api", "repos/HuddleScope/huddlescope.github.io/actions/workflows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"api", "repos/HuddleScope/huddlescope.github.io/actions/workflows"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("gh api must not receive --repo (real gh rejects the flag): %v", got)
+	}
+}
