@@ -93,6 +93,16 @@ max_base_sync_rounds: 3
 #  # Empty = every stage that can block. Unknown names reject the config.
 #  stages: []
 
+# Agent chat mode (issue #218): opt-in so the interactive Telegram chat
+# sessions (/chat <question> and plain-text chat mode) run write-capable
+# inside the per-issue worktree instead of read-only. The session can then
+# reproduce a failure with bounded commands and fix it there; it never
+# commits/pushes/merges/publishes and never weakens deterministic gates,
+# which re-verify everything after /retry. The automatic blocked-stage
+# diagnosis stays read-only regardless. Default off.
+#chat_agent:
+#  enabled: true
+
 # Wait time for CI completion (minutes)
 ci_wait_minutes: 30
 
@@ -144,6 +154,13 @@ check_commands:
 #   setup:
 #     - run: ./tools/install-jdk.sh "$VERIFY_ENV_DIR"
 #       once_per_cache_key: true
+#     # Issue #220: liveness/bootstrap step — runs on EVERY attempt even when
+#     # the setup cache is reused, so an idempotent environment bootstrap
+#     # (boot the Android emulator when no device is connected, docker
+#     # compose up -d, wait-for-device) survives host reboots. Must be a
+#     # no-op when the environment is already healthy.
+#     - run: ./tools/boot-android-emu.sh
+#       always: true
 #   env:
 #     JAVA_HOME: "${VERIFY_ENV_DIR}/jdk"
 #   checks:

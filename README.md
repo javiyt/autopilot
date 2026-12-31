@@ -835,6 +835,10 @@ Bot: Retrying implement with a new Pi session.
 
 `/begin <repo> [milestone]` (alias `/start`), `/reset`, `/status`, `/models`, `/use <investigate|plan|verify|implement|review|chat|triage> <n>`, `/chat`, `/ask <question>`, `/exit`, `/fix <prompt>`, `/retry`, `/pause`, `/resume`, `/skip` and `/mainhealth` (`/mainhealth resume` for the operator override). The bot only accepts messages from the chosen `telegram_chat_id`.
 
+`/chat` also accepts an inline question — `/chat <question>` enables the diagnostic chat and answers the question immediately with the chat model. A bare `/chat` enables the mode and the subsequent plain text is the question; `/ask <question>` is a one-off answer without changing the mode.
+
+**Agent chat mode (opt-in):** with `chat_agent.enabled: true` in the project config, the interactive chat sessions (`/chat <question>` and plain-text chat mode) run as an agent: write-capable tool allowlist inside the issue's own worktree, so the session can reproduce a failure with bounded commands and fix it there. It never commits, pushes, merges or publishes (Go owns the git/GitHub lifecycle) and never weakens or bypasses deterministic gates; after changes, `local_verify`/review/CI re-verify on `/retry`, so nothing reaches GitHub until publish. The automatic blocked-stage diagnosis stays read-only. Default off: the chat remains a read-only recovery assistant.
+
 ### Configuration in config.yaml
 
 ```yaml
