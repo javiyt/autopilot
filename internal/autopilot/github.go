@@ -24,6 +24,15 @@ func (a *App) ghArgs(args ...string) ([]string, error) {
 	if len(args) >= 2 && args[0] == "repo" && (args[1] == "view" || args[1] == "clone") {
 		return append([]string{args[0], args[1], a.cfg.Repo}, args[2:]...), nil
 	}
+	// `gh api` is the one exception among flag-accepting subcommands: it has
+	// NO --repo flag at all (the endpoint path carries owner/repo) and exits 1
+	// with "unknown flag: --repo". Appending it made every a.gh(ctx, "api", ...)
+	// call fail — hasPRTriggeredCI then fell into its conservative "repo has
+	// CI" path and ci_policy=skip_if_none never proceeded. Every api caller
+	// passes a fully-qualified repos/<owner>/<repo>/... endpoint.
+	if len(args) >= 1 && args[0] == "api" {
+		return args, nil
+	}
 	return append(args, "--repo", a.cfg.Repo), nil
 }
 
