@@ -215,10 +215,16 @@ recorded.
   BLOCKED with a bounded cause. Only the `remote_checks` runner (SHA-pinned
   GitHub Actions workflow) can satisfy it. Verify the workflow is configured
   and the runner completed successfully.
-- For failed checks: fix the code (the stage routes back to `implement`), or
-  `/fix <prompt>` for operator guidance.
-- `max_local_fixes` (default 3) bounds the number of local fix attempts before
-  the stage blocks for manual resolution.
+- For failed checks: the stage routes back to `implement` automatically (up
+  to `max_local_fixes`), and each implementation session receives the check
+  evidence (`local-checks.md`) so the model fixes the root cause. `/fix`
+  refuses deterministic stages by design — use `/chat` for diagnosis.
+- `max_local_fixes` (default 3) bounds the number of automatic local fix
+  rounds before the stage blocks for manual resolution. The block error names
+  the unsatisfied checks and the evidence file.
+- To continue after such a block, send `/retry`: it replenishes the fix
+  budget and re-runs the gate. If the checks still fail, the pipeline returns
+  to implementation carrying the check evidence — the gate is never bypassed.
 
 ### 4.3 `max_*` limits reached
 
@@ -233,7 +239,11 @@ recorded.
 
 When a limit is reached, the stage blocks with a message naming the limit and
 the operator action. **Manual unblock**:
-- `/retry` — reset the counter and retry the stage in a fresh Pi session.
+- `/retry` — reset the stage attempt counter AND the stage's own rework
+  budget (`max_local_fixes`, `max_review_rounds`, `max_ci_fixes`,
+  `max_base_sync_rounds`) and retry the stage. Without the budget replenishment
+  a limit-based block would re-hit the limit on the first attempt and block
+  again, making `/retry` a dead end for code failures.
 - `/fix <prompt>` — retry with operator guidance.
 - `/skip` — skip the stage (use with caution; the stage's guarantees are
   waived).

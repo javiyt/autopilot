@@ -1362,6 +1362,29 @@ func (a *App) fail(ctx context.Context, phase string, err error) {
 		before.Issue.Number, phase, attempt, a.cfg.MaxStageRetries, retryKind, truncate(err.Error(), 450)))
 }
 
+// resetStageReworkBudget gives a freshly unblocked stage its full rework
+// budget back. A limit-based block (local correction limit, review rounds,
+// CI fixes, base-sync rounds) otherwise re-hits its limit on the FIRST
+// attempt of the retry and blocks again: /retry and /fix would be dead ends
+// for code failures — e.g. a local_verify blocked on failing checks would
+// re-run the same deterministic gate against the same unchanged code, fail
+// identically and block again without ever returning to implementation.
+// The stage's guarantees are untouched: the gate still runs and still
+// decides; only the rework counter is replenished for the operator-authorized
+// retry.
+func resetStageReworkBudget(s *State, phase string) {
+	switch phase {
+	case "local_verify":
+		s.LocalFixes = 0
+	case "review":
+		s.ReviewRounds = 0
+	case "ci":
+		s.CIFixes = 0
+	case "publish":
+		s.BaseSyncRounds = 0
+	}
+}
+
 func (a *App) artifact(issueNumber int, name string) string {
 	return filepath.Join(a.cfg.StateDir, "artifacts", strconv.Itoa(issueNumber), name)
 }

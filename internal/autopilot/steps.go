@@ -420,6 +420,19 @@ func tailTruncate(s string, max int) string {
 
 // The transition graph is intentionally fixed. Content from an issue, a PR or
 // a model's response cannot add edges, skip checks, or enable auto-merge.
+// failedChecksSummary renders unsatisfied check commands for a block error,
+// capped so a long check list cannot bury the actionable part of the message.
+func failedChecksSummary(checks []string) string {
+	if len(checks) == 0 {
+		return "(see the evidence file)"
+	}
+	const shownCap = 5
+	if len(checks) > shownCap {
+		return fmt.Sprintf("%s (+%d more)", strings.Join(checks[:shownCap], ", "), len(checks)-shownCap)
+	}
+	return strings.Join(checks, ", ")
+}
+
 func (a *App) step(ctx context.Context, s State) error {
 	issue := s.Issue
 	switch s.Phase {
@@ -645,6 +658,11 @@ func (a *App) step(ctx context.Context, s State) error {
 		// natively (recorded BLOCKED, non-zero); only a remote runner on that
 		// arch can satisfy it for the exact commit.
 		var blocked []archBlockedCheck
+		// failedChecks names the checks the host actually executed and that
+		// exited non-zero (or timed out). It feeds the correction-limit block
+		// error so the notification names the unsatisfied commands instead of
+		// sending the operator hunting through artifacts for them.
+		var failedChecks []string
 		// realFailed tracks a failure from a check the host actually executed
 		// (exit code / timeout). BLOCKED arch-mismatch checks are tracked
 		// separately (blocked) so a remote runner can clear only their
@@ -685,6 +703,7 @@ func (a *App) step(ctx context.Context, s State) error {
 			if failedNow {
 				failed = true
 				realFailed = true
+				failedChecks = append(failedChecks, check)
 			}
 			if failedNow {
 				// A check that was already failing at the pre-implementation
@@ -754,7 +773,18 @@ func (a *App) step(ctx context.Context, s State) error {
 				if err := a.storeArtifact(issue.Number, "local-checks.md", report.String()); err != nil {
 					return err
 				}
-				return errors.New("local checks failed after the configured correction limit")
+				// The block message must name the unsatisfied checks: an opaque
+				// limit line leaves the operator (and the diagnosis model) with
+				// no clue which gate element failed. Arch-blocked checks surface
+				// here too when they are the only unsatisfied element.
+				unsatisfied := failedChecks
+				if len(unsatisfied) == 0 {
+					for _, b := range blocked {
+						unsatisfied = append(unsatisfied, b.Cmd)
+					}
+				}
+				return fmt.Errorf("local checks failed after the configured correction limit (%d rounds used); unsatisfied checks: %s; evidence: %s",
+					a.cfg.MaxLocalFixes, failedChecksSummary(unsatisfied), a.artifact(issue.Number, "local-checks.md"))
 			}
 			if err := a.update(func(st *State) { st.LocalFixes++; st.ReviewedFingerprint = "" }); err != nil {
 				return err
