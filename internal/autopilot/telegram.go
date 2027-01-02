@@ -639,11 +639,16 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			reply("No blocked stage to retry.")
 			return
 		}
+		reblocked := s.BlockedPhase
 		if err := a.update(func(s *State) {
-			reblocked := s.BlockedPhase
 			s.Phase = reblocked
 			s.BlockedPhase = ""
 			s.Attempts[reblocked] = 0
+			// A limit-based block must unblock with a fresh rework budget:
+			// without this the retried stage re-hits its limit on the first
+			// attempt and blocks again, so /retry is a dead end for code
+			// failures (e.g. failing local checks never reach implementation).
+			resetStageReworkBudget(s, reblocked)
 			s.OOMCount = 0
 			s.Paused = false
 			s.ChatMode = false
@@ -653,6 +658,10 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 		}
 		if s.PendingClose {
 			reply("Retrying the blocked phase (same model). For an already-done issue you can also send /close (close with an investigation comment) or /reinvestigate [model number] (a different model).")
+			return
+		}
+		if reblocked == "local_verify" {
+			reply("Retrying local_verify with a fresh fix budget: the gate re-runs the checks, and if they still fail the pipeline returns to implementation carrying the check evidence (the gate is never bypassed).")
 			return
 		}
 		reply("Retrying the blocked phase. If it needs a model, a fresh Pi session will be launched; deterministic gates remain enforced.")
@@ -680,6 +689,9 @@ func (a *App) HandleTelegram(ctx context.Context, userID int64, incoming string)
 			s.Phase = reblocked
 			s.BlockedPhase = ""
 			s.Attempts[reblocked] = 0
+			// Same fresh-budget rule as /retry: a guided retry of a
+			// limit-blocked stage must not re-hit the limit immediately.
+			resetStageReworkBudget(s, reblocked)
 			s.OOMCount = 0
 			s.Paused, s.ChatMode = false, false
 		}); err != nil {
